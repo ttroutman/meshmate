@@ -1,0 +1,10 @@
+{
+  "mode": "PASSIVE",
+  "interval": 20,
+  "meshdiag": true,
+  "linkiq": false,
+  "wywo": false,
+  "ai": false,
+  "users": {},
+  "channels": []
+}

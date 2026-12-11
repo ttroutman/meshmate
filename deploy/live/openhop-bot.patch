@@ -1,0 +1,69 @@
+--- a/repeater/engine.py
++++ b/repeater/engine.py
+@@ -303,6 +303,7 @@
+         self._start_background_tasks()
+ 
+     directed_single_attempt = True
++    bot_channel_single_attempt = True
+ 
+     async def __call__(
+         self, packet: Packet, metadata: Optional[dict] = None, local_transmission: bool = False
+@@ -490,6 +491,12 @@
+             directed_guard = metadata.get("_directed_guard") if local_transmission else None
+             if directed_guard and (fanout or not fwd_pkt.is_route_direct()):
+                 return False
++            bot_guard = metadata.get("_bot_channel_guard") if local_transmission else None
++            if bot_guard and (directed_guard or fanout or fwd_pkt.get_payload_type() != 5
++                              or fwd_pkt.get_route_type() != 1 or fwd_pkt.get_path_hash_count() != 0
++                              or getattr(result, "extras", ())):
++                return False
++            single_guard = directed_guard or bot_guard
+             extra_tx_tasks = []
+             for extra_pkt, extra_delay in getattr(result, "extras", ()):
+                 if fanout:
+@@ -520,7 +527,7 @@
+             lbt_backoff_delays_ms = None
+             lbt_channel_busy = False
+ 
+-            if not can_tx and (not local_transmission or directed_guard):
++            if not can_tx and (not local_transmission or single_guard):
+                 logger.warning(
+                     f"Duty-cycle limit exceeded. Airtime={airtime_ms:.1f}ms, "
+                     f"wait={wait_time:.1f}s before retry"
+@@ -540,11 +547,11 @@
+                     delay += wait_time
+                     failure_reason = "TX failed (deferred)"
+                     failure_label = "Deferred local TX failed"
+-                if directed_guard:
++                if single_guard:
+                     # Single SX1262 only. Do not wait for link recovery, retry a
+                     # failed TX, fan out or defer this worker's reply for budget.
+                     tx_task = await self.schedule_retransmit(
+-                        fwd_pkt, delay, airtime_ms, directed_guard=directed_guard)
++                        fwd_pkt, delay, airtime_ms, directed_guard=single_guard)
+                 else:
+                     tx_task = await self._schedule_egress_tx(
+                         fwd_pkt,
+--- a/repeater/packet_router.py
++++ b/repeater/packet_router.py
+@@ -439,6 +439,7 @@
+         origin_hash=None,
+         ack_timeout_s: float = 5.0,
+         directed_guard=None,
++        bot_channel_guard=None,
+     ):
+         dispatcher = getattr(self.daemon, "dispatcher", None)
+         wait_crc = None
+@@ -457,6 +458,12 @@
+                 if self._inject_lock.locked() or not packet.is_route_direct() or wait_for_ack:
+                     return False
+                 metadata["_directed_guard"] = directed_guard
++            if bot_channel_guard is not None:
++                if (directed_guard is not None or self._inject_lock.locked() or wait_for_ack
++                        or packet.get_payload_type() != 5 or packet.get_route_type() != 1
++                        or packet.get_path_hash_count() != 0):
++                    return False
++                metadata["_bot_channel_guard"] = bot_channel_guard
+ 
+             # Tag the originating companion before anything reaches the air: enqueue()
+             # is a bare queue.put, so the packet itself is the only carrier that

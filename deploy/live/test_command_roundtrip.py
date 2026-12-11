@@ -1,0 +1,1685 @@
+"""Two independently keyed companions and an in-memory radio exercise a full pilot exchange."""
+
+import asyncio
+import json
+import queue
+import time
+import unittest
+from importlib.util import find_spec
+from pathlib import Path
+from unittest.mock import patch
+
+if not find_spec("repeater") or not find_spec("repeater.directed_reply"):
+    raise unittest.SkipTest("requires staged openHop radio packages")
+
+from openhop_core.companion.models import Contact
+from openhop_core.node.handlers.ack import AckHandler
+from openhop_core.protocol import LocalIdentity, Packet, PacketBuilder
+from repeater.companion.bridge import RepeaterCompanionBridge
+from repeater.web import pilot_events
+
+from deploy.live import test_directed_reply as fixtures
+from mesh_edge.commands import COMMANDS, Commands
+from mesh_edge.config import Config
+from mesh_edge.governor import Governor
+from mesh_edge.live_help import LiveHelp
+from mesh_edge.live_openhop import OpenHopPilot
+from mesh_edge.pilot import REQUEST_GRACE_SECONDS, PilotSession
+from mesh_edge.storage import connect
+from mesh_edge.visitors import scope as visitor_scope
+
+
+class MemoryFrame(bytes):
+    """Marked bytes equivalent to the two synchronized values from the SX1262 callback."""
+
+
+class PilotHarness(unittest.TestCase):
+    hold_policy = "APPROVED_MENTIONS"
+    deployment_review = ""
+    linktest_scope = None
+    dynamic_watches = False
+    welcome = False     # the worker tells the station that this handset has not had its welcome
+    limits = {}         # reply limits other than the ones the project ships with
+    visitors = "off"    # the stage for people the station has not approved (LIVE_HELP.md)
+    visitor_wywo = False
+
+    def setUp(self):
+        self.assertEqual(COMMANDS, pilot_events.COMMANDS)
+        loop = asyncio.new_event_loop()
+        self.addCleanup(loop.close)
+        run = loop.run_until_complete
+        native = fixtures.DirectedTests()
+        run(native.asyncSetUp())
+        self.addCleanup(run, native.daemon.router.stop())
+        self.addCleanup(run, native.daemon.dispatcher.stop())
+        station = native.sender.hex()
+        peer = native.peer.hex()
+        # Advance only wall time between requests to exercise the actual cooldown.
+        self.now = int(time.time())
+
+        def clock():
+            return self.now
+
+        self.enterContext(patch("time.time", clock))
+        self.run_async = run
+        self.native = native
+        self.channel = "#austin"
+        self.channel_key = pilot_events._public_key(self.channel)
+        self.trial_channel = None if self.deployment_review else "#testing"
+
+        async def configure_channel():
+            native.bridge.set_channel(1, self.channel, self.channel_key)
+            if self.trial_channel:
+                native.bridge.set_channel(
+                    6, self.trial_channel, pilot_events._public_key(self.trial_channel)
+                )
+
+        run(configure_channel())
+        # A second handset, which the station has not approved. Only the visitor tests use it.
+        self.visitor_identity = LocalIdentity(bytes(range(96, 128)))
+        staged = {}
+        if self.visitors != "off":
+            staged["visitors"] = self.visitors
+        if self.visitors == "named":
+            staged["visitor_keys"] = [self.visitor_identity.get_public_key().hex()]
+        if self.visitor_wywo:
+            staged["visitor_wywo"] = True
+        config = Config(
+            mode="ENABLED" if self.deployment_review else "PILOT",
+            deployment_review=self.deployment_review,
+            live_commands=True,
+            live_help=True,
+            linktest_live=self.linktest_scope,
+            operator_approved=True,
+            pilot_companion_key=station,
+            pilot_companion_name="console",
+            users={peer: "Tester"},
+            channels=(self.channel,),
+            trial_channel=self.trial_channel,
+            hold_policy=self.hold_policy,
+            community_review="Synthetic channel review"
+            if self.hold_policy == "APPROVED_MENTIONS"
+            else "",
+            linkiq=True,
+            wywo=True,
+            meshdiag=True,
+            **self.limits,
+            **staged,
+            **({"visitor_review": "Synthetic review of answering anyone."} if self.visitors == "open" else {}),
+        )
+        self.db = connect()
+        self.addCleanup(self.db.close)
+        self.commands = Commands(self.db, config, clock)
+        governor = Governor(self.db, config, self.commands, clock)
+        self.commands.on_leave = governor.forget
+        self.client = OpenHopPilot(
+            Path("/unused"),
+            "console",
+            station,
+            peer,
+            live_commands=True,
+            channels=config.channels,
+            trial_channel=self.trial_channel,
+            deployment_review=self.deployment_review,
+            linktest_live=self.linktest_scope,
+            visitors=self.visitors,
+            visitor_keys=tuple(staged.get("visitor_keys", ())),
+            visitor_wywo=self.visitor_wywo,
+        )
+        self.responder = LiveHelp(governor, self.client, station)
+        self.stream = pilot_events.frames(
+            native.bridge,
+            station,
+            peer,
+            run,
+            lambda: True,
+            native.daemon.dispatcher,
+            {
+                "mode": "commands-v1",
+                "live_commands": True,
+                "linktest_live": self.linktest_scope,
+                "name": "console",
+                "alias": "Tester",
+                "channels": [self.channel],
+                "trial_channel": self.trial_channel,
+                "hold_policy": config.hold_policy,
+                "community_review": config.community_review,
+                "service_mode": config.mode,
+                "deployment_review": self.deployment_review,
+                **staged,
+            }, linktest_live=self.linktest_scope, wywo_watches=self.dynamic_watches, wywo_all_posts=self.dynamic_watches, welcome=self.welcome,
+            # In service the client sends this as a header when it connects.
+            visitors=visitor_scope(staged["visitors"], staged.get("visitor_keys", ())) if staged.get("visitors") else None,
+            visitor_wywo=self.visitor_wywo,
+        )
+        self.addCleanup(self.stream.close)
+        greeting = {"type": "connected", "verified_channels": [self.channel]}
+        if self.welcome:
+            # In service the client sends the request as a header when it connects.
+            self.client.welcome = self.client._welcome_asked = True
+            greeting["welcome"] = True
+        if self.linktest_scope:
+            greeting["linktest_live"] = self.linktest_scope
+        if self.trial_channel:
+            greeting["verified_trial_channel"] = self.trial_channel
+        if self.visitors != "off":
+            greeting["visitors"] = self.visitors
+        if self.visitor_wywo:
+            greeting["visitor_wywo"] = True
+        actual = self.frame()
+        if self.dynamic_watches:
+            installed = actual.pop("available_channels")
+            self.assertTrue({self.channel, self.trial_channel} <= set(installed))
+            self.assertEqual(set(installed), self.client.wywo_available)
+            self.assertTrue(self.client.wywo_all_posts_negotiated)
+        self.assertEqual(actual, greeting)
+        self.assertFalse(self.responder.armed())
+        self.responder.arm()
+        self.sub = pilot_events._sessions[(id(native.bridge), peer)]
+        self.received_ack = asyncio.Event()
+
+        async def peer_sends_ack(pkt, **kwargs):
+            self.assertTrue(pkt.is_route_direct())
+            await native.bridge.process_received_packet(pkt)
+            self.received_ack.set()
+            return True
+
+        self.phone = RepeaterCompanionBridge(
+            LocalIdentity(bytes(range(32, 64))), peer_sends_ack
+        )
+        self.phone.contacts.add(Contact(public_key=native.sender, out_path_len=0))
+        native.daemon.dispatcher.register_fallback_handler(native.daemon.router.enqueue)
+
+        # Cross only the HTTP boundary in memory. Quote, route authorization,
+        # packet encoding and delivery still use the staged station packages.
+        def post(body, endpoint=None):
+            if self.dynamic_watches and endpoint == "/api/companion/wywo_watches":
+                self.assertEqual((body["station"], body["peer"], body["companion"]), (station, peer, "console"))
+                return run(pilot_events.configure_watches(
+                    native.bridge, peer, body["session"], body["channels"], body.get("all_posts"),
+                    body.get("visitor_watches")))
+            self.assertIsNone(endpoint)
+            addressed = native.peer
+            if "visitor" in body:
+                # As the endpoint does: a reply goes to the key the request names. The
+                # endpoint's own check of that key is tested in test_pilot_auth.py.
+                self.assertIn(self.visitors, ("named", "open"))
+                addressed = bytes.fromhex(body["pub_key"])
+            else:
+                self.assertEqual(body["pub_key"], peer)
+            result = run(
+                native.worker.process(
+                    native.daemon, native.bridge, body, native.sender, addressed
+                )
+            )
+            if body["operation"] == "quote" and "quote_token" in result:
+                pilot_events.track_quote(native.bridge, addressed.hex(), result["expected_ack"])
+            return result
+
+        self.enterContext(patch.object(self.client, "_post", side_effect=post))
+        self.enterContext(
+            patch("mesh_edge.live_openhop._resources_ok", return_value=True)
+        )
+
+    def frame(self):
+        event = json.loads(next(self.stream).removeprefix("data: "))
+        self.client._last_event = time.monotonic()
+        return self.client._event(event)
+
+    def receive(self, packet, *, expect_event=True, timeout=5):
+        wire = MemoryFrame(packet.write_to())
+        wire.edge_rx_metrics = (-106, -3.5)
+        self.run_async(
+            self.native.daemon.dispatcher._process_received_packet(
+                wire, *wire.edge_rx_metrics
+            )
+        )
+
+        async def wait_for_result():
+            if not expect_event:
+                router = self.native.daemon.router
+                while not router.queue.empty() or router._in_flight:
+                    await asyncio.sleep(0.005)
+                self.assertTrue(self.sub.queue.empty(), "unexpected pilot event")
+                return
+            while self.sub.queue.empty():
+                await asyncio.sleep(0.005)
+
+        self.run_async(asyncio.wait_for(wait_for_result(), timeout))
+
+    async def wait_for_request_ack(self, wire_index, expected_tag):
+        # The native DM handler schedules its protocol ACK independently of
+        # publishing the command. Match this request's ACK at the memory radio,
+        # then let the router finish its TX and the local copy of the packet.
+        router = self.native.daemon.router
+        expected_prefix = expected_tag.to_bytes(4, "little")
+        matched = False
+        while True:
+            for wire in self.native.radio.wires[wire_index:]:
+                wire_index += 1
+                packet = Packet()
+                packet.read_from(wire)
+                if (
+                    packet.get_payload_type() == AckHandler.payload_type()
+                    and packet.payload[:4] == expected_prefix
+                ):
+                    matched = True
+            if (
+                matched
+                and not router._inject_lock.locked()
+                and router.queue.empty()
+                and not router._in_flight
+            ):
+                return
+            await asyncio.sleep(0.005)
+
+    def request(self, text, *, await_protocol_ack=True, timeout=5):
+        self.now += 61
+        outgoing, expected_tag = PacketBuilder.create_text_message(
+            contact=self.phone.contacts.get_proxy_by_key(self.native.sender),
+            local_identity=self.phone._identity,
+            message=text,
+            message_type="direct",
+            attempt=0,
+            txt_type=0,
+            timestamp=self.now,
+        )
+        wire_index = len(self.native.radio.wires)
+        self.receive(outgoing, timeout=timeout)
+        self.assertFalse(
+            self.sub.queue.empty(),
+            "registered companion did not receive the synthetic DM",
+        )
+        event = self.frame()
+        self.assertEqual(event["request_id"], outgoing.calculate_packet_hash().hex())
+        if await_protocol_ack:
+            self.run_async(
+                asyncio.wait_for(self.wait_for_request_ack(wire_index, expected_tag), 5)
+            )
+        return event
+
+    def exchange(self, event, before_ack=None, session=None, *, immediate=False):
+        before = len(self.native.radio.wires)
+        if session:
+            session.events.put_nowait((session.generation, time.monotonic(), event))
+            session.drain()
+            if immediate:
+                self.assertIsNone(session.pending_dm)
+            else:
+                self.assertIsNotNone(session.pending_dm)
+                self.run_async(asyncio.sleep(REQUEST_GRACE_SECONDS + 0.01))
+                session.drain()
+            self.assertEqual(session.last_decision, "IN_FLIGHT")
+        else:
+            self.assertEqual(self.responder.handle(event), "IN_FLIGHT")
+        replies = []
+        for data in self.native.radio.wires[before:]:
+            packet = Packet()
+            packet.read_from(data)
+            if packet.get_payload_type() == 2:
+                replies.append(packet)
+        self.assertEqual(len(replies), 1)
+        self.assertTrue(replies[0].is_route_direct())
+        if before_ack:
+            before_ack()
+        self.received_ack.clear()
+        self.run_async(self.phone.process_received_packet(replies[0]))
+        self.run_async(asyncio.wait_for(self.received_ack.wait(), 3))
+        ack = self.frame()
+        self.assertEqual(ack["type"], "ack")
+        if session:
+            session.events.put_nowait((session.generation, time.monotonic(), ack))
+            session.drain()
+            self.assertEqual(session.status()["last_delivery_state"], "ACKNOWLEDGED")
+        else:
+            self.assertTrue(self.responder.acknowledge(ack["tag"]))
+        self.assertEqual(self.responder.handle(event), "duplicate request")
+        with self.assertRaises(queue.Empty):
+            self.sub.queue.get_nowait()
+        return replies[0].decrypted["text"]
+
+
+class LiveLinkTestRoundTrip(PilotHarness):
+    linktest_scope = "#bot"
+
+    def live_feature(self, answers=None):
+        from mesh_edge.inference import Headroom
+        from mesh_edge.linktest_live import LiveLinkTest
+        from mesh_edge.linktest_shadow import Shadow
+
+        from mesh_edge import features
+
+        shadow = Shadow(self.db, {}, clock=lambda: self.now)
+        config = self.responder.governor.config
+        governor = self.responder.governor
+        # Wired as the service wires it (mesh_edge/service.py).
+        return LiveLinkTest(shadow, config, {}, None, Headroom, answers=answers,
+                            welcome=lambda: governor.commands.tour_intro() if governor.welcome_owed() else None,
+                            describe=lambda question, previous, topic=None: features.describe(
+                                question, config, previous, topic=topic))
+
+    def public_exchange(self, command, path=b""):
+        from openhop_core.protocol.crypto import CryptoUtils
+        from repeater.web.bot_events import BOT_KEY
+        from repeater.web.bot_reply import BotReplies
+        from mesh_edge.live_openhop import BOT_REPLY
+
+        native = BotReplies()
+        def public_post(body, endpoint):
+            self.assertEqual(endpoint, BOT_REPLY)
+            if body["operation"] == "send":
+                self.assertFalse(self.db.in_transaction)
+                self.assertEqual(self.db.execute("SELECT count(*) FROM linktest_channel_receipts").fetchone()[0], 1)
+            return self.run_async(native.process(self.native.daemon, self.native.bridge, body,
+                                                 self.native.sender, self.native.peer))
+        request = PacketBuilder.create_group_datagram(
+            "#bot", self.phone._identity, command, "Joe", [{"name":"#bot","secret":BOT_KEY}], self.now)
+        request.set_path(path)
+        self.receive(request)
+        event = self.frame()
+        self.assertEqual((event["via"], event["sender"], event["text"]), ("channel", "Joe", command.upper()))
+        self.assertNotIn("public_key", event)
+        feature = self.live_feature()
+        session = PilotSession(self.client, self.responder, linktest_live=feature.answer,
+                               linktest_admitted=feature.admitted)
+        session.connected, session.generation = True, 1
+        session.events.put((1,time.monotonic(),event))
+        session.drain()
+        self.run_async(asyncio.sleep(REQUEST_GRACE_SECONDS + 0.02))
+        with patch.object(self.client,"_post",side_effect=public_post):
+            before = len(self.native.radio.wires)
+            session.drain()
+            self.assertEqual(session.last_linktest_decision, "SUBMITTED")
+            self.assertEqual(len(self.native.radio.wires), before + 1)
+            pkt = Packet()
+            pkt.read_from(self.native.radio.wires[-1])
+            self.assertEqual((pkt.get_payload_type(), pkt.is_route_flood()), (5, True))
+            plain = CryptoUtils.mac_then_decrypt(BOT_KEY, BOT_KEY.ljust(32,b"\0"), bytes(pkt.payload[1:]))
+            line = plain[5:].rstrip(b"\0").decode()
+            self.assertLessEqual(len(line.encode()), 150)
+            quote_ms = self.db.execute("SELECT estimated_ms FROM delivery_transactions").fetchone()[0]
+            manager = self.native.engine.airtime_budgets.for_radio(None)
+            self.assertEqual(quote_ms, manager.calculate_airtime(len(self.native.radio.wires[-1])))
+            name, addressed_reply = line.split(": ", 1)
+            self.assertEqual(name, "console")
+            self.assertTrue(addressed_reply.startswith("@[Joe] "), addressed_reply)
+            self.assertEqual(self.responder.governor.send_linktest(event, self.native.sender.hex(), self.client,
+                                                                   addressed_reply), "duplicate request")
+            self.assertEqual(len(self.native.radio.wires), before + 1)
+            return addressed_reply
+
+    def test_public_request_reaches_worker_and_returns_one_mention_on_same_channel(self):
+        self.assertTrue(self.public_exchange("llm alive").startswith("@[Joe] Online."))
+
+    def test_public_direct_ping_reports_snr_from_this_reception(self):
+        self.assertIn("Pong, direct. I hear you at SNR -3.5 dB.", self.public_exchange("llm ping"))
+
+    def test_public_relayed_ping_labels_the_last_hop(self):
+        reply = self.public_exchange("llm ping", bytes.fromhex("12ab"))
+        self.assertIn("Pong via 2 repeaters (12>ab). I heard the last one, ab, at SNR -3.5 dB: its signal, not yours.", reply)
+
+    def test_public_path_returns_the_observed_relay_hashes_in_order(self):
+        reply = self.public_exchange("llm path", bytes.fromhex("12ab"))
+        self.assertIn("you>12>ab>me: 2 repeaters", reply)
+
+    def test_approved_dm_ping_receives_directed_answer_and_transport_ack(self):
+        event = self.request("llm ping")
+        self.assertEqual((event["via"],event["text"]), ("dm","LLM PING"))
+        before = len(self.native.radio.wires)
+        # Empty archives have no modulation-specific reference. The production
+        # responder still reports exactly what the verified physical RX supplied.
+        text = self.live_feature().answer(event)
+        self.assertIsInstance(text, str)
+        self.assertIn("SNR", text)
+        self.assertEqual(self.responder.governor.send_linktest(event,self.native.sender.hex(),self.client,text),
+                         "IN_FLIGHT")
+        self.assertEqual(len(self.native.radio.wires), before+1)
+        pkt = Packet()
+        pkt.read_from(self.native.radio.wires[-1])
+        self.assertTrue(pkt.is_route_direct())
+        self.run_async(self.phone.process_received_packet(pkt))
+        self.run_async(asyncio.wait_for(self.received_ack.wait(),3))
+        self.assertTrue(self.responder.acknowledge(self.frame()["tag"]))
+        self.assertEqual(pkt.decrypted["text"],text)
+
+    def test_private_link_commands_reach_the_approved_handset_while_public_stage_is_live(self):
+        mesh = "Mesh here, last 10 min: 3.2 packets/min heard. Normal for this site."
+        feature = self.live_feature({"mesh": lambda key, obs: mesh})
+        session = PilotSession(self.client, self.responder, linktest_live=feature.answer,
+                               linktest_admitted=feature.admitted)
+        session.connected, session.generation = True, 1
+        no_route = "I can't see the route: a DM over a saved path arrives without it."
+        requests = (
+            ("llm alive", "LLM ALIVE", "Online. Try ping, path, health or HELP."),
+            ("llm help", "LLM HELP", "PING = how well I hear you. PATH = your route. MULTI = all routes in 6 s."),
+            ("llm about", "LLM ABOUT", "Link-test bot at station"),
+            # These directed DM packets do not record the traversed route.
+            ("llm ping", "LLM PING", "Pong. SNR -3.5 dB, but this DM used a saved path, so I can't tell if I heard you or a "
+                                      "repeater."),
+            ("ping", "LLM PING", "Reset Path on my contact, then ping."),
+            ("llm path", "LLM PATH", no_route),
+            ("llm multi", "LLM MULTI", "this DM used a saved path: one route, which I can't see."),
+            ("llm trace", "LLM TRACE", "trace is not available on this station."),
+            ("llm health", "LLM HEALTH", "Station is up."),
+            # A question in plain words is answered from the same measurements, and says what it understood.
+            ("How did my signal reach you?", "LLM ASK", no_route),
+            ("hey bot, can you hear me?", "LLM ASK", "Signal: SNR -3.5 dB, but this DM used a saved path"),
+            ("is the station ok?", "LLM ASK", "Station is up."),
+            ("how busy is the mesh tonight", "LLM ASK", mesh),
+            # What the station offers is told from its own lines (mesh_edge/features.py).
+            ("what can you do", "LLM ASK", "I can test your signal (PING), log it (LINK), show mesh traffic (MESH)"),
+            ("can i delete what you keep about me", "LLM ASK", "Send LEAVE and I delete everything I keep about you"),
+            ("what is for dinner?", "LLM ASK", "Not sure what you asked. Try: can you hear me?"),
+        )
+        for raw, command, expected in requests:
+            with self.subTest(command=command):
+                self.now += 601  # Independent requests outside each governor window.
+                event = self.request(raw, timeout=9 if command == "LLM MULTI" else 5)
+                self.assertEqual((event["via"], event["text"]), ("dm", command))
+                self.assertEqual(event["public_key"], self.native.peer.hex())
+                before = len(self.native.radio.wires)
+                session.events.put((session.generation, time.monotonic(), event))
+                session.drain()
+                self.run_async(asyncio.sleep(REQUEST_GRACE_SECONDS + 0.02))
+                session.drain()
+                self.assertEqual(session.last_linktest_decision, "IN_FLIGHT")
+                self.assertEqual(len(self.native.radio.wires), before + 1)
+                reply = Packet()
+                reply.read_from(self.native.radio.wires[-1])
+                self.assertTrue(reply.is_route_direct())
+                self.received_ack.clear()
+                self.run_async(self.phone.process_received_packet(reply))
+                self.run_async(asyncio.wait_for(self.received_ack.wait(), 3))
+                ack = self.frame()
+                session.events.put((session.generation, time.monotonic(), ack))
+                session.drain()
+                self.assertEqual(session.status()["last_linktest_decision"], "ACKNOWLEDGED")
+                self.assertIn(expected, reply.decrypted["text"])
+                self.assertLessEqual(len(reply.decrypted["text"].encode()), 150)
+        # A sign-off is received and understood, and nothing is transmitted for it.
+        for text in ("ok thanks, 73", "ok"):
+            self.now += 601
+            event = self.request(text)
+            self.assertEqual((event["text"], event["question"]), ("LLM ASK", text))
+            before = len(self.native.radio.wires)
+            session.events.put((session.generation, time.monotonic(), event))
+            session.drain()
+            self.run_async(asyncio.sleep(REQUEST_GRACE_SECONDS + 0.02))
+            session.drain()
+            self.assertEqual(session.last_linktest_decision, "silent")
+            self.assertEqual(len(self.native.radio.wires), before)
+        self.now += 601
+        legacy = self.request("help?")
+        self.assertEqual((legacy["type"], legacy["text"]), ("dm", "HELP"))
+        text = self.exchange(legacy, session=session)
+        self.assertTrue(text.startswith("Send HELP and a topic: "), text)
+        for topic in ("PING", "WYWO", "LINK", "MESH", "1 reply/min, 3 per 10 min"):
+            self.assertIn(topic, text)
+        self.assertLessEqual(len(text.encode()), 120)
+        # HELP PING is an edge command now, and gives the link-test bot's own help line.
+        self.now += 601
+        topic = self.request("help ping")
+        self.assertEqual((topic["type"], topic["text"]), ("dm", "HELP PING"))
+        self.assertIn("PING = how well I hear you.", self.exchange(topic, session=session))
+
+    def test_full_150_byte_linktest_dm_has_a_physical_cost_and_legacy_stays_120(self):
+        event = self.request("llm help")
+        text = "é" * 75
+        stamp = int(self.now)
+        with self.assertRaises(ValueError):
+            self.client.quote(self.native.peer.hex(), text, stamp, request_id=event["request_id"])
+        with self.assertRaises(ValueError):
+            self.client.quote(self.native.peer.hex(), text + "x", stamp, request_id=event["request_id"],
+                              linktest=True)
+        state = self.responder.governor.send_linktest(event, self.native.sender.hex(), self.client, text)
+        self.assertEqual(state, "IN_FLIGHT")
+        wire = self.native.radio.wires[-1]
+        manager = self.native.engine.airtime_budgets.for_radio(None)
+        actual_quote = self.db.execute("SELECT estimated_ms FROM delivery_transactions").fetchone()[0]
+        self.assertEqual(actual_quote, manager.calculate_airtime(len(wire)))
+        packet = Packet()
+        packet.read_from(wire)
+        self.run_async(self.phone.process_received_packet(packet))
+        self.run_async(asyncio.wait_for(self.received_ack.wait(), 3))
+        self.assertTrue(self.responder.acknowledge(self.frame()["tag"]))
+        self.assertEqual(packet.decrypted["text"], text)
+
+
+class CommandRoundTrip(PilotHarness):
+    def test_operator_discovery_governor_reservation_validated_by_native_transport(self):
+        from repeater.web.manual_advert import ManualAdvert
+        gov = self.responder.governor
+        self.native.daemon.advert_helper = None
+        sign_key = "65"*32
+        gov.kill()
+        gov.config = gov.config.updated({"allow_manual_advert": True, "manual_advert_key": sign_key})
+        self.responder.arm()
+        native = ManualAdvert()
+
+        def post(body, endpoint):
+            self.assertEqual(endpoint, "/api/companion/manual_advert")
+            self.assertNotIn(sign_key, str(body))
+            if body["operation"] == "send":
+                self.assertFalse(self.db.in_transaction)
+                reserved = self.db.execute("SELECT token FROM manual_advert_receipts").fetchone()["token"]
+                self.assertIn(reserved, body["proof"]["statement"].split("|"))
+            return self.run_async(native.process(
+                self.native.daemon, self.native.bridge, "console", self.native.sender,
+                body["operation"], body.get("quote_token"), signing_key=sign_key, proof=body.get("proof"),
+            ))
+
+        with patch.object(self.client, "_post", side_effect=post):
+            before = len(self.native.radio.wires)
+            request = "23"*16
+            action = gov.manual_advert(self.native.sender.hex(), self.client, request)
+            self.assertEqual(action, "submitted single local advert")
+            self.assertEqual(gov.manual_advert(self.native.sender.hex(), self.client, request), "duplicate request")
+            self.assertEqual(len(self.native.radio.wires), before + 1)
+
+    def test_directed_link_request_unknown_origin_with_receiver_ack(self):
+        # Simulate a protocol ACK that still owns the TX path past the old
+        # 250 ms sleep. The quote can proceed after its actual completion.
+        original_send = self.native.radio.send
+
+        async def slow_radio_send(data):
+            await asyncio.sleep(0.35)
+            return await original_send(data)
+
+        with patch.object(self.native.radio, "send", slow_radio_send):
+            event = self.request("lInK")
+        self.assertEqual(event["observation"]["route"], "unknown")
+        text = self.exchange(event)
+        self.assertEqual(text, "I can't tell if I heard you or a repeater (SNR -3.5 dB): a saved path was used. "
+                               "Reset Path on my contact, then LINK.")
+        self.assertEqual(self.responder.status()["acknowledged_24h"], 1)
+
+    def text_frames(self, start):
+        frames = []
+        for data in self.native.radio.wires[start:]:
+            packet = Packet()
+            packet.read_from(data)
+            if packet.get_payload_type() == 2:
+                frames.append(packet)
+        return frames
+
+    def finish(self, reply):
+        self.received_ack.clear()
+        self.run_async(self.phone.process_received_packet(reply))
+        self.run_async(asyncio.wait_for(self.received_ack.wait(), 3))
+        self.assertTrue(self.responder.acknowledge(self.frame()["tag"]))
+        return reply.decrypted["text"]
+
+    def test_reply_refused_while_the_radio_is_busy_goes_out_once_it_is_free(self):
+        # Other traffic holds the repeater's transmitter when the worker first
+        # asks. The native quote refuses and leaves the request open, so the
+        # same reply goes out on a later pass: one transmission, one debit.
+        event = self.request("MESH")
+        gov, lock = self.responder.governor, self.native.engine._tx_lock
+        before = len(self.native.radio.wires)
+        self.run_async(lock.acquire())
+        self.assertEqual(self.responder.handle(event), "DEFERRED")
+        self.now += 1
+        self.assertEqual(self.responder.resume()[1], "DEFERRED")
+        self.assertFalse(self.text_frames(before))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM delivery_transactions").fetchone()[0], 0)
+
+        async def free():
+            lock.release()
+
+        self.run_async(free())
+        self.now += 1
+        self.assertEqual(self.responder.resume()[1], "IN_FLIGHT")
+        replies = self.text_frames(before)
+        self.assertEqual(len(replies), 1)
+        self.assertTrue(replies[0].is_route_direct())
+        self.assertTrue(self.finish(replies[0]))
+        self.assertIsNone(self.responder.resume())
+        self.assertEqual(len(self.text_frames(before)), 1)
+        self.assertEqual(self.responder.status()["attempts_24h"], 1)
+        self.assertEqual(self.responder.status()["acknowledged_24h"], 1)
+        self.assertEqual(gov.retries, {"deferred": 1, "sent_after_wait": 1, "gave_up": 0})
+        self.assertEqual(self.responder.handle(event), "duplicate request")
+
+    def test_send_turned_away_before_transmit_is_repeated_and_charged_once(self):
+        # The quote was good, but the route changed during the transmit jitter.
+        # The station's last-moment guard declines, nothing is sent, the debit is
+        # taken back and the request stays open for one real transmission.
+        event = self.request("MESH")
+        before = len(self.native.radio.wires)
+        schedule = self.native.engine.schedule_retransmit
+
+        async def route_lost(*args, **kwargs):
+            self.native.set_route(-1, b"")
+            return await schedule(*args, **kwargs)
+
+        with patch.object(self.native.engine, "schedule_retransmit", route_lost):
+            self.assertEqual(self.responder.handle(event), "DEFERRED")
+        self.assertFalse(self.text_frames(before))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM delivery_transactions").fetchone()[0], 0)
+        self.now += 1
+        self.assertEqual(self.responder.resume()[1], "unknown route")
+        self.native.set_route(0, b"")
+
+        event = self.request("MESH")
+        before = len(self.native.radio.wires)
+        calls = []
+
+        async def route_lost_once(*args, **kwargs):
+            if not calls:
+                self.native.set_route(-1, b"")
+            calls.append(1)
+            return await schedule(*args, **kwargs)
+
+        with patch.object(self.native.engine, "schedule_retransmit", route_lost_once):
+            self.assertEqual(self.responder.handle(event), "DEFERRED")
+            self.native.set_route(0, b"")
+            self.now += 1
+            self.assertEqual(self.responder.resume()[1], "IN_FLIGHT")
+        replies = self.text_frames(before)
+        self.assertEqual(len(replies), 1)
+        self.assertTrue(self.finish(replies[0]))
+        self.assertEqual(self.responder.status()["attempts_24h"], 1)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM delivery_transactions").fetchone()[0], 1)
+
+    def test_flooded_command_heard_three_times_gets_one_path_return_and_one_reply(self):
+        # A handset's first message, or one sent after Reset Path, is a flood. The
+        # station hears it direct and again from each repeater. The repeater daemon
+        # leaves duplicate filtering to its forwarding engine, so every copy
+        # reaches the companion.
+        self.native.daemon.dispatcher.dedupe_enabled = False
+        self.native.daemon.path_helper = None
+        session = PilotSession(self.client, self.responder, self.commands.collect)
+        session.connected, session.generation = True, 1
+        self.now += 61
+        outgoing, _ = PacketBuilder.create_text_message(
+            contact=self.phone.contacts.get_proxy_by_key(self.native.sender),
+            local_identity=self.phone._identity, message="HELP", attempt=0, txt_type=0,
+            timestamp=self.now,
+        )
+        outgoing.header = (outgoing.header & ~3) | 1
+        start = len(self.native.radio.wires)
+        self.receive(outgoing)
+        event = self.frame()
+        self.assertEqual((event["text"], event["observation"]["route"]), ("HELP", "direct"))
+        session.events.put_nowait((1, time.monotonic(), event))
+        session.drain()
+        for path in (bytes.fromhex("0d"), bytes.fromhex("a57e")):
+            copy = Packet()
+            copy.read_from(outgoing.write_to())
+            copy.set_path(path)
+            self.receive(copy, expect_event=False)
+        decisions = []
+        for _ in range(16):
+            self.run_async(asyncio.sleep(0.25))
+            self.now += 0.25
+            session.drain()
+            decisions.append(session.last_decision)
+            if session.last_decision == "IN_FLIGHT":
+                break
+        self.assertEqual(decisions[-1], "IN_FLIGHT", decisions)
+        sent = []
+        for data in self.native.radio.wires[start:]:
+            packet = Packet()
+            packet.read_from(data)
+            sent.append(packet)
+        self.assertEqual(len([p for p in sent if p.get_payload_type() == 8]), 1)
+        replies = [p for p in sent if p.get_payload_type() == 2]
+        self.assertEqual(len(replies), 1)
+        self.assertTrue(replies[0].is_route_direct())
+        self.received_ack.clear()
+        self.run_async(self.phone.process_received_packet(replies[0]))
+        self.run_async(asyncio.wait_for(self.received_ack.wait(), 3))
+        self.assertIn("HELP", replies[0].decrypted["text"])
+        session.events.put_nowait((1, time.monotonic(), self.frame()))
+        session.drain()
+        self.assertEqual(session.status()["last_delivery_state"], "ACKNOWLEDGED")
+        self.assertEqual(self.responder.status()["attempts_24h"], 1)
+
+    def test_reviewed_mention_to_consenting_peer_cleared_by_native_ack(self):
+        self.assertIn("Save every @mention of you on #austin for 24h?", self.exchange(self.request("REG")))
+        self.assertIn("You are signed up.", self.exchange(self.request("YES")))
+        body = "@[Tester] Antenna test complete."
+        packet = PacketBuilder.create_group_datagram(
+            self.channel,
+            LocalIdentity(bytes(reversed(range(32)))),
+            body,
+            "Rowan",
+            [{"name": self.channel, "secret": self.channel_key.hex()}],
+            self.now,
+        )
+        self.receive(packet)
+        self.assertFalse(
+            self.sub.queue.empty(), "channel subscription missed the addressed reply"
+        )
+        event = self.frame()
+        self.assertEqual(self.commands.collect(event), "held")
+        self.assertEqual(self.commands.collect(event), "duplicate reception")
+        self.assertEqual(self.responder.status()["attempts_24h"], 2)
+
+        def check_reserved():
+            item = self.db.execute("SELECT state,body FROM held_messages").fetchone()
+            self.assertEqual(tuple(item), ("IN_FLIGHT", body))
+
+        text = self.exchange(self.request("?"), before_ack=check_reserved)
+        self.assertEqual(text, f"1 held. {self.channel} Rowan? “{body}”")
+        self.assertEqual(self.commands.aggregates()["held"], 0)
+        self.assertEqual(self.responder.status()["acknowledged_24h"], 3)
+        self.assertEqual(self.commands.collect(event), "duplicate reception")
+
+    def test_entire_pilot_command_vocabulary_over_directed_dms(self):
+        cases = (
+            ("HELP", "Send HELP and a topic: LINK"),
+            ("HELP LINK", "LINK HIST"),
+            ("HELP MESH", "packets I heard per minute"),
+            # Link tests and chat are not live in this harness, and the topics say so.
+            ("HELP PING", "PING (link tests) is switched off on this station."),
+            ("HELP CHAT", "AI chat is switched off at this station."),
+            # One reply a minute and three in ten minutes cannot carry a tour, so TOUR is
+            # answered with the HELP line. TourRoundTrip below runs one under looser limits.
+            ("TOUR", "Send HELP and a topic: LINK (signal log), MESH (traffic), WYWO (missed mentions). 1 reply/min"),
+            ("HELP WYWO", "HELP WYWO MORE, HELP WYWO MODE, HELP WYWO CHANNELS, HELP WYWO TRIAL"),
+            ("HELP WYWO MODE", "WYWO MENTIONS"),
+            ("HELP WYWO CHANNELS", "WYWO ADD #name"),
+            ("HELP WYWO MORE", "LEAVE"),
+            ("HELP WYWO TRIAL", "WYWO TEST #testing"),
+            ("MESH", "No traffic figures right now"),
+            ("REG", "Save every @mention of you on #austin for 24h?"),
+            ("YES", "You are signed up."),
+            ("WYWO CHANNELS", "#austin"),
+            ("?", "No held replies"),
+            ("M", "No held replies"),
+            ("PAUSE", "Paused: no new replies will be saved for you."),
+            ("RESUME", "Resumed: channel replies to you are being saved again."),
+            ("LINK ON", "Reply YES within 10 min."),
+            ("YES", "Link history is on."),
+            ("LINK", "(SNR -3.5 dB): a saved path was used."),
+            ("LINK PATH", "I can't see the route: a DM over a saved path arrives without it."),
+            ("LINK ADVICE", "No advice yet: over a saved path I can't tell"),
+            ("LINK HIST", "replies confirmed."),
+            ("LINK OFF", "disabled and deleted"),
+            ("CLEAR", "Held replies cleared"),
+            ("WYWO TEST #TESTING", "@[Tester] WYWO "),
+            ("WYWO TEST", "Practice: I am holding a sample reply"),
+            ("LEAVE", "Everything I kept about you is deleted: registration, held replies, link history."),
+        )
+        # WYWO CHANNELS and its page-number form share the argument parser.
+        self.assertEqual({command for command, _ in cases}, COMMANDS | {"WYWO CHANNELS"})
+        for command, expected in cases:
+            if command == "LINK ON":
+                # The complete vocabulary now spans two days at the default daily quota.
+                self.now += 86400
+            with self.subTest(command=command):
+                # At four-minute intervals the real per-user limits still apply,
+                # and each consent confirmation arrives before its ten-minute expiry.
+                self.now += 179
+                text = self.exchange(self.request(command))
+                self.assertIn(expected, text)
+                self.assertLessEqual(len(text.encode()), 120)
+        counts = self.commands.aggregates()
+        self.assertEqual((counts["registrations"], counts["link_opt_ins"]), (0, 0))
+        # Use a fresh daily allowance to exercise the spelling variants over the same transport.
+        self.now += 86400
+        for typed, command, expected in (("help?", "HELP", "WYWO (missed mentions)"),
+                                         ("Link status", "LINK", "(SNR -3.5 dB): a saved path was used."),
+                                         ("mesh info!", "MESH", "No traffic figures right now"),
+                                         ("link help", "HELP LINK", "LINK HIST"),
+                                         ("wywo", "HELP WYWO", "HELP WYWO CHANNELS"),
+                                         ("y", "YES", "No question is open for your YES")):
+            with self.subTest(typed=typed):
+                self.now += 179
+                event = self.request(typed)
+                self.assertEqual(event["text"], command)
+                text = self.exchange(event)
+                self.assertIn(expected, text)
+                self.assertLessEqual(len(text.encode()), 120)
+
+    def test_unregistered_practice_via_pilot_session_with_native_acks(self):
+        session = PilotSession(self.client, self.responder, self.commands.collect)
+        session.connected = True
+        session.generation = 1
+        confirmation = self.exchange(
+            self.request("WYWO TEST", await_protocol_ack=False), session=session
+        )
+        self.assertIn("Practice: I am holding a sample reply for you for 15 min.", confirmation)
+        self.assertEqual(self.commands.aggregates()["registrations"], 0)
+        self.assertFalse(self.db.execute("SELECT 1 FROM subscriptions").fetchone())
+
+        def check_reserved():
+            row = self.db.execute("SELECT state, channel FROM held_messages").fetchone()
+            self.assertEqual(tuple(row), ("IN_FLIGHT", "Local practice"))
+
+        text = self.exchange(
+            self.request("?", await_protocol_ack=False),
+            before_ack=check_reserved,
+            session=session,
+        )
+        self.assertEqual(text, "Local test “@[Tester] OK”")
+        self.assertEqual(self.commands.aggregates()["held"], 0)
+        self.assertEqual(self.responder.status()["acknowledged_24h"], 2)
+
+
+class FollowUpHarness(PilotHarness):
+    """A session, a handset that acknowledges, and limits loose enough for a tour, as on the station."""
+
+    limits = dict(dm_cooldown_seconds=0, user_per_10m=30, global_per_10m=30, global_per_day=1000)
+
+    def setUp(self):
+        super().setUp()
+        self.session = PilotSession(self.client, self.responder)
+        self.session.connected, self.session.generation = True, 1
+        self.governor = self.responder.governor
+        self.pages = self.governor.commands.tour_pages()
+        self.assertEqual(len(self.pages), 4)     # link reports, held replies, mesh traffic, and the closing message
+        if not self.welcome:
+            self.governor.mark_welcomed()
+
+    def texts(self, start):
+        found = []
+        for data in self.native.radio.wires[start:]:
+            packet = Packet()
+            packet.read_from(data)
+            if packet.get_payload_type() == 2:
+                found.append(packet)
+        return found
+
+    def acknowledge(self, packet):
+        """The handset receives it and acknowledges. Returns the text it read."""
+        self.assertTrue(packet.is_route_direct())
+        self.received_ack.clear()
+        self.run_async(self.phone.process_received_packet(packet))
+        self.run_async(asyncio.wait_for(self.received_ack.wait(), 3))
+        ack = self.frame()
+        self.assertEqual(ack["type"], "ack")
+        self.session.events.put_nowait((self.session.generation, time.monotonic(), ack))
+        self.session.drain()
+        return packet.decrypted["text"]
+
+    def first_reply(self, event):
+        before = len(self.native.radio.wires)
+        self.session.events.put_nowait((self.session.generation, time.monotonic(), event))
+        self.session.drain()
+        self.run_async(asyncio.sleep(REQUEST_GRACE_SECONDS + 0.01))
+        self.session.drain()
+        self.assertEqual(self.session.last_decision, "IN_FLIGHT")
+        (reply,) = self.texts(before)
+        return reply
+
+    def after(self, seconds):
+        """Let time pass and give the session its turn. What it transmitted."""
+        before = len(self.native.radio.wires)
+        self.now += seconds
+        self.session.drain()
+        return self.texts(before)
+
+
+class TourRoundTrip(FollowUpHarness):
+    """One message, five transmissions: through the plugin, the reply guard and the radio."""
+
+    def test_tour_is_the_introduction_and_four_messages_one_at_a_time_and_then_nothing(self):
+        from mesh_edge.tour import GAP_SECONDS, follow_up_id
+        commands = self.governor.commands
+        event = self.request("tour")
+        self.assertEqual((event["text"], event["follow_ups"]), ("TOUR", 4))
+        got = [self.acknowledge(self.first_reply(event))]
+        self.assertEqual(got, [commands.tour_intro()])
+        for number in (1, 2, 3, 4):
+            self.assertEqual(self.after(GAP_SECONDS - 1), [], number)      # not before the gap is over
+            (message,) = self.after(1)
+            # Until it is acknowledged, time alone sends nothing more.
+            self.assertEqual(self.after(GAP_SECONDS + 5), [], number)
+            got.append(self.acknowledge(message))
+        self.assertEqual(got, [commands.tour_intro(), *self.pages])
+        self.assertTrue(all(len(text.encode()) <= 120 for text in got))
+        self.assertEqual(self.responder.status()["tour"]["last_end"], "completed")
+        self.assertEqual(self.responder.status()["acknowledged_24h"], 5)
+        # Every follow-up the station granted is spent, there is no fifth, and time sends nothing more.
+        self.assertEqual(self.after(60), [])
+        for number in (1, 2, 3, 4, 5):
+            self.assertIsNone(self.sub.grants.available(follow_up_id(event["request_id"], number)), number)
+        # The next message is an ordinary one: one reply.
+        other = self.request("mesh")
+        self.assertNotIn("follow_ups", other)
+        self.assertIn("No traffic figures", self.acknowledge(self.first_reply(other)))
+        self.assertEqual(self.after(GAP_SECONDS + 60), [])
+
+    def test_a_message_from_the_person_ends_the_tour_in_the_worker_and_at_the_station(self):
+        from mesh_edge.tour import GAP_SECONDS, follow_up_id
+        event = self.request("tour")
+        self.acknowledge(self.first_reply(event))
+        (message,) = self.after(GAP_SECONDS)
+        self.assertEqual(self.acknowledge(message), self.pages[0])
+        other = self.request("link")
+        self.assertIn("SNR", self.acknowledge(self.first_reply(other)))
+        self.assertEqual(self.responder.status()["tour"]["last_end"], "superseded by a newer request")
+        self.assertEqual(self.after(GAP_SECONDS + 60), [])
+        # The station refuses by itself, whatever a worker asks: no quote for what was left.
+        for number in (2, 3, 4):
+            answer = self.client.quote(self.native.peer.hex(), "more", self.now,
+                                       request_id=follow_up_id(event["request_id"], number))
+            self.assertEqual(answer, {"learned_directed": False,
+                                      "refusal": "authenticated command consumed or expired"}, number)
+        self.assertEqual(self.after(5), [])
+
+    def test_tour_messages_wait_while_the_repeater_has_used_half_of_its_minute(self):
+        from mesh_edge.tour import GAP_SECONDS, RETRY_SECONDS
+        event = self.request("tour")
+        self.acknowledge(self.first_reply(event))
+        manager = self.native.engine.airtime_mgr
+        manager.record_tx(manager.get_stats()["max_airtime_ms"] * 0.5)      # the repeater has been forwarding
+        self.assertEqual(self.after(GAP_SECONDS), [])
+        for _ in range(4):
+            self.assertEqual(self.after(RETRY_SECONDS), [])
+        tour = self.responder.status()["tour"]
+        self.assertEqual((tour["active"], tour["sent"]), (True, 0))
+        # It waits in its own place: the one slot for a reply a person is waiting for stays free.
+        self.assertIsNone(self.governor.deferred)
+        # A minute later that traffic has left the window, and the tour carries on.
+        (message,) = self.after(60)
+        self.assertEqual(self.acknowledge(message), self.pages[0])
+
+
+class WelcomeRoundTrip(FollowUpHarness):
+    """The first ordinary message of a handset that has not had its welcome."""
+
+    welcome = True
+
+    def test_first_message_gets_its_answer_and_then_the_tour_once(self):
+        from mesh_edge.tour import GAP_SECONDS
+        commands = self.governor.commands
+        self.assertTrue(self.governor.welcome_owed())
+        # Signing up is not the message that is welcomed, and it does not use the welcome up.
+        consent = self.request("reg")
+        self.assertNotIn("follow_ups", consent)
+        self.assertIn("Save every @mention of you", self.acknowledge(self.first_reply(consent)))
+        self.assertEqual(self.after(GAP_SECONDS + 5), [])
+        self.assertTrue(self.governor.welcome_owed())
+        event = self.request("help")
+        self.assertEqual((event["text"], event["follow_ups"]), ("HELP", 4))
+        got = [self.acknowledge(self.first_reply(event))]
+        self.assertEqual(got, [commands.help_text()])
+        for _ in self.pages:
+            (message,) = self.after(GAP_SECONDS)
+            got.append(self.acknowledge(message))
+        self.assertEqual(got[1:], commands.tour_pages(welcome=True))
+        self.assertTrue(got[1].startswith("Welcome! Tour 1/4: "))
+        self.assertEqual(got[2:], self.pages[1:])
+        self.assertFalse(self.governor.welcome_owed())
+        self.assertEqual(self.after(60), [])
+        # Later messages are ordinary ones.
+        later = self.request("help")
+        self.assertNotIn("follow_ups", later)
+        self.acknowledge(self.first_reply(later))
+        self.assertEqual(self.after(GAP_SECONDS + 60), [])
+
+
+class VisitorHarness(PilotHarness):
+    """A second handset that the station has not approved, and the worker's desk for such people."""
+
+    linktest_scope = "dm"
+    visitors = "open"
+    limits = dict(dm_cooldown_seconds=0, user_per_10m=30, global_per_10m=30, global_per_day=1000)
+    mesh = "Mesh here, last 10 min: 3.2 packets/min heard. Normal for this site."
+
+    def setUp(self):
+        super().setUp()
+        from mesh_edge.linktest import LinkTest
+        from mesh_edge.linktest_shadow import Shadow
+        from mesh_edge.visitors import VisitorDesk
+
+        native = self.native
+        self.governor = self.responder.governor
+        self.station = native.sender.hex()
+        self.visitor_key = self.visitor_identity.get_public_key()
+        self.visitor_ack = asyncio.Event()
+        self.visitor = self.handset(self.visitor_identity, self.visitor_ack)
+        # Built as the service builds it (mesh_edge/service.py): a formatter of the visitors'
+        # own, and station facts that name nobody.
+        clock = lambda: self.now
+        linktest = None
+        if self.visitors != "count":
+            linktest = LinkTest(bot_name="console", clock=clock)
+        self.desk = VisitorDesk(self.governor, self.client, self.station, linktest=linktest,
+                                context=Shadow(self.db, {}, clock=clock).context,
+                                mesh_summary=lambda: self.mesh, reference=lambda: None)
+        self.session = PilotSession(self.client, self.responder, self.commands.collect, visitors=self.desk,
+                                    wywo=self.commands.wywo if self.dynamic_watches else None)
+        self.session.connected, self.session.generation = True, 1
+        if self.dynamic_watches:
+            self.session.available_channels = sorted(self.client.wywo_available)
+            self.session.drain()
+
+    def handset(self, identity, acknowledged):
+        """Somebody's handset: the station's companion holds it as a contact, with a route."""
+        native = self.native
+
+        async def sends_ack(pkt, **kwargs):
+            self.assertTrue(pkt.is_route_direct())
+            await native.bridge.process_received_packet(pkt)
+            acknowledged.set()
+            return True
+
+        bridge = RepeaterCompanionBridge(identity, sends_ack)
+        bridge.contacts.add(Contact(public_key=native.sender, out_path_len=0))
+        native.bridge.contacts.add(Contact(public_key=identity.get_public_key(), out_path_len=0))
+        return bridge
+
+    def texts(self, start):
+        found = []
+        for data in self.native.radio.wires[start:]:
+            packet = Packet()
+            packet.read_from(data)
+            if packet.get_payload_type() == 2:
+                found.append(packet)
+        return found
+
+    def pump(self):
+        """Pass what the station has ready to the worker's session, sorted as its listener sorts it."""
+        session, kinds = self.session, []
+
+        def sort(event):
+            kind = event["type"]
+            if kind == "visitor" or (kind == "channel" and "visitor_key" in event):
+                session.visitor_events.put_nowait((session.generation, time.monotonic(), event))
+            elif kind == "visitor_ack":
+                session.visitor_acks.put_nowait((session.generation, event["tag"]))
+            elif kind == "visitors":
+                with session.lock:
+                    for name in ("seen", "passed", "limited"):
+                        session.visitor_counts[name] = session.visitor_counts.get(name, 0) + event[name]
+            else:
+                session.events.put_nowait((session.generation, time.monotonic(), event))
+            kinds.append(kind)
+
+        while not self.sub.queue.empty():
+            event = self.frame()
+            sort(event)
+            if event["type"] == "visitors":
+                # The numbers come on a frame of their own, ahead of the frame they were taken with.
+                sort(self.frame())
+        return kinds
+
+    def says(self, text, sender=None, *, passed=True):
+        """A message from the visitor's handset reaches the station. What the worker's session was given."""
+        bridge = sender or self.visitor
+        self.now += 61
+        outgoing, expected_tag = PacketBuilder.create_text_message(
+            contact=bridge.contacts.get_proxy_by_key(self.native.sender), local_identity=bridge._identity,
+            message=text, message_type="direct", attempt=0, txt_type=0, timestamp=self.now,
+        )
+        wire_index = len(self.native.radio.wires)
+        self.receive(outgoing, expect_event=passed)
+        # The companion acknowledges every contact's message by itself, as it always did.
+        self.run_async(asyncio.wait_for(self.wait_for_request_ack(wire_index, expected_tag), 5))
+        kinds = self.pump()
+        self.session.drain()
+        return kinds
+
+    def after(self, seconds):
+        """Let time pass and give the session its turn. The text messages it transmitted."""
+        before = len(self.native.radio.wires)
+        self.now += seconds
+        self.session.drain()
+        return self.texts(before)
+
+    def reads(self, packet, reader=None, acknowledged=None):
+        """The visitor's handset receives a reply and acknowledges it. The text it read."""
+        reader, acknowledged = reader or self.visitor, acknowledged or self.visitor_ack
+        key = reader._identity.get_public_key()
+        self.assertTrue(packet.is_route_direct())
+        self.assertEqual(bytes(packet.get_payload()[:2]), bytes([key[0], self.native.sender[0]]))
+        # The approved handset cannot read it and acknowledges nothing.
+        copy = Packet()
+        copy.read_from(packet.write_to())
+        self.received_ack.clear()
+        self.run_async(self.phone.process_received_packet(copy))
+        self.assertFalse(self.received_ack.is_set())
+        acknowledged.clear()
+        self.run_async(reader.process_received_packet(packet))
+        self.run_async(asyncio.wait_for(acknowledged.wait(), 3))
+        # Marked as a visitor's by the station, and kept out of the approved handset's queue.
+        self.assertEqual(self.pump(), ["visitor_ack"])
+        self.session.drain()
+        return packet.decrypted["text"]
+
+    def approved_says(self, text):
+        """A message from the approved handset a second later, left in the station's queue."""
+        self.now += 1
+        outgoing, _ = PacketBuilder.create_text_message(
+            contact=self.phone.contacts.get_proxy_by_key(self.native.sender), local_identity=self.phone._identity,
+            message=text, message_type="direct", attempt=0, txt_type=0, timestamp=self.now,
+        )
+        self.receive(outgoing)
+
+    def today(self):
+        return self.session.status()["visitors"]["today"]
+
+    def stored(self):
+        tables = [row[0] for row in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+        return json.dumps({table: [tuple(row) for row in self.db.execute(f"SELECT * FROM {table}")]
+                           for table in tables}, default=str)
+
+
+class VisitorInboxRoundTrip(VisitorHarness):
+    """A contact opts in over encrypted DMs, receives a mention and leaves."""
+
+    dynamic_watches = True
+    visitor_wywo = True
+
+    def test_visitor_only_receives_matching_mentions_and_consumes_them_on_ack(self):
+        self.native.bridge.contacts.update(Contact(public_key=self.visitor_key, name="Lake", out_path_len=0))
+        key = self.visitor_key.hex()
+
+        def ask(command):
+            self.assertEqual(self.says(command), ["visitors", "visitor"])
+            (reply,) = self.after(2)
+            return self.reads(reply)
+
+        def post(text, accepted=False):
+            self.now += 1
+            packet = PacketBuilder.create_group_datagram(
+                self.channel, self.phone._identity, text, "Neighbor",
+                [{"name": self.channel, "secret": self.channel_key.hex()}], self.now,
+            )
+            self.receive(packet, expect_event=accepted)
+            if accepted:
+                self.assertEqual(self.pump(), ["channel"])
+                self.session.drain()
+                self.assertIsNone(self.session.last_visitor_error)
+
+        self.assertIn("YES", ask("REG"))
+        self.assertFalse(self.sub.visitor_watches)
+        post("@[Lake] before signup")
+        self.assertIn("mentions only", ask("YES"))
+        self.assertEqual(self.sub.visitor_watches, {key: {self.channel}})
+        self.assertFalse(self.sub.watching)
+        post("ordinary chat")
+        post("@[Lake] skipped !nohold")
+        post("@[Other] someone else")
+        post("@[Lake] meet at seven", accepted=True)
+        # A second authenticated key advertising the same name gets no part of
+        # Lake's inbox. Future mentions are ambiguous until the collision ends.
+        ack = asyncio.Event()
+        other = self.handset(LocalIdentity(bytes(range(128, 160))), ack)
+        duplicate = other._identity.get_public_key()
+        self.native.bridge.contacts.update(Contact(public_key=duplicate, name="Lake", out_path_len=0))
+        post("@[Lake] ambiguous")
+        self.assertEqual(self.says("?", other), ["visitors", "visitor"])
+        (reply,) = self.after(2)
+        self.assertIn("REG", self.reads(reply, other, ack))
+        self.assertIn("meet at seven", ask("?"))
+        self.now += 601  # The default limit reserves three replies in ten minutes.
+        self.assertIn("No held replies", ask("?"))
+        ask("LEAVE")
+        self.assertFalse(self.sub.visitor_watches)
+        post("@[Lake] after leaving")
+        self.assertNotIn(key, self.stored())
+
+
+class VisitorRoundTrip(VisitorHarness):
+    """Stage "open": a message from an unapproved handset, through the plugin, the desk, the reply guard and the radio."""
+
+    def says_soon(self, text, sender=None, step=1):
+        """As says(), a moment after the last message instead of a minute."""
+        bridge = sender or self.visitor
+        self.now += step
+        outgoing, expected_tag = PacketBuilder.create_text_message(
+            contact=bridge.contacts.get_proxy_by_key(self.native.sender), local_identity=bridge._identity,
+            message=text, message_type="direct", attempt=0, txt_type=0, timestamp=self.now,
+        )
+        wire_index = len(self.native.radio.wires)
+        self.receive(outgoing)
+        self.run_async(asyncio.wait_for(self.wait_for_request_ack(wire_index, expected_tag), 5))
+        kinds = self.pump()
+        self.session.drain()
+        return kinds
+
+    def test_the_same_line_due_to_two_people_in_the_same_second_reaches_both(self):
+        from mesh_edge import features
+        other_ack = asyncio.Event()
+        other = self.handset(LocalIdentity(bytes(range(128, 160))), other_ack)
+        self.now += 61
+        # A command that needs approval: one fixed line, the same for everybody, and no welcome.
+        self.says_soon("reg", step=0)
+        self.says_soon("reg", other, step=0)
+        self.assertEqual(self.session.status()["visitors"]["waiting"], 2)
+        start = len(self.native.radio.wires)
+        self.now += 1.1
+        self.session.drain()
+        self.assertEqual(len(self.texts(start)), 1)
+        # The worker's next pass falls in the same second. The same text with the same second
+        # expects the same acknowledgement, so the station refuses the second reply for now.
+        self.now += 0.2
+        self.session.drain()
+        self.assertEqual(len(self.texts(start)), 1)
+        self.assertEqual(self.session.status()["visitors"]["waiting"], 1)
+        # It is tried again, and goes with the next second's time.
+        self.now += 2
+        self.session.drain()
+        first, second = self.texts(start)
+        line = features.visitor_approval(self.governor.config)
+        self.assertEqual(sorted((self.reads(first), self.reads(second, other, other_ack))), [line, line])
+        today = self.today()
+        self.assertEqual((today["answered"], today["acknowledged"]), (2, 2))
+        self.assertFalse([name for name in today if name.startswith("refused")])
+
+    def test_a_visitor_waits_while_the_approved_handsets_tour_runs(self):
+        from mesh_edge.tour import GAP_SECONDS
+        self.governor.mark_welcomed()
+        event = self.request("tour")
+        self.assertEqual(event["follow_ups"], 4)
+        before = len(self.native.radio.wires)
+        self.session.events.put_nowait((self.session.generation, time.monotonic(), event))
+        self.session.drain()
+        self.run_async(asyncio.sleep(REQUEST_GRACE_SECONDS + 0.01))
+        self.session.drain()
+        self.assertEqual(self.session.last_decision, "IN_FLIGHT")
+        (intro,) = self.texts(before)
+        self.received_ack.clear()
+        self.run_async(self.phone.process_received_packet(intro))
+        self.run_async(asyncio.wait_for(self.received_ack.wait(), 3))
+        self.assertEqual(self.pump(), ["ack"])
+        self.session.drain()
+        acknowledged = self.now
+        self.assertTrue(self.responder.status()["tour"]["active"])
+        # A visitor writes before the tour's first message is due. Its reply and the tour's
+        # messages need the same spare half of the transmit minute, so the visitor waits.
+        start = len(self.native.radio.wires)
+        self.assertEqual(self.says_soon("help"), ["visitors", "visitor"])
+        self.assertEqual(self.after(2), [])
+        self.assertEqual(self.session.status()["visitors"]["waiting"], 1)
+        # The tour's first message goes out when it is due, not later.
+        self.now = acknowledged + GAP_SECONDS
+        self.session.drain()
+        (page,) = self.texts(start)
+        self.assertEqual(bytes(page.get_payload()[:2]), bytes([self.native.peer[0], self.native.sender[0]]))
+        self.assertEqual(self.responder.status()["tour"]["sent"], 1)
+        # Nothing went to the visitor while the tour was under way.
+        self.assertEqual(self.session.status()["visitors"]["replies_10m"], 0)
+
+    def test_a_visitor_is_answered_and_welcomed_and_the_approved_handset_is_served_as_before(self):
+        from mesh_edge import features
+        from mesh_edge.tour import GAP_SECONDS
+        config = self.governor.config
+        pages = features.visitor_pages(config, welcome=True)
+        self.assertEqual(self.says("ping"), ["visitors", "visitor"])
+        # The companion's own acknowledgement goes first. The reply follows a second later.
+        (reply,) = self.after(2)
+        first = self.reads(reply)
+        self.assertIn("SNR -3.5 dB", first)
+        self.assertLessEqual(len(first.encode()), 150)
+        # The welcome: two more messages, each after the last was acknowledged and a gap.
+        self.assertEqual(self.after(GAP_SECONDS - 1), [])
+        (message,) = self.after(1)
+        self.assertEqual(self.after(GAP_SECONDS + 5), [])           # unacknowledged: time alone sends nothing
+        got = [self.reads(message)]
+        (message,) = self.after(GAP_SECONDS)
+        got.append(self.reads(message))
+        self.assertEqual(got, pages)
+        self.assertEqual(self.after(120), [])
+        today = self.today()
+        self.assertEqual((today["seen"], today["passed"], today["answered"], today["welcome_messages"],
+                          today["acknowledged"], today["welcomes_completed"]), (1, 1, 1, 2, 3, 1))
+        # The approved handset is served by the same session, from its own tables.
+        self.assertIn("HELP", self.exchange(self.request("help"), session=self.session))
+        self.assertEqual(self.responder.status()["acknowledged_24h"], 1)
+        # A command that would store something is answered with one line, and stores nothing.
+        self.assertEqual(self.says("reg"), ["visitors", "visitor"])
+        (reply,) = self.after(2)
+        self.assertEqual(self.reads(reply), features.visitor_approval(config))
+        self.assertEqual(self.commands.aggregates()["registrations"], 0)
+        self.assertFalse(self.db.execute("SELECT 1 FROM pending_consent").fetchone())
+        # One welcome per person: nothing follows the later replies.
+        self.assertEqual(self.after(GAP_SECONDS + 60), [])
+        # MESH is the station's own figure. It is this visitor's third reply in ten minutes,
+        # and the next message gets nothing.
+        self.says("mesh")
+        (reply,) = self.after(2)
+        self.assertEqual(self.reads(reply), self.mesh)
+        self.assertEqual(self.says("help"), ["visitors", "visitor"])
+        self.assertEqual(self.after(5), [])
+        self.assertEqual(self.today()["refused:visitor limit"], 1)
+        # Neither the key, nor a message, nor a reply is anywhere in the database.
+        stored = self.stored()
+        self.assertNotIn(self.visitor_key.hex(), stored)
+        self.assertNotIn(first[:24], stored)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM visitor_replies").fetchone()[0], 5)
+        # LEAVE deletes what names them, and is confirmed.
+        self.now += 600
+        self.says("leave")
+        (reply,) = self.after(2)
+        self.assertEqual(self.reads(reply), features.VISITOR_LEFT)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM visitor_known").fetchone()[0], 0)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM visitor_welcomes").fetchone()[0], 0)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM visitor_replies WHERE ref IS NOT NULL").fetchone()[0], 0)
+        # Nothing a visitor did was counted against the approved handset.
+        self.assertEqual(self.governor.reply_budget()["used"], 1)
+
+    def test_a_visitors_reply_waits_for_the_route_and_is_never_flooded(self):
+        from mesh_edge import features
+        from mesh_edge.visitors import RETRY_SECONDS, WAIT_SECONDS
+        native = self.native
+        # The station holds the contact and has not learned a route to it yet.
+        native.bridge.contacts.update(Contact(public_key=self.visitor_key, out_path_len=-1, out_path=b""))
+        self.says("help")
+        self.assertEqual(self.after(2), [])
+        self.assertEqual(self.after(RETRY_SECONDS), [])
+        self.assertEqual(self.session.status()["visitors"]["waiting"], 1)
+        # The two radios exchange their paths a moment later. The reply then goes along it.
+        native.bridge.contacts.update(Contact(public_key=self.visitor_key, out_path_len=0, out_path=b""))
+        (reply,) = self.after(RETRY_SECONDS)
+        self.assertEqual(self.reads(reply), features.visitor_help(self.governor.config))
+        # A route that never arrives: the reply is dropped, counted, and nothing was transmitted.
+        self.now += 700
+        native.bridge.contacts.update(Contact(public_key=self.visitor_key, out_path_len=-1, out_path=b""))
+        self.says("mesh")
+        sent = []
+        for _ in range(WAIT_SECONDS // RETRY_SECONDS + 2):
+            sent += self.after(RETRY_SECONDS)
+        self.assertEqual(sent, [])
+        self.assertEqual(self.session.status()["visitors"]["waiting"], 0)
+        self.assertEqual(self.today()["refused:unknown route"], 1)
+        self.assertFalse(any(self.packet(wire).is_route_flood() and self.packet(wire).get_payload_type() == 2
+                             for wire in native.radio.wires))
+
+    def packet(self, wire):
+        packet = Packet()
+        packet.read_from(wire)
+        return packet
+
+    def test_the_approved_handset_is_answered_first_and_a_visitors_reply_waits_for_it(self):
+        from mesh_edge import features
+        # Both write within a second of each other.
+        self.says("help")
+        start = len(self.native.radio.wires)
+        self.approved_says("help")
+        self.assertEqual(self.pump(), ["dm"])
+        self.now += 2
+        self.session.drain()
+        # The approved handset's reply is in its grace second. Nothing is sent to the visitor meanwhile.
+        self.assertIsNotNone(self.session.pending_dm)
+        self.assertEqual(self.texts(start), [])
+        self.run_async(asyncio.sleep(REQUEST_GRACE_SECONDS + 0.01))
+        self.session.drain()
+        (mine,) = self.texts(start)
+        self.assertEqual(bytes(mine.get_payload()[:2]), bytes([self.native.peer[0], self.native.sender[0]]))
+        # Nor while that reply waits for its acknowledgement.
+        self.session.drain()
+        self.assertEqual(len(self.texts(start)), 1)
+        self.received_ack.clear()
+        self.run_async(self.phone.process_received_packet(mine))
+        self.run_async(asyncio.wait_for(self.received_ack.wait(), 3))
+        self.assertEqual(self.pump(), ["ack"])
+        self.session.drain()
+        self.assertEqual(self.session.status()["last_delivery_state"], "ACKNOWLEDGED")
+        # Then the visitor's goes out.
+        (_, theirs) = self.texts(start)
+        self.assertEqual(self.reads(theirs), features.visitor_help(self.governor.config))
+
+    def test_the_stop_switch_and_the_operators_pause_end_replies_to_visitors(self):
+        self.says("help")
+        self.governor.kill()
+        self.assertEqual(self.after(2), [])
+        self.responder.arm()
+        self.assertEqual(self.after(5), [])                 # arming again does not revive it
+        self.assertEqual(self.today()["refused:kill switch"], 1)
+        self.desk.pause(True)
+        self.assertEqual(self.says("help"), ["visitors", "visitor"])
+        self.assertEqual(self.after(5), [])
+        self.assertEqual(self.session.status()["visitors"]["paused"], True)
+        # The approved handset is answered while visitors are paused.
+        self.assertIn("HELP", self.exchange(self.request("help"), session=self.session))
+        self.desk.pause(False)
+        self.now += 600
+        self.says("help")
+        (reply,) = self.after(2)
+        self.assertIn("Send HELP and a topic", self.reads(reply))
+
+
+class NamedVisitorRoundTrip(VisitorHarness):
+    """Stage "named": one listed key is answered. Everybody else is worked out and not answered."""
+
+    visitors = "named"
+
+    def test_the_listed_handset_is_answered_and_another_persons_message_is_only_counted(self):
+        from mesh_edge import features
+        other_ack = asyncio.Event()
+        other = self.handset(LocalIdentity(bytes(range(128, 160))), other_ack)
+        other_key = other._identity.get_public_key().hex()
+        self.assertEqual(self.says("help", other), ["visitors", "visitor"])
+        self.assertEqual(self.after(5), [])
+        self.assertEqual(self.after(60), [])
+        today = self.today()
+        self.assertEqual((today["would_answer"], today["would_welcome"]), (1, 1))
+        self.assertNotIn("answered", today)
+        # Nothing about that person reached the database, and the station would refuse a reply to them.
+        before = self.stored()
+        self.assertNotIn(other_key, before)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM visitor_known").fetchone()[0], 0)
+        with self.assertRaises(ValueError):
+            self.client.quote(other_key, "hello", self.now, request_id="ab" * 32, visitor=True)
+        self.assertIsNone(pilot_events.visitor_grants(self.native.bridge, other_key))
+        # The listed handset is answered.
+        self.assertEqual(self.says("help"), ["visitors", "visitor"])
+        (reply,) = self.after(2)
+        self.assertEqual(self.reads(reply), features.visitor_help(self.governor.config))
+        self.assertEqual(self.today()["answered"], 1)
+
+
+class ShadowVisitorRoundTrip(VisitorHarness):
+    """Stage "shadow": every message is worked out, and nothing is transmitted or kept."""
+
+    visitors = "shadow"
+
+    def test_a_message_is_worked_out_and_nothing_is_sent_or_stored(self):
+        before = self.stored()
+        start = len(self.native.radio.wires)
+        for text in ("ping", "how busy is the mesh?", "reg"):
+            self.assertEqual(self.says(text), ["visitors", "visitor"])
+            self.assertEqual(self.after(5), [])
+        self.assertEqual(self.after(120), [])
+        self.assertEqual(self.texts(start), [])
+        today = self.today()
+        self.assertEqual((today["seen"], today["passed"], today["would_answer"], today["would_welcome"]), (3, 3, 3, 1))
+        # On disk: the day's numbers, and nothing else changed.
+        after = json.loads(self.stored())
+        earlier = json.loads(before)
+        self.assertEqual(len(after.pop("visitor_counts")), 4)
+        earlier.pop("visitor_counts")
+        self.assertEqual(after, earlier)
+        # Neither end would let a reply through.
+        key = self.visitor_key.hex()
+        with self.assertRaises(ValueError):
+            self.client.quote(key, "hello", self.now, request_id="ab" * 32, visitor=True)
+        self.assertIsNone(pilot_events.visitor_grants(self.native.bridge, key))
+        refused = self.run_async(self.native.worker.process(
+            self.native.daemon, self.native.bridge,
+            dict(operation="quote", timestamp=self.now, text="hello", companion_name="console",
+                 request_id="ab" * 32, visitor=True), self.native.sender, self.visitor_key))
+        self.assertEqual(refused, {"sent": False, "reason": "authenticated command unavailable"})
+        # The approved handset is served as before.
+        self.assertIn("HELP", self.exchange(self.request("help"), session=self.session))
+
+
+class CountVisitorRoundTrip(VisitorHarness):
+    """Stage "count": one number reaches the worker."""
+
+    visitors = "count"
+
+    def test_only_a_number_reaches_the_worker(self):
+        start = len(self.native.radio.wires)
+        self.assertEqual(self.says("ping", passed=False), [])
+        self.assertEqual(self.says("help", passed=False), [])
+        self.assertEqual(self.after(60), [])
+        # The numbers travel with the next frame. Here that is the approved handset's own command.
+        self.approved_says("help")
+        self.assertEqual(self.pump(), ["visitors", "dm"])
+        self.session.drain()
+        self.assertEqual(self.today(), {"seen": 2})
+        self.assertEqual(self.session.status()["visitors"]["negotiated"], "count")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM visitor_known").fetchone()[0], 0)
+        self.assertNotIn(self.visitor_key.hex(), self.stored())
+        self.run_async(asyncio.sleep(REQUEST_GRACE_SECONDS + 0.01))
+        self.session.drain()
+        # One text message was transmitted: the approved handset's reply.
+        (mine,) = self.texts(start)
+        self.assertEqual(bytes(mine.get_payload()[:2]), bytes([self.native.peer[0], self.native.sender[0]]))
+
+
+class ReviewedDeploymentRoundTrip(PilotHarness):
+    hold_policy = "EXPLICIT_HOLD"
+    deployment_review = "Synthetic approval of deterministic service for one specific test key."
+
+    def test_reviewed_single_participant_directed_response_with_native_ack(self):
+        self.assertIn("Send HELP and a topic: LINK", self.exchange(self.request("HELP")))
+        self.assertEqual(self.responder.status()["acknowledged_24h"], 1)
+        self.assertEqual(self.commands.config.hold_policy, "EXPLICIT_HOLD")
+
+
+class PersonalChannelRoundTrip(PilotHarness):
+    dynamic_watches = True
+
+    def setUp(self):
+        super().setUp()
+        session = PilotSession(self.client, self.responder, self.commands.collect, wywo=self.commands.wywo)
+        session.connected, session.generation = True, 1
+        session.available_channels = sorted(self.client.wywo_available)
+        session.drain()
+        self.session = session
+
+    def ask(self, text, *, immediate=False):
+        self.now += 179
+        event = self.request(text)
+        return event, self.exchange(event, session=self.session, immediate=immediate)
+
+    def broadcast(self, text, sender, *, accepted, channel="#testing"):
+        self.now += 1
+        packet = PacketBuilder.create_group_datagram(
+            channel, self.phone._identity, text, sender,
+            [{"name": channel, "secret": pilot_events._public_key(channel).hex()}], self.now,
+        )
+        self.receive(packet, expect_event=accepted)
+        if accepted:
+            event = self.frame()
+            self.assertEqual(event["packet_id"], packet.calculate_packet_hash().hex())
+            self.session.events.put_nowait((self.session.generation, time.monotonic(), event))
+            self.session.drain()
+            return event
+
+    def test_negotiated_personal_watch_and_trial_from_radio_to_inbox(self):
+        ask, broadcast = self.ask, self.broadcast
+        channel = "#testing"
+        self.assertIn("YES", ask("REG")[1])
+        ask("YES", immediate=True)
+        self.assertEqual(self.sub.watching, {self.channel})
+        challenge, prompt = ask("WYWO TEST #testing")
+        marker = f"@[Tester] WYWO {challenge['trial_token']}"
+        self.assertIn(marker, prompt)
+        broadcast("@[Tester] !hold before opt-in", "Neighbor", accepted=False)
+        broadcast(marker, "Tester", accepted=True)
+        broadcast(marker, "Tester", accepted=False)
+        self.assertEqual(self.commands.aggregates()["held"], 1)
+        self.assertIn("#testing", ask("?")[1])
+        self.assertEqual(self.commands.aggregates()["held"], 0)
+
+        self.assertIn(channel, ask("WYWO ADD #testing")[1])
+        self.assertEqual(self.sub.watching, {self.channel, channel})
+        self.assertEqual(self.client.wywo_watching, self.sub.watching)
+        self.assertIn(channel, ask("WYWO CHANNELS")[1])
+        # This station holds every mention of the person, so the channel they added needs no marker.
+        broadcast("@[Tester] ordinary mention received after opt-in", "Neighbor", accepted=True)
+        broadcast("@[Tester] !nohold kept out", "Neighbor", accepted=False)
+        self.assertEqual(self.commands.aggregates()["held"], 1)
+        ask("WYWO DELETE #testing", immediate=True)
+        self.assertEqual(self.sub.watching, {self.channel})
+        self.assertEqual(self.client.wywo_watching, self.sub.watching)
+        broadcast("@[Tester] !hold after opt-out", "Neighbor", accepted=False)
+        self.assertIn("received after opt-in", ask("?")[1])
+        self.assertEqual(self.commands.aggregates()["held"], 0)
+
+    def test_all_posts_follow_confirmed_consent_from_public_frame_to_directed_inbox(self):
+        self.ask("REG")
+        self.ask("YES", immediate=True)
+        self.ask("WYWO ADD #testing")
+        self.assertEqual(self.sub.all_post_watching, set())
+        self.assertIn("Save all posts", self.ask("WYWO ALL")[1])
+        self.broadcast("still waiting for consent", "Local label", accepted=False)
+        self.ask("YES", immediate=True)
+        self.assertEqual(self.sub.all_post_watching, {self.channel, "#testing"})
+        self.broadcast("do not collect !nohold", "Local label", accepted=False)
+        event = self.broadcast("evening net at seven", "Local label", accepted=True)
+        self.assertTrue(event["all_posts"])
+        self.assertEqual(event["watch_owner"], self.native.peer.hex())
+        self.assertNotIn("public_key", event)
+        self.assertEqual(self.commands.aggregates()["held"], 1)
+        self.ask("WYWO MENTIONS", immediate=True)
+        self.assertEqual(self.sub.all_post_watching, set())
+        self.broadcast("subsequent ordinary post", "Local label", accepted=False)
+        self.broadcast("@[Tester] !hold still watched", "Local label", accepted=True)
+        answer = self.ask("?")[1]
+        self.assertIn("#testing post (Local label)", answer)
+        self.assertIn("evening net at seven", answer)
+        self.assertEqual(self.commands.aggregates()["held"], 1)
+
+
+class TestingChannelRoundTrip(PilotHarness):
+    hold_policy = "EXPLICIT_HOLD"
+
+    def test_testing_channel_challenge_delivers_only_the_authorized_post(self):
+        challenge = self.request("WYWO TEST #testing")
+        prompt = self.exchange(challenge)
+        token = challenge["trial_token"]
+        self.assertRegex(token, r"^[0-9a-f]{16}$")
+        body = f"@[Tester] WYWO {token}"
+        self.assertIn(body, prompt)
+
+        def group_packet(text, sender="Tester"):
+            return PacketBuilder.create_group_datagram(
+                self.trial_channel,
+                self.phone._identity,
+                text,
+                sender,
+                [
+                    {
+                        "name": self.trial_channel,
+                        "secret": pilot_events._public_key(self.trial_channel).hex(),
+                    }
+                ],
+                self.now,
+            )
+
+        self.receive(group_packet(body + " extra"), expect_event=False)
+        self.receive(group_packet(body, sender="Someone else"), expect_event=False)
+        self.assertEqual(self.commands.aggregates()["held"], 0)
+        packet = group_packet(body)
+        self.receive(packet)
+        event = self.frame()
+        self.assertEqual(event["packet_id"], packet.calculate_packet_hash().hex())
+        self.assertEqual(
+            (event["channel"], event["text"], event["sender"]),
+            ("#testing", body, "Tester"),
+        )
+        self.assertEqual(self.commands.collect(event), "held")
+        self.receive(packet, expect_event=False)
+        # A fresh packet with the published token has a different logical hash.
+        self.now += 1
+        self.receive(group_packet(body), expect_event=False)
+        self.assertNotEqual(self.commands.collect(event), "held")
+        self.assertEqual(self.commands.aggregates()["held"], 1)
+        self.assertEqual(self.commands.aggregates()["registrations"], 0)
+        self.assertFalse(self.db.execute("SELECT 1 FROM subscriptions").fetchone())
+        self.assertEqual(self.responder.status()["attempts_24h"], 1)
+
+        def check_reserved():
+            item = self.db.execute("SELECT state,body FROM held_messages").fetchone()
+            self.assertEqual(tuple(item), ("IN_FLIGHT", body))
+
+        text = self.exchange(self.request("?"), before_ack=check_reserved)
+        self.assertIn("#testing", text)
+        self.assertIn(body, text)
+        self.assertEqual(self.commands.aggregates()["held"], 0)
+        self.assertEqual(self.responder.status()["acknowledged_24h"], 2)
+        self.assertNotEqual(self.commands.collect(event), "held")
+
+
+if __name__ == "__main__":
+    unittest.main()

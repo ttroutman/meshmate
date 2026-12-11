@@ -1,0 +1,37 @@
+[Unit]
+Description=MeshMate passive observer
+After=network.target
+
+[Service]
+Type=simple
+User=radxa
+Group=radxa
+StateDirectory=mesh-edge
+StateDirectoryMode=0700
+RuntimeDirectory=mesh-edge
+RuntimeDirectoryMode=0700
+UMask=0077
+WorkingDirectory=/opt/mesh-edge
+ExecStart=/usr/bin/python3 -m mesh_edge serve --config /etc/mesh-edge/config.json --database /var/lib/mesh-edge/edge.sqlite --socket /run/mesh-edge/admin.sock
+Restart=on-failure
+RestartSec=30
+Nice=15
+CPUWeight=20
+IOWeight=20
+MemoryHigh=64M
+MemoryMax=96M
+TasksMax=12
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=localhost
+EnvironmentFile=-/etc/mesh-edge/environment
+
+[Install]
+WantedBy=multi-user.target

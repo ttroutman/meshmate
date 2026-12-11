@@ -1,0 +1,928 @@
+"""Shared RF budgets, durable reservations, simulation and directed pilot egress."""
+
+import hmac
+import http.client
+import math
+import re
+import secrets
+import time
+from hashlib import sha256
+
+from .commands import is_privacy_command, parse_command
+from .diagnostics import MESH_UNAVAILABLE
+from .live_help import (
+    ACK_WINDOW,
+    BUSY,
+    HELP_TEXT,
+    STRAINED,
+    ack_wait,
+    authorized_command,
+    binding,
+    fresh,
+    load_reason,
+    quote_reason,
+    send_reason,
+    valid_tag,
+)
+from .openhop import airtime_ms
+from .storage import immediate
+from . import features
+from .tour import FOLLOW_UPS, WAIT, follow_up_id
+from .transports import FakeTransport, ReplayTransport
+from .wywo import PAYLOAD_BYTES, Reply, printable
+
+
+# A reply that cannot go out right now is kept and tried again, not dropped: once a
+# second, or when the sender's spacing ends, until this long after its request
+# arrived. The window is longer than the usual one-minute spacing, so a second
+# command sent within the minute is answered when the minute is up. Only a refusal
+# the station vouches came before any radio call is retried, so a request is still
+# answered with at most one transmission. The station's request grant
+# (GRANT_SECONDS in deploy/live/pilot_requests.py) outlasts this window and one quote.
+DEFER_SECONDS = 75.0
+RETRY_SECONDS = 1.0
+# A request first handled later than this after it arrived is dropped as stale.
+FRESH_SECONDS = 30
+# A held reply is dropped as stale once its own time and one last try are over.
+STALE_SECONDS = DEFER_SECONDS + RETRY_SECONDS + 4
+DEFERRED = "DEFERRED"
+# What the station answers to a quote when the reply would take the repeater's
+# transmitter past its own limit for the minute (openHop's duty cycle, which
+# forwarding shares). It checks this before it spends the request, like a busy radio.
+AIRTIME = "airtime budget"
+
+
+def request_digest(identity, request_id):
+    return sha256((identity + ":" + request_id).encode("ascii")).hexdigest()
+
+
+class Governor:
+    def __init__(self, db, config, commands, clock=time.time):
+        self.db, self.config, self.commands, self.clock = db, config, commands, clock
+        # Bind operator consent to this running service. Reading an old ledger
+        # during startup must never reactivate the previous process's permission.
+        self._arm_nonce = secrets.token_hex(16)
+        self.tx_generation = 0
+        # At most one reply waits for a clear radio or its spacing slot. It holds
+        # no ledger row and lives in memory only.
+        self.deferred = None
+        self.retries = {"deferred": 0, "sent_after_wait": 0, "gave_up": 0}
+        # Seconds to wait for the ACK of the reply in flight, by token. In memory only:
+        # a restart settles every reply in flight as unconfirmed.
+        self.ack_waits = {}
+        with immediate(db):
+            db.execute("DELETE FROM channel_trial_grants")
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS live_help_receipts(
+                    token TEXT PRIMARY KEY REFERENCES delivery_transactions(token) ON DELETE CASCADE,
+                    ack_tag INTEGER NOT NULL UNIQUE)"""
+            )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS live_help_seen(
+                    request TEXT PRIMARY KEY, public_key TEXT NOT NULL, created REAL NOT NULL)"""
+            )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS manual_advert_receipts(
+                   token TEXT PRIMARY KEY REFERENCES delivery_transactions(token) ON DELETE CASCADE)"""
+            )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS reply_budget_credits(
+                   token TEXT PRIMARY KEY REFERENCES delivery_transactions(token) ON DELETE CASCADE)"""
+            )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS linktest_channel_receipts(
+                   token TEXT PRIMARY KEY REFERENCES delivery_transactions(token) ON DELETE CASCADE)"""
+            )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS linktest_rations(
+                   token TEXT PRIMARY KEY REFERENCES delivery_transactions(token) ON DELETE CASCADE,
+                   kind TEXT NOT NULL)"""
+            )
+            # HMAC the unverified public alias for short-term rate accounting.
+            # A station-local key keeps aliases out of SQLite and the logs.
+            db.execute("INSERT OR IGNORE INTO settings VALUES('linktest_rate_key',?)", (secrets.token_hex(32),))
+            self._linktest_rate_key = bytes.fromhex(db.execute(
+                "SELECT value FROM settings WHERE key='linktest_rate_key'").fetchone()[0])
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS live_consent_prompts(
+                    public_key TEXT PRIMARY KEY REFERENCES pending_consent(public_key) ON DELETE CASCADE,
+                    token TEXT NOT NULL REFERENCES live_help_receipts(token) ON DELETE CASCADE)"""
+            )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS live_verified_handoffs(
+                    token TEXT PRIMARY KEY REFERENCES live_help_receipts(token) ON DELETE CASCADE)"""
+            )
+            for row in db.execute(
+                "SELECT * FROM delivery_transactions WHERE state IN ('IN_FLIGHT','SELECTED')"
+            ).fetchall():
+                self._settle(row, False)
+
+    def discard_reply_for(self, key):
+        """Drop the held reply if it is for this person.
+
+        Called from inside the deleting transaction, where suppress() would commit
+        the caller's work early. The savepoint joins that transaction, and when no
+        transaction is open it commits on its own and leaves none open.
+        """
+        if self.deferred is None or self.deferred["event"].get("public_key") != key:
+            return False
+        self.deferred = None
+        self.db.execute("SAVEPOINT held_reply_discarded")
+        try:
+            self.db.execute("""INSERT INTO suppression_counts VALUES('deleted before reply',1)
+                               ON CONFLICT(reason) DO UPDATE SET n=n+1""")
+        finally:
+            self.db.execute("RELEASE held_reply_discarded")
+        return True
+
+    def forget(self, key):
+        # Nothing still waiting to be said to this person is said after their data is gone.
+        self.discard_reply_for(key)
+        self.db.execute("DELETE FROM live_help_seen WHERE public_key=?", (key,))
+        # That they were welcomed is a record about them too. Their next message is a first one.
+        self.db.execute("DELETE FROM settings WHERE key='welcomed'")
+        # Keep anonymous debits until the global rolling window closes.
+        self.db.execute(
+            "UPDATE delivery_transactions SET public_key=NULL, request=NULL,held_id=NULL,next_offset=NULL WHERE public_key=?",
+            (key,),
+        )
+
+    def _welcome_mark(self):
+        """What is stored once the commissioned handset has had its welcome: a digest, no key."""
+        users, companion = self.config.users, self.config.pilot_companion_key
+        if len(users) != 1 or not isinstance(companion, str) or not self.config.live_commands:
+            return None
+        return sha256(f"welcome:{companion}:{next(iter(users))}".encode()).hexdigest()
+
+    def welcome_owed(self):
+        """True until the commissioned handset has had its welcome. See mesh_edge/tour.py.
+
+        Never true where this station has no tour to give (features.tour_room).
+        """
+        mark = self._welcome_mark()
+        if mark is None or not features.tour_pages(self.config):
+            return False
+        row = self.db.execute("SELECT value FROM settings WHERE key='welcomed'").fetchone()
+        return row is None or row[0] != mark
+
+    def mark_welcomed(self):
+        mark = self._welcome_mark()
+        if mark is not None:
+            with self.db:
+                self.db.execute("INSERT OR REPLACE INTO settings VALUES('welcomed',?)", (mark,))
+
+    def delivery_state(self, request):
+        """The ledger state of the reply to a request, or None when there is none."""
+        row = self.db.execute("SELECT state FROM delivery_transactions WHERE request=?", (request,)).fetchone()
+        return row[0] if row else None
+
+    def killed(self):
+        row = self.db.execute("SELECT value FROM settings WHERE key='tx_kill'").fetchone()
+        if row is None or row[0] != "false":
+            return True
+        return self.config.live_help and not self._arm_matches(self.config.pilot_companion_key)
+
+    def kill(self):
+        self.tx_generation += 1
+        with self.db:
+            self.db.execute("DELETE FROM channel_trial_grants")
+            self.db.execute("INSERT OR REPLACE INTO settings VALUES('tx_kill','true')")
+            self.db.execute("DELETE FROM settings WHERE key IN ('live_help_binding','linktest_boot_approval')")
+
+    def _arm_matches(self, companion_key):
+        proof = binding(self.config, companion_key)
+        if not proof:
+            return False
+        row = self.db.execute("SELECT value FROM settings WHERE key='live_help_binding'").fetchone()
+        return row is not None and row[0] == proof + ":" + self._arm_nonce
+
+    def arm_help(self, companion_key):
+        proof = binding(self.config, companion_key)
+        if not proof:
+            raise ValueError("arming requires an approved single-contact PILOT and companion key")
+        with immediate(self.db):
+            self.db.executemany(
+                "INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
+                [("live_help_binding", proof + ":" + self._arm_nonce), ("tx_kill", "false")],
+            )
+        self.tx_generation += 1
+
+    def help_armed(self, companion_key):
+        return (
+            companion_key == self.config.pilot_companion_key
+            and self.config.live_help
+            and not self.killed()
+        )
+
+    def _settle(self, row, success):
+        self.ack_waits.pop(row["token"], None)
+        state = "ACKNOWLEDGED" if success else "UNKNOWN_DELIVERY"
+        self.db.execute(
+            "UPDATE delivery_transactions SET state=? WHERE token=?",
+            (state, row["token"]),
+        )
+        if row["held_id"] is not None:
+            where = " WHERE id=? AND public_key=? AND state IN ('IN_FLIGHT','SELECTED')"
+            args = (row["held_id"], row["public_key"])
+            if success and row["next_offset"] is None:
+                self.db.execute("DELETE FROM held_messages" + where, args)
+            elif success:
+                self.db.execute(
+                    "UPDATE held_messages SET state='HELD',quote_offset=?" + where,
+                    (row["next_offset"], *args),
+                )
+            else:
+                self.db.execute("UPDATE held_messages SET state='UNKNOWN_DELIVERY'" + where, args)
+        if (row["public_key"] and row["public_key"] != "operator-advert"
+                and not row["public_key"].startswith("channel:") and row["state"] == "IN_FLIGHT"):
+            # Keep uncertain handoffs in the RF budget, but only include known
+            # attempts in personal service ACK statistics.
+            unknown_handoff = (
+                not success
+                and self.db.execute(
+                    """SELECT 1 FROM live_help_receipts r LEFT JOIN live_verified_handoffs h USING(token)
+                   WHERE r.token=? AND h.token IS NULL""",
+                    (row["token"],),
+                ).fetchone()
+            )
+            if not unknown_handoff:
+                self.commands.record_ack(row["public_key"], success, row["created"])
+
+    def settle(self, token, success):
+        with immediate(self.db):
+            row = self.db.execute(
+                "SELECT * FROM delivery_transactions WHERE token=? AND state='IN_FLIGHT'",
+                (token,),
+            ).fetchone()
+            if row:
+                self._settle(row, success)
+            return bool(row)
+
+    def _station_usage(self, now):
+        return self.db.execute(
+            """SELECT count(*) - count(c.token), count(CASE WHEN t.created>? THEN 1 END),
+                      coalesce(sum(t.estimated_ms),0), max(t.created)
+               FROM delivery_transactions t LEFT JOIN reply_budget_credits c USING(token)
+               WHERE t.created>?""", (now - 600, now - 86400)
+        ).fetchone()
+
+    def reply_budget(self):
+        used = self._station_usage(self.clock())[0]
+        limit = self.config.global_per_day
+        return {"used": used, "remaining": max(0, limit - used), "limit": limit}
+
+    def reset_reply_budget(self):
+        # Credit existing reservations by ID. The next reservation is charged
+        # even if its timestamp is identical to the reset or the service restarts.
+        with immediate(self.db):
+            now = self.clock()
+            if self.db.execute("SELECT 1 FROM delivery_transactions WHERE created>? LIMIT 1", (now,)).fetchone():
+                raise ValueError("station clock precedes a recorded transmission")
+            self.db.execute(
+                """INSERT OR IGNORE INTO reply_budget_credits(token)
+                   SELECT token FROM delivery_transactions WHERE created>?""", (now - 86400,)
+            )
+            return self.reply_budget()
+
+    def _reason(self, event, reply, now, cost, request, *, ration=None, spaced=True):
+        db = self.db
+        key = event["public_key"]
+        if self.killed():
+            return "kill switch"
+        if db.execute("SELECT 1 FROM delivery_transactions WHERE request=?", (request,)).fetchone():
+            return "duplicate request"
+        if db.execute(
+            "SELECT 1 FROM delivery_transactions WHERE state IN ('IN_FLIGHT','SELECTED')"
+        ).fetchone():
+            return "delivery pending"
+        global_day, global_short, total_ms, last = self._station_usage(now)
+        if last is not None and now < last:
+            return "clock rollback"
+        private_request = event.get("type") == "dm" or (
+            event.get("type") == "linktest_live" and event.get("via") == "dm")
+        cooldown = self.config.effective_dm_cooldown if private_request else self.config.cooldown_seconds
+        user_short, user_last = db.execute(
+            """SELECT count(CASE WHEN created>? THEN 1 END),max(created)
+               FROM delivery_transactions WHERE (public_key=? OR public_key IS NULL) AND created>?""",
+            (now - 600, key, now - max(600, cooldown)),
+        ).fetchone()
+        if spaced and user_last is not None and now - user_last < cooldown:
+            return "user cooldown"
+        if (user_short >= self.config.user_per_10m
+                or global_short >= self.config.global_per_10m
+                or global_day >= self.config.global_per_day):
+            return "response quota"
+        if ration:
+            seconds = 600
+            once_per_minute = ration == "public help"
+            if db.execute(
+                """SELECT 1 FROM linktest_rations r JOIN delivery_transactions t USING(token)
+                   WHERE r.kind=? AND ((t.public_key=? AND t.created>?) OR (? AND t.created>?)) LIMIT 1""",
+                (ration, key, now - seconds, once_per_minute, now - 60),
+            ).fetchone():
+                return "command cooldown"
+        if total_ms + cost > self.config.airtime_budget_ms:
+            return "airtime budget"
+        if reply.held_id is not None:
+            row = db.execute(
+                """SELECT 1 FROM held_messages WHERE id=? AND public_key=? AND expires>?
+                AND state IN ('HELD','UNKNOWN_DELIVERY')""",
+                (reply.held_id, key, now),
+            ).fetchone()
+            if not row:
+                return "held reply unavailable"
+
+    def suppress(self, reason):
+        with self.db:
+            self.db.execute(
+                """INSERT INTO suppression_counts VALUES(?,1) ON CONFLICT(reason)
+                         DO UPDATE SET n=n+1""",
+                (reason,),
+            )
+        return reason
+
+    def _spacing_ends(self, key, now):
+        cooldown = self.config.effective_dm_cooldown
+        last = self.db.execute(
+            """SELECT max(created) FROM delivery_transactions
+               WHERE (public_key=? OR public_key IS NULL) AND created>?""",
+            (key, now - max(600, cooldown)),
+        ).fetchone()[0]
+        return now if last is None else last + cooldown
+
+    def _defer(self, job, cause, now, due=None):
+        """Keep one refused reply for another try, or count it as dropped once time is up."""
+        if job.get("follow_up"):
+            # A tour message keeps its own place (mesh_edge/tour.py) and is offered again from
+            # there. It never takes the one slot in which a person's reply may be waiting.
+            return WAIT
+        due = now + RETRY_SECONDS if due is None else max(due, now)
+        if due > job["event"]["received_at"] + DEFER_SECONDS:
+            if job["tries"] > 1:
+                self.retries["gave_up"] += 1
+            return self.suppress(cause)
+        if job["tries"] == 1:
+            self.retries["deferred"] += 1
+        job["due"], job["cause"] = due, cause
+        self.deferred = job
+        return DEFERRED
+
+    def resume(self):
+        """Try the deferred reply again once it is due. Returns (job, decision) when it was tried.
+
+        The command was dispatched when it arrived. Only the handoff is repeated.
+        """
+        job = self.deferred
+        if job is None or self.clock() < job["due"]:
+            return None
+        self.deferred = None
+        if job["generation"] != self.tx_generation:
+            # Stopped or re-armed while it waited. Arming again does not revive it.
+            return job, self.suppress("kill switch")
+        if self.clock() > job["event"]["received_at"] + DEFER_SECONDS + RETRY_SECONDS:
+            # It stood aside for a newer request until its own time ran out.
+            self.retries["gave_up"] += 1
+            return job, self.suppress(job["cause"])
+        return job, self._attempt(job)
+
+    def drop_deferred(self, reason):
+        job, self.deferred = self.deferred, None
+        if job is not None:
+            self.suppress(reason)
+        return job
+
+    def manual_advert(self, companion_key, transport, request_id):
+        """Debit one operator-requested zero-hop advert before handing off. No ACK or retry."""
+        if (not self.config.allow_manual_advert or not self.help_armed(companion_key)
+                or not isinstance(request_id, str) or not re.fullmatch(r"[a-f0-9]{32}", request_id)):
+            return "manual discovery disabled or disarmed"
+        request = "advert:" + request_id
+        # This ledger tag identifies an operator action, never a mesh participant.
+        event = {"public_key": "operator-advert"}
+        self.prune()
+        reason = self._reason(event, Reply(""), self.clock(), 0, request)
+        if reason:
+            return self.suppress(reason)
+        try:
+            quote = transport.manual_discovery("quote")
+        except (http.client.HTTPException, OSError, ValueError, RuntimeError):
+            return self.suppress("discovery quote unavailable")
+        if (not isinstance(quote, dict) or quote.get("zero_hop") is not True
+                or quote.get("sender_public_key") != companion_key
+                or not isinstance(quote.get("quote_token"), str)
+                or not re.fullmatch(r"[a-f0-9]{32}", quote["quote_token"])):
+            return self.suppress("unverified discovery quote")
+        now = self.clock()
+        reason = load_reason(quote, self.config, now)
+        if reason:
+            return self.suppress(reason)
+        token = secrets.token_hex(16)
+        with immediate(self.db):
+            reason = self._reason(event, Reply(""), now, quote["estimated_ms"], request)
+            if not reason:
+                self.db.execute(
+                    """INSERT INTO delivery_transactions VALUES(?,?,?,?,'IN_FLIGHT',NULL,NULL,?)""",
+                    (token, request, event["public_key"], now, quote["estimated_ms"]),
+                )
+                self.db.execute("INSERT INTO manual_advert_receipts VALUES(?)", (token,))
+        if reason:
+            return self.suppress(reason)
+        # Both ledger rows have committed. The native HTTP bearer can ask for
+        # a quote, but only this worker can authorize use of a specific debit.
+        if not self.help_armed(companion_key):
+            with self.db:
+                self.db.execute("UPDATE delivery_transactions SET state='SUPPRESSED',estimated_ms=0 WHERE token=?",
+                                (token,))
+            return self.suppress("kill switch")
+        expires_ms = int(self.clock() * 1000) + 5000
+        statement = f"mesh-edge/advert/v1|{companion_key}|{quote['quote_token']}|{token}|{expires_ms}"
+        signature = hmac.digest(bytes.fromhex(self.config.manual_advert_key), statement.encode("ascii"),
+                                "sha256").hex()
+        try:
+            result = transport.manual_discovery("send", quote, proof={"statement": statement, "signature": signature})
+        except (http.client.HTTPException, OSError, ValueError, RuntimeError):
+            result = None
+        sent = (isinstance(result, dict) and result.get("sent") is True
+                and result.get("zero_hop") is True and result.get("sender_public_key") == companion_key)
+        with self.db:
+            self.db.execute("UPDATE delivery_transactions SET state=? WHERE token=?",
+                            ("SUBMITTED" if sent else "UNKNOWN_DELIVERY", token))
+        return "submitted single local advert" if sent else "handoff uncertain"
+
+    def send_live_help(self, event, companion_key, transport, mesh_summary=None, *, local_only=False):
+        if not authorized_command(self.config, companion_key, event):
+            return "ignored"
+        now = self.clock()
+        if not fresh(event.get("received_at"), now, 30):
+            return self.suppress("stale request")
+        key = event["public_key"]
+        request = request_digest(key, event["request_id"])
+        command = parse_command(event["text"])
+        full = self.config.live_commands
+        forget_sender = full and command == "LEAVE"
+        local_privacy = full and is_privacy_command(command)
+        if local_privacy:
+            # An opt-out is final for anything still waiting to be said.
+            self.drop_deferred("superseded by a newer request")
+
+        # Consume each newly received command once, even when policy rejects it.
+        # A duplicate reception must never release a suppressed or uncertain send.
+        self.prune()
+        with immediate(self.db):
+            if self.db.execute(
+                "SELECT 1 FROM live_help_seen WHERE request=?", (request,)
+            ).fetchone():
+                return "duplicate request"
+            ledger_full = (
+                self.db.execute("SELECT count(*) FROM live_help_seen").fetchone()[0] >= 2048
+            )
+            if not ledger_full:
+                # LEAVE must remain idempotent after all key-indexed records are purged.
+                self.db.execute(
+                    "INSERT INTO live_help_seen VALUES(?,?,?)",
+                    (request, "" if forget_sender else key, now),
+                )
+        if ledger_full and not local_privacy:
+            return self.suppress("request ledger full")
+        if not local_privacy and not self.help_armed(companion_key):
+            return self.suppress("kill switch")
+        if full:
+            # Consent cannot be confirmed using a suppressed, failed or simulated prompt.
+            # A YES that arrives before the prompt's ACK never gains authority from it later.
+            if command == "YES" and not self._prompt_acknowledged(key):
+                # Nothing is confirmed. The sender is told why. An answer to a question
+                # this station did send is not held to the spacing, as with a confirmed YES.
+                # That question is withdrawn, so it cannot be answered twice. A question
+                # that never left (suppressed or dropped) earns no such exception, or
+                # REG then YES would be a way around the spacing. Read this before the
+                # withdrawal below removes the link.
+                handed_off = self.db.execute(
+                    "SELECT 1 FROM live_consent_prompts WHERE public_key=?", (key,)).fetchone() is not None
+                reply, asked = self.commands.unanswered_yes(key, now)
+                if reply is None:
+                    return "no acknowledged consent prompt"
+                spaced = not (asked and handed_off)
+            else:
+                # The prompt asked for this answer. Holding its confirmation to the
+                # spacing rule would hide it from anyone who answers within a minute.
+                # Every other limit still applies, and one prompt allows one answer.
+                spaced = command != "YES"
+                summary = mesh_summary() if command == "MESH" and mesh_summary else MESH_UNAVAILABLE
+                reply = self.commands.dispatch(event, summary)
+                if reply is None:
+                    return "ignored"
+        else:
+            reply, spaced = Reply(HELP_TEXT), True
+        if local_only:
+            return self.suppress("superseded during request grace")
+        if len(reply.text.encode("utf8")) > PAYLOAD_BYTES:
+            return self.suppress("payload limit")
+        if ledger_full:
+            return self.suppress("request ledger full")
+        return self._directed_reply(event, companion_key, transport, reply, request,
+                                    command=command, forget_sender=forget_sender, spaced=spaced)
+
+    def send_follow_up(self, key, origin, number, text, companion_key, transport):
+        """Hand over one of the follow-up replies to a message. See mesh_edge/tour.py.
+
+        The station granted these when the message arrived and takes each once. Here it is an
+        ordinary reply: the same stop switch, limits, airtime budget and ledger. It is never
+        held in the deferred slot. WAIT means it could not go out yet and may be offered again.
+        """
+        if (not self.config.live_commands or not binding(self.config, companion_key)
+                or key not in self.config.users or type(number) is not int or not 1 <= number <= FOLLOW_UPS
+                or not isinstance(origin, str) or not re.fullmatch(r"[a-f0-9]{64}", origin)):
+            return "ignored"
+        if not printable(text, PAYLOAD_BYTES):
+            return self.suppress("payload limit")
+        if not self.help_armed(companion_key):
+            return self.suppress("kill switch")
+        if self.deferred is not None:
+            return WAIT
+        self.prune()
+        request_id = follow_up_id(origin, number)
+        event = dict(type="dm", verified=True, public_key=key, recipient_key=companion_key,
+                     request_id=request_id, received_at=self.clock(), follow_up=number)
+        return self._attempt(dict(
+            event=event, companion_key=companion_key, transport=transport, reply=Reply(text),
+            request=request_digest(key, request_id), command="", forget_sender=False, linktest=False,
+            ration=None, spaced=True, generation=self.tx_generation, tries=0, follow_up=True))
+
+    def _prompt_acknowledged(self, key):
+        return self.db.execute(
+            """SELECT 1 FROM live_consent_prompts p JOIN delivery_transactions t USING(token)
+               WHERE p.public_key=? AND t.state='ACKNOWLEDGED'""",
+            (key,),
+        ).fetchone() is not None
+
+    def _directed_reply(self, event, companion_key, transport, reply, request, *,
+                        command="", forget_sender=False, linktest=False, ration=None, spaced=True):
+        # One reply at a time. The newer request is the one its sender is waiting on.
+        self.drop_deferred("superseded by a newer request")
+        return self._attempt(dict(
+            event=event, companion_key=companion_key, transport=transport, reply=reply, request=request,
+            command=command, forget_sender=forget_sender, linktest=linktest, ration=ration, spaced=spaced,
+            generation=self.tx_generation, tries=0))
+
+    def _attempt(self, job):
+        event, companion_key, transport, reply, request, command, forget_sender, linktest, ration = (
+            job[k] for k in ("event", "companion_key", "transport", "reply", "request", "command",
+                             "forget_sender", "linktest", "ration"))
+        now, key, full = self.clock(), event["public_key"], self.config.live_commands
+        job["tries"] += 1
+        # The first try keeps the 30 s rule. Only a reply that was held may be older.
+        max_age = STALE_SECONDS if job["tries"] > 1 else FRESH_SECONDS
+        if job["tries"] > 1:
+            if not fresh(event["received_at"], now, max_age):
+                return self.suppress("stale request")
+            self.prune()
+            if full and reply.consent:
+                feature, terms = reply.consent
+                if not self.db.execute(
+                        "SELECT 1 FROM pending_consent WHERE public_key=? AND feature=? AND terms=?",
+                        (key, feature, terms)).fetchone():
+                    # The question was withdrawn or replaced while it waited. It is not
+                    # asked now, because no answer to it could count.
+                    return self.suppress("superseded by a newer request")
+                config = self.commands.config
+                if (key not in config.users or not getattr(config, feature)
+                        or self.commands.terms(key, self.commands.consent_scope(feature, terms)) != terms):
+                    # An operator changed what it asks, or switched the service off, while
+                    # it waited. A YES to the old wording would be refused.
+                    return self.suppress("consent terms changed")
+        reason = self._reason(event, reply, now, 0, request, ration=ration, spaced=job["spaced"])
+        if reason == "delivery pending":
+            # An earlier reply is still waiting for its ACK.
+            return self._defer(job, reason, now)
+        if reason == "user cooldown":
+            # Answer when the spacing ends if that is soon enough, instead of never.
+            return self._defer(job, reason, now, self._spacing_ends(key, now))
+        if reason:
+            return self.suppress(reason)
+        timestamp = int(now)
+        scope = {"request_id": event["request_id"]} if full else {}
+        if linktest:
+            scope["linktest"] = True
+        try:
+            quote = transport.quote(key, reply.text, timestamp, **scope)
+        except (http.client.HTTPException, OSError, ValueError, RuntimeError):
+            return self.suppress("quote unavailable")
+        now = self.clock()
+        if not fresh(event["received_at"], now, max_age):
+            return self.suppress("stale request")
+        reason = quote_reason(quote, self.config, now)
+        if reason in (BUSY, AIRTIME, STRAINED):
+            # The station issued no quote and left the request open. A busy radio clears
+            # in a moment. The repeater's own transmit limit clears as its rolling minute
+            # moves on, so the reply waits for that too. A board that is short of memory,
+            # warm or loaded was asked for no quote at all, and that passes as well.
+            return self._defer(job, reason, now)
+        if reason:
+            return self.suppress(reason)
+        cost, tag = quote["estimated_ms"], quote["expected_ack"]
+        token = secrets.token_hex(16)
+        held_state = None
+        with immediate(self.db):
+            reason = self._reason(event, reply, now, cost, request, ration=ration, spaced=job["spaced"])
+            if not self.help_armed(companion_key):
+                reason = "kill switch"
+            elif self.db.execute(
+                "SELECT 1 FROM live_help_receipts WHERE ack_tag=?", (tag,)
+            ).fetchone():
+                reason = "ambiguous ACK tag"
+            if not reason:
+                self.db.execute(
+                    "INSERT INTO delivery_transactions VALUES(?,?,?,?,'IN_FLIGHT',?,?,?)",
+                    (
+                        token,
+                        None if forget_sender else request,
+                        None if forget_sender else key,
+                        now,
+                        reply.held_id,
+                        reply.next_offset,
+                        cost,
+                    ),
+                )
+                if reply.held_id is not None:
+                    held_state = self.db.execute(
+                        "SELECT state FROM held_messages WHERE id=? AND public_key=?", (reply.held_id, key)
+                    ).fetchone()
+                    self.db.execute(
+                        "UPDATE held_messages SET state='IN_FLIGHT' WHERE id=? AND public_key=?",
+                        (reply.held_id, key),
+                    )
+                self.db.execute("INSERT INTO live_help_receipts VALUES(?,?)", (token, tag))
+                if ration:
+                    self.db.execute("INSERT INTO linktest_rations VALUES(?,?)", (token, ration))
+                if full and reply.consent:
+                    # Only the question itself is linked, and only to the pending row it put.
+                    # A copy of a question whose delivery is already acknowledged leaves that
+                    # record alone, so losing the ACK of the copy does not undo it.
+                    self.db.execute(
+                        """INSERT OR REPLACE INTO live_consent_prompts(public_key,token)
+                           SELECT public_key,? FROM pending_consent
+                           WHERE public_key=? AND feature=? AND terms=? AND NOT EXISTS(
+                               SELECT 1 FROM live_consent_prompts p JOIN delivery_transactions t USING(token)
+                               WHERE p.public_key=pending_consent.public_key AND t.state='ACKNOWLEDGED')""",
+                        (token, key, *reply.consent),
+                    )
+        if reason:
+            return self.suppress(reason)
+        self.ack_waits[token] = ack_wait(quote)
+        # The SSE subscriber is established before any request can reach this
+        # point. Its ACK tag and the budget debit are durable before handoff.
+        # An ambiguous POST consumes the debit and is never repeated.
+        if linktest and not self.help_armed(companion_key):
+            self.ack_waits.pop(token, None)
+            with self.db:
+                self.db.execute("UPDATE delivery_transactions SET state='SUPPRESSED',estimated_ms=0 WHERE token=?",
+                                (token,))
+            return self.suppress("kill switch")
+        try:
+            result = transport.send_directed(key, reply.text, timestamp, quote, **scope)
+        except (http.client.HTTPException, OSError, ValueError, RuntimeError):
+            result = None
+        if (
+            isinstance(result, dict)
+            and result.get("sent") is True
+            and result.get("is_flood") is False
+            and valid_tag(result.get("expected_ack"))
+            and result["expected_ack"] == tag
+        ):
+            with self.db:
+                self.db.execute("INSERT INTO live_verified_handoffs VALUES(?)", (token,))
+                if reply.opens_channel_trial:
+                    self.commands.wywo.trial_handoff(event)
+            if job["tries"] > 1:
+                self.retries["sent_after_wait"] += 1
+        elif isinstance(result, dict) and result.get("sent") is False and result.get("untransmitted") is True:
+            # The station vouches that nothing reached the radio and has reopened
+            # the request. Take the debit back, so a reply that was never sent
+            # does not start the spacing or use a slot, and try again shortly.
+            self.ack_waits.pop(token, None)
+            with immediate(self.db):
+                self.db.execute("DELETE FROM delivery_transactions WHERE token=? AND state='IN_FLIGHT'", (token,))
+                if held_state is not None:
+                    self.db.execute(
+                        "UPDATE held_messages SET state=? WHERE id=? AND public_key=? AND state='IN_FLIGHT'",
+                        (held_state[0], reply.held_id, key),
+                    )
+            return self._defer(job, send_reason(result), now)
+        else:
+            # Uncertain. The debit stands and nothing is repeated.
+            self.settle(token, False)
+            self.suppress(send_reason(result))
+        return self.db.execute(
+            "SELECT state FROM delivery_transactions WHERE token=?", (token,)
+        ).fetchone()[0]
+
+    def send_linktest(self, event, companion_key, transport, text):
+        """Debit one already authenticated request against the station's existing RF budget."""
+        if (self.config.linktest_live not in ("dm", "#bot") or not self.config.live_commands
+                or not binding(self.config, companion_key)
+                or event.get("type") != "linktest_live" or event.get("recipient_key") != companion_key
+                or not printable(event.get("request_id"), 64)
+                or not re.fullmatch(r"[a-f0-9]{64}", event["request_id"]) or not transport.accepts_linktest(event)):
+            return "ignored"
+        if not printable(text, 150):
+            return self.suppress("payload limit")
+        channel = event.get("via") == "channel"
+        if channel:
+            sender = event.get("sender")
+            if (self.config.linktest_live != "#bot" or event.get("channel") != "#bot"
+                    or event.get("public_channel") is not True
+                    or event.get("public_key") is not None or not printable(sender, 48)
+                    or any(c in sender for c in "[]|") or sender != sender.strip()
+                    or sender.casefold() == self.config.pilot_companion_name.casefold()
+                    or not text.startswith(f"@[{sender}] ") or
+                    len(f"{self.config.pilot_companion_name}: {text}".encode()) > 150):
+                return "ignored"
+            key = "channel:" + hmac.digest(self._linktest_rate_key, sender.casefold().encode(), "sha256").hex()
+        elif (event.get("via") == "dm" and event.get("verified") is True and
+              event.get("public_key") in self.config.users):
+            key = event["public_key"]
+        else:
+            return "ignored"
+        now = self.clock()
+        if not fresh(event.get("received_at"), now, 30):
+            return self.suppress("stale request")
+        request = request_digest(key, event["request_id"])
+        self.prune()
+        with immediate(self.db):
+            if self.db.execute("SELECT 1 FROM live_help_seen WHERE request=?", (request,)).fetchone():
+                return "duplicate request"
+            if self.db.execute("SELECT count(*) FROM live_help_seen").fetchone()[0] >= 2048:
+                return "request ledger full"
+            self.db.execute("INSERT INTO live_help_seen VALUES(?,?,?)", (request, "" if channel else key, now))
+        if not channel:
+            from meshdiag_prompt import is_pointer
+            # A message that could not be placed gets a pointer once in ten minutes, then nothing.
+            ration = "ask fallback" if event.get("text") == "LLM ASK" and is_pointer(text) else None
+            return self._directed_reply(event, companion_key, transport, Reply(text), request,
+                                        linktest=True, ration=ration)
+        ration = "public help" if event.get("text") in ("LLM HELP", "LLM ABOUT", "LLM ALIVE") else None
+        debit = {"public_key": key}
+        reason = self._reason(debit, Reply(text), now, 0, request, ration=ration)
+        if reason:
+            return self.suppress(reason)
+        timestamp = int(now)
+        try:
+            quote = transport.quote_channel(event, text, timestamp)
+        except (http.client.HTTPException, OSError, ValueError, RuntimeError):
+            return self.suppress("channel quote unavailable")
+        if isinstance(quote, dict) and "refusal" in quote:
+            # Only fixed labels can reach the operator counters. The native
+            # radio's rolling airtime budget is separate from the edge daily cap.
+            refusal = quote["refusal"]
+            if refusal == "airtime budget":
+                return self.suppress("openHop airtime budget")
+            if refusal == "queue busy or unsupported radio mode":
+                return self.suppress("openHop queue busy or unsupported radio mode")
+            return self.suppress("channel quote unavailable")
+        now = self.clock()
+        if (not isinstance(quote, dict) or quote.get("sent") is not False
+                or quote.get("request_id") != event["request_id"] or quote.get("channel") != "#bot"
+                or quote.get("is_flood") is not True or quote.get("sender_public_key") != companion_key
+                or not fresh(event.get("received_at"), now, 30)):
+            return self.suppress("unverified channel quote")
+        reason = load_reason(quote, self.config, now)
+        if reason:
+            return self.suppress(reason)
+        token, cost = secrets.token_hex(16), quote["estimated_ms"]
+        with immediate(self.db):
+            reason = self._reason(debit, Reply(text), now, cost, request, ration=ration)
+            if not reason:
+                self.db.execute("INSERT INTO delivery_transactions VALUES(?,?,?,?,'IN_FLIGHT',NULL,NULL,?)",
+                                (token, request, key, now, cost))
+                self.db.execute("INSERT INTO linktest_channel_receipts VALUES(?)", (token,))
+                if ration:
+                    self.db.execute("INSERT INTO linktest_rations VALUES(?,?)", (token, ration))
+        if reason:
+            return self.suppress(reason)
+        if not self.help_armed(companion_key):
+            with self.db:
+                self.db.execute("UPDATE delivery_transactions SET state='SUPPRESSED',estimated_ms=0 WHERE token=?",
+                                (token,))
+            return self.suppress("kill switch")
+        try:
+            result = transport.send_channel(event, text, timestamp, quote)
+        except (http.client.HTTPException, OSError, ValueError, RuntimeError):
+            result = None
+        sent = (isinstance(result, dict) and result.get("sent") is True and result.get("channel") == "#bot"
+                and result.get("request_id") == event["request_id"] and result.get("is_flood") is True
+                and result.get("sender_public_key") == companion_key)
+        state = "SUBMITTED" if sent else "UNKNOWN_DELIVERY"
+        with self.db:
+            self.db.execute("UPDATE delivery_transactions SET state=? WHERE token=?", (state, token))
+        return state
+
+    def simulate(self, event, reply, transport):
+        key = event.get("public_key")
+        if (
+            type(transport) not in (FakeTransport, ReplayTransport)
+            or self.config.mode != "SHADOW"
+            or event.get("type") != "dm"
+            or event.get("verified") is not True
+            or not isinstance(key, str)
+            or key not in self.config.users
+        ):
+            return "unauthorized"
+        if not isinstance(event.get("request_id"), str) or not 1 <= len(event["request_id"]) <= 128:
+            return "request identifier missing"
+        if len(reply.text.encode("utf8")) > 120:
+            return self.suppress("payload limit")
+        context = event.get("simulation", {})
+        if not isinstance(context, dict) or context.get("learned_directed") is not True:
+            return self.suppress("unknown outbound route")
+        if context.get("resources_ok") is not True or context.get("queue_clear") is not True:
+            return self.suppress("pressure or unknown resources")
+        cost = (
+            airtime_ms(context.get("radio"))
+            if "radio" in context
+            else context.get("estimated_local_ms")
+        )
+        busy = context.get("local_tx_pct")
+        if type(cost) not in (int, float) or not math.isfinite(cost) or cost <= 0:
+            return self.suppress("unknown airtime")
+        if type(busy) not in (int, float) or not 0 <= busy < self.config.busy_tx_pct:
+            return self.suppress("congestion or unknown load")
+        now = self.clock()
+        request = sha256((key + ":" + event["request_id"]).encode()).hexdigest()
+        token = secrets.token_hex(16)
+        with immediate(self.db):
+            reason = self._reason(event, reply, now, cost, request)
+            if reason:
+                self.db.execute(
+                    """INSERT INTO suppression_counts VALUES(?,1) ON CONFLICT(reason)
+                    DO UPDATE SET n=n+1""",
+                    (reason,),
+                )
+                return reason
+            self.db.execute(
+                "INSERT INTO delivery_transactions VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    token,
+                    request,
+                    key,
+                    now,
+                    "SELECTED",
+                    reply.held_id,
+                    reply.next_offset,
+                    cost,
+                ),
+            )
+            if reply.held_id is not None:
+                self.db.execute(
+                    "UPDATE held_messages SET state='SELECTED' WHERE id=?",
+                    (reply.held_id,),
+                )
+        with immediate(self.db):
+            if self.killed():
+                self.db.execute("DELETE FROM delivery_transactions WHERE token=?", (token,))
+                if reply.held_id is not None:
+                    self.db.execute(
+                        "UPDATE held_messages SET state='HELD' WHERE id=? AND state='SELECTED'",
+                        (reply.held_id,),
+                    )
+                return "kill switch"
+            self.db.execute(
+                "UPDATE delivery_transactions SET state='IN_FLIGHT' WHERE token=?",
+                (token,),
+            )
+            if reply.held_id is not None:
+                self.db.execute(
+                    "UPDATE held_messages SET state='IN_FLIGHT' WHERE id=?",
+                    (reply.held_id,),
+                )
+        # Callback installed before handoff. A synchronous ACK is valid.
+        try:
+            transport.simulate(token, reply.text, lambda received: self.settle(received, True))
+        except OSError:
+            self.settle(token, False)
+        if transport.outcome == "timeout":
+            self.settle(token, False)
+        return self.db.execute(
+            "SELECT state FROM delivery_transactions WHERE token=?", (token,)
+        ).fetchone()[0]
+
+    def prune(self):
+        with self.db:
+            self.db.execute("DELETE FROM live_help_seen WHERE created<=?", (self.clock() - 86400,))
+            self.db.execute(
+                """UPDATE delivery_transactions SET public_key='channel:expired'
+                   WHERE created<=? AND public_key LIKE 'channel:%' AND public_key!='channel:expired'""",
+                (self.clock() - max(600, self.config.cooldown_seconds),),
+            )
+            # Missing ACKs release the one in-flight slot without resending. A reply over
+            # a long route gets the time the firmware itself would wait for its ACK.
+            now = self.clock()
+            for row in self.db.execute(
+                "SELECT * FROM delivery_transactions WHERE state='IN_FLIGHT' AND created<=?",
+                (now - ACK_WINDOW,),
+            ).fetchall():
+                if row["created"] <= now - self.ack_waits.get(row["token"], ACK_WINDOW):
+                    self._settle(row, False)
+            self.db.execute(
+                "DELETE FROM delivery_transactions WHERE created<=? AND state NOT IN ('SELECTED','IN_FLIGHT')",
+                (self.clock() - 86400,),
+            )

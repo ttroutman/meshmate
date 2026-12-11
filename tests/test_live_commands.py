@@ -1,0 +1,545 @@
+"""Full-pilot command integration using a request-bound, memory-only transport."""
+
+import unittest
+from unittest.mock import patch
+
+from mesh_edge.commands import Commands
+from mesh_edge.config import Config
+from mesh_edge.governor import Governor
+from mesh_edge.live_help import LiveHelp
+from mesh_edge.pilot import PilotSession
+from mesh_edge.storage import connect
+from tests.test_live_help import LocalStub, CONSOLE, HANDSET, OTHER
+
+
+class RequestTransport(LocalStub):
+    def quote(self, key, text, timestamp, *, request_id):
+        self.last_request = request_id
+        return super().quote(key, text, timestamp)
+
+    def send_directed(self, key, text, timestamp, quote, *, request_id):
+        assert request_id == self.last_request
+        return super().send_directed(key, text, timestamp, quote)
+
+
+class LiveCommandTests(unittest.TestCase):
+    def setUp(self):
+        self.now, self.sequence = 1_800_000_000, 0
+        self.clock = lambda: self.now
+        self.db = connect()
+        self.addCleanup(self.db.close)
+        self.cfg = Config(
+            mode="PILOT",
+            live_help=True,
+            live_commands=True,
+            operator_approved=True,
+            pilot_companion_key=CONSOLE,
+            pilot_companion_name="Station",
+            users={HANDSET: "Tester"},
+            meshdiag=True,
+            wywo=True,
+            linkiq=True,
+            channels=("Public", "#austin", "#sanantonio"),
+        )
+        self.cmd = Commands(self.db, self.cfg, self.clock)
+        self.gov = Governor(self.db, self.cfg, self.cmd, self.clock)
+        self.cmd.on_leave = self.gov.forget
+        self.transport = RequestTransport(self.clock)
+        self.live = LiveHelp(
+            self.gov, self.transport, CONSOLE, mesh_summary=lambda: "Local RX 6/min."
+        )
+        self.live.arm()
+
+    def dm(self, text, **changes):
+        self.sequence += 1
+        return (
+            dict(
+                type="dm",
+                public_key=HANDSET,
+                recipient_key=CONSOLE,
+                verified=True,
+                request_id=f"{self.sequence:064x}",
+                text=text,
+                received_at=self.now,
+            )
+            | changes
+        )
+
+    def send(self, text, *, acknowledge=True, **changes):
+        ev = self.dm(text, **changes)
+        self.assertEqual(self.live.handle(ev), "IN_FLIGHT")
+        self.assertEqual(self.transport.last_request, ev["request_id"])
+        if acknowledge:
+            self.assertTrue(self.live.acknowledge(self.now))
+        result = self.transport.handoffs[-1][1]
+        self.assertLessEqual(len(result.encode()), 120)
+        return result
+
+    def wait(self):
+        # Space the test's independent requests outside the short quota.
+        self.now += 601
+
+    def test_one_channel_trial_requires_one_matching_handoff_and_full_peer(self):
+        self.cfg.trial_channel = "#testing"
+        token = "18" * 8
+        body = f"@[Tester] WYWO {token}"
+        event = dict(type="channel", public_channel=True, channel="#testing", sender="Tester",
+                     public_key=HANDSET, recipient_key=CONSOLE, trial_token=token, packet_id="4c"*32,
+                     text=body, timestamp=self.now)
+        self.assertEqual(self.cmd.collect(event), "no matching channel trial")
+        self.assertIn(body, self.send("WYWO TEST #testing", trial_token=token))
+        for bad in (dict(public_key=OTHER), dict(recipient_key=OTHER), dict(sender="Other"),
+                    dict(trial_token="90"*8), dict(text=body+" extra"), dict(timestamp=self.now-1),
+                    dict(packet_id="not a packet")):
+            self.assertNotEqual(self.cmd.collect(event | bad), "held")
+        self.assertEqual(self.cmd.collect(event), "held")
+        self.assertEqual(self.cmd.collect(event), "no matching channel trial")
+        self.now += 61
+        self.assertIn(body, self.send("?"))
+        self.assertEqual(self.cmd.aggregates()["held"], 0)
+
+    def test_expired_revoked_and_suppressed_trial_grants(self):
+        self.cfg.trial_channel = "#testing"
+        token = "ab" * 8
+        def pending():
+            return self.db.execute("SELECT count(*) FROM channel_trial_grants").fetchone()[0]
+        for action in ("CLEAR", "LEAVE", "PAUSE", "kill", "expire"):
+            self.wait()
+            self.send("WYWO TEST #testing", trial_token=token)
+            self.assertEqual(pending(), 1)
+            if action == "kill":
+                self.gov.kill()
+                self.live.arm()
+            elif action == "expire":
+                self.wait()
+                self.cmd.prune()
+            else:
+                self.live.handle(self.dm(action))
+            self.assertEqual(pending(), 0)
+        self.send("LINK")
+        decision = self.live.handle(self.dm("WYWO TEST #testing", trial_token=token))
+        self.assertNotEqual(decision, "IN_FLIGHT")
+        self.assertEqual(pending(), 0)
+
+    def channel(self, name="Public", public=True):
+        event = dict(
+            type="channel",
+            public_channel=public,
+            channel=name,
+            sender="Alex",
+            text="@[Tester] !hold " + "Easy 🌻 " * 16,
+            packet_id="one",
+        )
+        return self.cmd.collect(event)
+
+    def reg(self):
+        prompt = self.send("REG")
+        for term in (
+            "Public",
+            "#austin",
+            "#sanantonio",
+            "24h",
+            "!hold",
+            "Names unverified",
+            "LEAVE",
+        ):
+            self.assertIn(term, prompt)
+        self.now += 61
+        self.assertIn("You are signed up.", self.send("YES"))
+
+    def test_local_privacy_during_grace_preserves_consent_order(self):
+        self.reg()
+        self.wait()
+        session = PilotSession(self.transport, self.live)
+        session.connected, session.generation = True, 1
+        with patch("mesh_edge.pilot.time.monotonic", return_value=100):
+            session.events.put_nowait((1, 100, self.dm("REG")))
+            session.drain()
+            quotes = len(self.transport.quoted)
+            session.events.put_nowait((1, 100, self.dm("LEAVE")))
+            session.drain()
+            # REG ran locally first. LEAVE deleted it in this very drain and
+            # was the only new command considered for a live quote.
+            self.assertEqual(len(self.transport.quoted), quotes + 1)
+            self.assertIn("delete", self.transport.quoted[-1][1].lower())
+            for table in ("pending_consent", "registrations"):
+                self.assertEqual(self.db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0)
+        with patch("mesh_edge.pilot.time.monotonic", return_value=102):
+            session.drain()
+            self.assertEqual(len(self.transport.quoted), quotes + 1)
+
+    def test_private_registration_can_follow_help_without_waiting_a_minute(self):
+        self.cfg.dm_cooldown_seconds = 0
+        self.send("HELP")
+        self.now += 1
+        self.assertIn("YES", self.send("REG"))
+        self.assertEqual(self.cmd.aggregates()["registrations"], 0)
+        self.now += 1
+        self.assertIn("You are signed up.", self.send("YES"))
+        self.assertEqual(self.cmd.aggregates()["registrations"], 1)
+        self.now += 1
+        self.assertEqual(self.live.handle(self.dm("?")), "response quota")
+        self.assertEqual(len(self.transport.handoffs), 3)
+
+    def test_early_yes_cannot_gain_authority_from_ack_during_grace(self):
+        self.send("REG", acknowledge=False)
+        session = PilotSession(self.transport, self.live)
+        session.connected, session.generation = True, 1
+        def registered():
+            return self.db.execute("SELECT count(*) FROM registrations").fetchone()[0]
+
+        with patch("mesh_edge.pilot.time.monotonic", return_value=100):
+            session.events.put_nowait((1, 100, self.dm("YES")))
+            session.events.put_nowait((1, 100, {"type": "ack", "tag": self.now}))
+            session.drain()
+            # Judged on arrival, before the ACK behind it: nothing is confirmed. The
+            # sender is told so once the prompt's own delivery has settled.
+            self.assertEqual(session.last_decision, "DEFERRED")
+            self.assertEqual(registered(), 0)
+            self.assertEqual(self.db.execute("SELECT count(*) FROM pending_consent").fetchone()[0], 0)
+        self.now += 2
+        with patch("mesh_edge.pilot.time.monotonic", return_value=102):
+            session.drain()
+            self.assertEqual(registered(), 0)
+            self.assertIn("it does not count. Send REG again", self.transport.handoffs[-1][1])
+            self.assertEqual(len(self.transport.handoffs), 2)
+        # That answer withdrew the question, so a later YES cannot confirm it either.
+        self.assertTrue(self.live.acknowledge(self.now))
+        self.wait()
+        self.assertIn("No question is open for your YES", self.send("YES"))
+        self.assertEqual(registered(), 0)
+
+    def test_yes_to_an_unconfirmed_prompt_is_answered_once_and_confirms_nothing(self):
+        from mesh_edge.live_help import ACK_WINDOW
+
+        self.cfg.user_per_10m = 6
+        self.send("LINK ON", acknowledge=False)
+        # The handset showed the question, but its ACK was lost on the way back.
+        self.now += ACK_WINDOW + 5
+        reply = self.send("YES")
+        self.assertEqual(reply, "Your YES came before I knew my question had reached you, so it does not count. "
+                                "Send LINK ON again and answer that one.")
+        self.assertIsNone(self.cmd.link.consent(HANDSET))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM pending_consent").fetchone()[0], 0)
+        # One question, one answer: a repeat is an ordinary message, held to the spacing.
+        self.now += 5
+        self.assertEqual(self.live.handle(self.dm("YES")), "DEFERRED")
+        self.now += 61
+        self.send("LINK ON")
+        self.now += 3
+        self.assertIn("Link history is on", self.send("YES"))
+        self.assertIsNotNone(self.cmd.link.consent(HANDSET))
+
+    def test_a_bare_yes_from_someone_chatting_with_the_model_is_told_what_yes_is_for(self):
+        from mesh_edge.commands import YES_IN_CHAT
+        self.assertLessEqual(len(YES_IN_CHAT.encode()), 120)
+        self.assertTrue(YES_IN_CHAT.isascii() and YES_IN_CHAT.isprintable())
+        asked = []
+        self.cmd.chatting = lambda key: asked.append(key) or True
+        self.assertEqual(self.send("YES"), YES_IN_CHAT)
+        self.assertEqual(asked, [HANDSET])
+        self.assertIsNone(self.cmd.link.consent(HANDSET))
+        # A question that is open is still answered by YES, chat or not.
+        self.wait()
+        self.send("LINK ON")
+        self.now += 3
+        self.assertIn("Link history is on", self.send("YES"))
+        # Chat off: the directions, as before.
+        self.wait()
+        self.cmd.chatting = lambda key: False
+        self.assertIn("No question is open for your YES", self.send("YES"))
+
+    def test_yes_with_no_question_waiting_gets_directions_instead_of_silence(self):
+        reply = self.send("YES")
+        self.assertEqual(reply, "No question is open for your YES (they lapse after 10 min). Send "
+                                "LINK ON (link history) or REG (held channel replies).")
+        self.assertIsNone(self.cmd.link.consent(HANDSET))
+        self.assertFalse(self.cmd.aggregates()["registrations"])
+        self.wait()
+        self.cfg.cooldown_seconds, self.cfg.wywo = 0, False
+        self.assertEqual(self.send("YES"), "No question is open for your YES (they lapse after 10 min). "
+                                           "Send LINK ON (link history).")
+        self.wait()
+        # With nothing that asks for consent, YES stays a non-command.
+        self.cfg.linkiq = False
+        self.assertEqual(self.live.handle(self.dm("YES")), "no acknowledged consent prompt")
+
+    def test_refusal_reports_load_separately_from_route_and_redacts_unknown_text(self):
+        from mesh_edge.live_help import quote_reason
+
+        for raw, expected in (
+            ("queue busy or unsupported radio mode", "queue busy or unsupported radio mode"),
+            ("unknown route", "unknown route"),
+            ("untrusted detail", "transport declined quote"),
+        ):
+            self.assertEqual(
+                quote_reason({"learned_directed": False, "refusal": raw}, None, 1), expected
+            )
+
+    def test_help_topics_mesh_and_authorization(self):
+        for command, snippet in (
+            ("HELP", "LINK"),
+            ("HELP LINK", "LINK ON"),
+            ("HELP MESH", "MESH"),
+            ("HELP WYWO", "REG"),
+            ("MESH", "6/min"),
+        ):
+            self.assertIn(snippet, self.send(command))
+            self.wait()
+        for changes in (
+            {"text": "LINK maybe"},
+            {"recipient_key": OTHER},
+            {"public_key": OTHER},
+            {"verified": False},
+            {"type": "channel"},
+            {"text": "LINK\n"},
+        ):
+            self.assertEqual(self.live.handle(self.dm("LINK") | changes), "ignored")
+
+    def test_consent_requires_delivered_policy_prompt(self):
+        def registered():
+            return self.cmd.aggregates()["registrations"]
+
+        self.transport.overrides["learned_directed"] = False
+        self.assertEqual(self.live.handle(self.dm("REG")), "unknown outbound route")
+        # The prompt never left, so YES confirms nothing. Its answer cannot leave either.
+        self.assertEqual(self.live.handle(self.dm("YES")), "unknown outbound route")
+        self.assertFalse(registered())
+        self.transport.overrides.clear()
+        self.send("REG", acknowledge=False)
+        # The prompt is out but unconfirmed. YES is refused, and says so once the prompt settles.
+        self.assertEqual(self.live.handle(self.dm("YES")), "DEFERRED")
+        self.assertFalse(registered())
+        self.live.disconnected()
+        self.wait()
+        self.assertIn("No question is open for your YES", self.send("YES"))
+        self.assertFalse(registered())
+        self.wait()
+        self.cfg.channels = ()
+        self.assertIn("has not set up a channel", self.send("REG"))
+        self.assertFalse(registered())
+
+    def test_reviewed_mentions_require_scoped_pilot_and_new_registration(self):
+        policy = {
+            "hold_policy": "APPROVED_MENTIONS",
+            "community_review": "Synthetic signed-off test",
+        }
+        reviewed = self.cfg.updated(policy)
+        for missing in (
+            {"operator_approved": False},
+            {"community_review": " "},
+            {"live_commands": False},
+        ):
+            with self.subTest(missing=missing), self.assertRaises(ValueError):
+                self.cfg.updated(policy | missing)
+
+        self.reg()
+        previous_body = "@[Tester] !hold An earlier explicit reply."
+        previous = dict(
+            type="channel",
+            public_channel=True,
+            channel="#austin",
+            sender="Alex",
+            text=previous_body,
+            packet_id="earlier",
+        )
+        self.assertEqual(self.cmd.collect(previous), "held")
+        old_item = self.db.execute("SELECT id,expires FROM held_messages").fetchone()
+        self.wait()
+        self.send("REG")  # The acknowledged prompt describes the previous !hold terms.
+        self.cfg = self.cmd.config = self.cmd.wywo.config = self.gov.config = reviewed
+        self.now += 61
+        self.assertEqual(self.live.handle(self.dm("YES")), "ignored")
+        event = dict(
+            type="channel",
+            public_channel=True,
+            channel="Public",
+            sender="Alex",
+            text="@[Tester] The east site is quieter.",
+            packet_id="ordinary",
+        )
+        self.assertEqual(self.cmd.collect(event), "affirmative hold marker required")
+        self.wait()
+        self.assertIn("Auto-save @mentions", self.send("REG"))
+        self.assertEqual(self.cmd.collect(event), "affirmative hold marker required")
+        self.now += 61
+        self.assertIn("You are signed up.", self.send("YES"))
+        self.assertEqual(
+            self.cmd.collect(event | {"timestamp": self.now - 1}), "invalid reception time"
+        )
+        self.assertEqual(
+            self.cmd.collect(event | {"text": event["text"] + " !NOHOLD"}), "sender opted out"
+        )
+        self.assertEqual(
+            self.cmd.collect(event | {"text": event["text"] + " do not !hold"}), "sender opted out"
+        )
+        self.assertEqual(
+            self.cmd.collect(event | {"channel": "#public"}), "channel outside collection policy"
+        )
+        self.assertEqual(self.cmd.collect(event), "held")
+        self.assertEqual(self.cmd.collect(event), "duplicate reception")
+        retained = self.db.execute(
+            "SELECT id,expires FROM held_messages WHERE body=?", (previous_body,)
+        ).fetchone()
+        self.assertEqual(tuple(retained), tuple(old_item))
+        self.wait()
+        self.assertIn(previous_body, self.send("?"))
+        self.wait()
+        self.assertIn(event["text"], self.send("M"))
+        self.assertEqual(self.cmd.aggregates()["held"], 0)
+
+    def test_practice_is_personal_bounded_and_independent_of_collection(self):
+        self.cfg.hold_policy = "DISABLED"
+        self.cfg.channels = ()
+        for event in (
+            self.dm("WYWO TEST extra"), self.dm("WYWO TEST", public_key=OTHER),
+            self.dm("WYWO TEST", verified=False), self.dm("WYWO TEST", recipient_key=OTHER),
+            self.dm("WYWO TEST", type="channel"),
+        ):
+            self.assertEqual(self.live.handle(event), "ignored")
+        self.assertIn("HELP WYWO TRIAL", self.send("HELP WYWO"))
+        self.wait()
+        self.assertIn("Practice: I am holding a sample reply", self.send("WYWO TEST"))
+        self.assertEqual(self.cmd.aggregates()["registrations"], 0)
+        self.assertEqual(self.channel(), "channel outside collection policy")
+        original = self.db.execute("SELECT id,created,expires FROM held_messages").fetchone()
+        self.assertEqual(original["expires"] - original["created"], 900)
+        self.now += 61
+        self.assertIn("already waiting", self.send("WYWO TEST"))
+        self.assertEqual(
+            tuple(self.db.execute("SELECT id,created,expires FROM held_messages").fetchone()),
+            tuple(original),
+        )
+        self.now = original["expires"]
+        self.assertIn("You are not signed up", self.send("?"))
+        self.assertEqual(self.cmd.aggregates()["held"], 0)
+
+    def test_practice_refuses_real_holds_and_opt_out_clears_practice(self):
+        self.reg()
+        self.assertEqual(self.channel(), "held")
+        self.wait()
+        self.assertIn("Practice skipped", self.send("WYWO TEST"))
+        self.assertEqual(self.cmd.aggregates()["held"], 1)
+        self.assertEqual(self.channel("Local practice"), "channel outside collection policy")
+        self.wait()
+        self.assertIn("cleared", self.send("CLEAR"))
+        self.wait()
+        self.assertIn("Practice: I am holding a sample reply", self.send("WYWO TEST"))
+        self.wait()
+        self.assertIn("deleted", self.send("LEAVE"))
+        self.assertEqual(self.cmd.aggregates()["held"], 0)
+
+    def test_acked_paging_and_uncertain_handoff_preserve_content(self):
+        self.reg()
+        self.assertEqual(self.channel(), "held")
+        for name in ("#public", "public", "#Austin", "#other"):
+            self.assertNotEqual(self.channel(name), "held")
+        self.assertNotEqual(self.channel("#austin", public=False), "held")
+        self.wait()
+        first = self.send("?", acknowledge=False)
+        self.assertIn("Alex?", first)
+        self.assertIn("…", first)
+        self.live.disconnected()
+        self.assertEqual(
+            self.db.execute("SELECT state,quote_offset FROM held_messages").fetchone()[:],
+            ("UNKNOWN_DELIVERY", 0),
+        )
+        self.wait()
+        self.assertEqual(self.send("M"), first)
+        self.assertGreater(
+            self.db.execute("SELECT quote_offset FROM held_messages").fetchone()[0], 0
+        )
+        self.wait()
+        self.assertIn("Alex?", self.send("M"))
+        self.assertFalse(self.cmd.aggregates()["held"])
+
+    def test_receipt_reduces_quota_and_opt_out_removes_inflight_data(self):
+        self.reg()
+        self.channel()
+        self.wait()
+        self.send("?", acknowledge=False)
+        event = self.dm("LEAVE")
+        self.assertEqual(self.live.handle(event), "DEFERRED")
+        self.assertEqual(self.live.handle(event), "duplicate request")
+        self.assertFalse(self.cmd.aggregates()["registrations"])
+        self.assertFalse(self.cmd.aggregates()["held"])
+        for table in ("live_help_seen", "delivery_transactions", "live_consent_prompts"):
+            self.assertEqual(
+                self.db.execute(
+                    f"SELECT count(*) FROM {table} WHERE public_key=?", (HANDSET,)
+                ).fetchone()[0],
+                0,
+            )
+        self.assertTrue(self.live.acknowledge(self.now))
+
+    def test_privacy_deletion_disarmed_and_on_cooldown(self):
+        self.send("LINK ON")
+        # A person answers a prompt in seconds. The confirmation is the one reply
+        # that is not held to the spacing rule.
+        self.now += 5
+        self.assertIn("Link history is on", self.send("YES"))
+        self.assertIsNotNone(self.cmd.link.consent(HANDSET))
+        # One prompt allows one answer, and nothing else skips the spacing.
+        self.now += 5
+        self.assertEqual(self.live.handle(self.dm("YES")), "DEFERRED")
+        self.assertEqual(self.live.handle(self.dm("LINK")), "DEFERRED")
+        self.gov.kill()
+        self.assertEqual(self.live.handle(self.dm("LINK OFF")), "kill switch")
+        self.assertIsNone(self.gov.deferred)              # an opt-out ends anything still waiting
+        self.assertIsNone(self.cmd.link.consent(HANDSET))
+        self.assertEqual(len(self.transport.handoffs), 2)
+
+    def test_uncorrelated_unknown_and_relayed_link_separate(self):
+        self.send("LINK ON")
+        self.now += 61
+        self.send("YES")
+        for route, hops, snippet in (
+            ("unknown", None, "I can't tell if I heard you or a repeater (SNR -4.5 dB): a saved path was used."),
+            ("relayed", 3, "came through 3 repeaters. I heard the last one at SNR -4.5 dB"),
+            ("direct", 0, "I hear you directly, no repeater. SNR -4.5 dB, RSSI -105 dBm (higher = stronger)."),
+        ):
+            self.wait()
+            ev = self.dm("LINK", reception_id="rx", packet_id=f"pkt-{route}")
+            obs = {
+                k: ev[k]
+                for k in ("verified", "public_key", "request_id", "packet_id", "reception_id")
+            }
+            ev["observation"] = obs | dict(route=route, hops=hops, snr_db=-4.5, rssi_dbm=-105)
+            self.assertEqual(self.live.handle(ev), "IN_FLIGHT")
+            self.assertIn(snippet, self.transport.handoffs[-1][1])
+            self.assertTrue(self.live.acknowledge(self.now))
+        self.wait()
+        self.assertIn("no signal reading came with it", self.send("LINK", observation={"verified": True}))
+        hist = self.cmd.link.statistics(HANDSET)
+        self.assertEqual((hist["direct"], hist["relayed"], hist["snr_n"]), (1, 1, 1))
+        self.assertEqual(hist["ack_attempts"], hist["ack_success"])
+        self.wait()
+        self.transport.result = {"sent": False}
+        self.assertEqual(self.live.handle(self.dm("LINK")), "UNKNOWN_DELIVERY")
+        self.assertEqual(self.cmd.link.statistics(HANDSET)["ack_attempts"], hist["ack_attempts"])
+        self.transport.result.clear()
+        self.wait()
+        self.send("LINK", acknowledge=False)
+        self.now += 121
+        self.gov.prune()
+        self.assertEqual(
+            self.cmd.link.statistics(HANDSET)["ack_attempts"], hist["ack_attempts"] + 1
+        )
+
+    def test_leave_confirmation_and_dedup_have_no_identifiable_debits(self):
+        self.reg()
+        self.wait()
+        event = self.dm("LEAVE")
+        self.assertEqual(self.live.handle(event), "IN_FLIGHT")
+        self.assertTrue(self.live.acknowledge(self.now))
+        self.assertFalse(
+            self.db.execute(
+                "SELECT 1 FROM delivery_transactions WHERE public_key IS NOT NULL"
+            ).fetchone()
+        )
+        self.assertEqual(self.live.handle(event), "duplicate request")
+        self.assertEqual(self.live.handle(self.dm("HELP")), "DEFERRED")
+
+
+if __name__ == "__main__":
+    unittest.main()

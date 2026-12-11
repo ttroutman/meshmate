@@ -1,0 +1,1006 @@
+"""Offline receive-path tests against the staged G3 openHop source and synthetic identities."""
+
+import asyncio
+import unittest
+from types import SimpleNamespace
+
+from openhop_core.companion.models import Contact
+from openhop_core.protocol import LocalIdentity, Packet, PacketBuilder
+from repeater.companion.bridge import RepeaterCompanionBridge
+from repeater.packet_router import _deliver_received as deliver_received
+from repeater.web.pilot_events import Subscription
+from repeater.web.pilot_events import _public_key
+from repeater.web.pilot_events import visitor_grants
+from openhop_core.node.dispatcher import Dispatcher
+
+
+class Frame(bytes):
+    pass
+
+
+class ReceiveTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.peer = LocalIdentity(bytes(range(32)))
+        self.station = LocalIdentity(bytes(reversed(range(32))))
+        self.counter = 1800000000
+
+        self.injected = []
+
+        async def memory_only_injector(packet, *args, **kwargs):
+            self.injected.append(packet)
+            return True
+
+        self.injector = memory_only_injector
+        self.bridge = RepeaterCompanionBridge(self.station, memory_only_injector)
+        self.bridge.contacts.add(Contact(public_key=self.peer.get_public_key(), out_path_len=0))
+        self.origin = RepeaterCompanionBridge(self.peer, memory_only_injector)
+        self.origin.contacts.add(Contact(public_key=self.station.get_public_key(), out_path_len=0))
+        self.dispatcher = Dispatcher(
+            SimpleNamespace(
+                get_last_snr=lambda: 99, get_last_rssi=lambda: -2, set_rx_callback=lambda cb: None
+            )
+        )
+        self.policy = dict(
+            mode="commands-v1",
+            live_commands=True,
+            channels=["Public", "#austin", "#sanantonio"],
+            alias="Alex",
+        )
+        await self.subscribe(self.policy)
+        self.dispatcher.register_fallback_handler(
+            lambda packet: deliver_received(self.bridge, packet)
+        )
+
+    async def subscribe(self, policy, *, shadow=False, live=None, watches=False, all_posts=False, welcome=False,
+                        visitors=None, visitor_wywo=False):
+        if hasattr(self, "sub"):
+            await self.sub.detach()
+        self.sub = Subscription(
+            self.bridge,
+            self.peer.get_public_key().hex(),
+            self.station.get_public_key().hex(),
+            lambda: True,
+            self.dispatcher,
+            policy,
+            linktest_shadow=shadow, linktest_live=live, wywo_watches=watches, wywo_all_posts=all_posts, welcome=welcome,
+            visitors=visitors, visitor_wywo=visitor_wywo,
+        )
+        await self.sub.attach()
+
+    async def asyncTearDown(self):
+        await self.sub.detach()
+
+    def dm(self, command):
+        self.counter += 1
+        proxy = self.origin.contacts.get_proxy_by_key(self.station.get_public_key())
+        return PacketBuilder.create_text_message(
+            contact=proxy, local_identity=self.peer, message=command, timestamp=self.counter
+        )[0]
+
+    def group(self, name, text, slot, secret):
+        self.counter += 1
+        self.bridge.set_channel(slot, name, secret)
+        return PacketBuilder.create_group_datagram(
+            name, self.peer, text, "Joe", [{"name": name, "secret": secret.hex()}], self.counter
+        )
+
+    def public_test_packet(self, name, key, text):
+        # Build on the synthetic sender; leave every receiving channel slot alone.
+        self.counter += 1
+        return PacketBuilder.create_group_datagram(name, self.peer, text, "Joe",
+                                                   [{"name": name, "secret": key}], self.counter)
+
+    async def arrive(self, packet, metrics=(-92.0, -3.75)):
+        data = Frame(packet.write_to())
+        data.edge_rx_metrics = metrics
+        await self.dispatcher._process_received_packet(data)
+        await asyncio.sleep(0.005)  # TXT handler schedules publication on its own task.
+
+    async def receive(self, packet, metrics=(-92.0, -3.75)):
+        await self.arrive(packet, metrics)
+        return self.sub.queue.get_nowait() if not self.sub.queue.empty() else None
+
+    # ------------------------------------------------------------------ people the station has not approved
+
+    def person(self, number, name=""):
+        """Somebody else: an identity the station's companion holds as a contact, and that can write to it."""
+        identity = LocalIdentity(bytes([number]) + bytes(range(31)))
+        self.bridge.contacts.add(Contact(public_key=identity.get_public_key(), out_path_len=0, name=name))
+        origin = RepeaterCompanionBridge(identity, self.injector)
+        origin.contacts.add(Contact(public_key=self.station.get_public_key(), out_path_len=0))
+        return identity, origin
+
+    def dm_from(self, person, text, *, flood=None):
+        identity, origin = person
+        self.counter += 1
+        proxy = origin.contacts.get_proxy_by_key(self.station.get_public_key())
+        packet = PacketBuilder.create_text_message(
+            contact=proxy, local_identity=identity, message=text, timestamp=self.counter
+        )[0]
+        if flood is not None:
+            packet.header = (packet.header & ~3) | 1
+            packet.set_path(flood)
+        return packet
+
+    async def visitors(self, stage, keys=None):
+        policy = self.policy | {"linktest_live": "dm", "name": "Sample Station", "visitors": stage}
+        if keys is not None:
+            policy["visitor_keys"] = keys
+        # What the worker names when it connects: the stage, and with the named stage its keys.
+        from repeater.web.visitor_events import scope
+        await self.subscribe(policy, live="dm", visitors=scope(stage, keys or []))
+        # The stream registers its connection, and a reply finds the visitor's opportunities
+        # through that registration (visitor_grants). These tests attach without a stream.
+        from repeater.web import pilot_events
+        slot = (id(self.bridge), self.peer.get_public_key().hex())
+        pilot_events._sessions[slot] = self.sub
+        self.addCleanup(pilot_events._sessions.pop, slot, None)
+        return self.sub.visitors
+
+    async def test_visitors_exist_only_when_the_policy_and_the_worker_name_the_same_stage(self):
+        stranger = self.person(64)
+        key = stranger[0].get_public_key().hex()
+        # As commissioned until now: no stage. A message from another contact reaches nothing here.
+        self.assertIsNone(self.sub.visitors)
+        self.assertIsNone(await self.receive(self.dm_from(stranger, "help")))
+        policy = self.policy | {"linktest_live": "dm", "name": "Sample Station"}
+        for stage, asked in (("open", None), ("open", "shadow"), ("off", "open"), ("off", "off"), ("shadow", True),
+                             ("count", "COUNT"), (None, "open")):
+            staged = policy | ({"visitors": stage} if stage else {})
+            await self.subscribe(staged, live="dm", visitors=asked)
+            self.assertIsNone(self.sub.visitors, (stage, asked))
+            self.assertIsNone(await self.receive(self.dm_from(stranger, "help")))
+            self.assertIsNone(visitor_grants(self.bridge, key))
+        # Never on the earlier, narrower command scope.
+        legacy = {k: v for k, v in self.policy.items() if k != "live_commands"} | {"visitors": "open"}
+        await self.subscribe(legacy, visitors="open")
+        self.assertIsNone(self.sub.visitors)
+        # The named stage is agreed with its list of keys. A worker that names the stage alone,
+        # or holds another list, gets no visitors at all, and its connection is not ended later
+        # by a message it would have judged differently from the station.
+        from repeater.web.visitor_events import scope
+        other = self.person(128)[0].get_public_key().hex()
+        named = policy | {"visitors": "named", "visitor_keys": [key]}
+        for asked in ("named", scope("named", [other]), scope("named", [key, other]), scope("named", []), "named:"):
+            await self.subscribe(named, live="dm", visitors=asked)
+            self.assertIsNone(self.sub.visitors, asked)
+            self.assertIsNone(await self.receive(self.dm_from(stranger, "help")))
+        await self.subscribe(named, live="dm", visitors=scope("named", [key]))
+        self.assertEqual((self.sub.visitors.stage, self.sub.visitors.keys), ("named", frozenset({key})))
+        self.assertEqual(scope("named", [other, key]), scope("named", [key, other]))
+        self.assertEqual([scope(stage, []) for stage in ("count", "shadow", "open", "off", "everyone")],
+                         ["count", "shadow", "open", None, None])
+        self.assertIsNone(scope("named", key))
+        # Keys that do not fit the stage are refused outright.
+        peer, station = self.peer.get_public_key().hex(), self.station.get_public_key().hex()
+        for stage, keys in (("named", []), ("named", [peer]), ("named", [station]), ("named", [key[:12]]),
+                            ("named", [key, key]), ("named", [f"{n:02x}" * 32 for n in range(1, 6)]),
+                            ("open", [key]), ("shadow", [key]), ("count", [key])):
+            with self.subTest(stage=stage, keys=keys), self.assertRaises(ValueError):
+                Subscription(self.bridge, peer, station, lambda: True, self.dispatcher,
+                             policy | {"visitors": stage, "visitor_keys": keys}, linktest_live="dm",
+                             visitors=scope(stage, keys))
+        # The approved handset is served as before throughout.
+        self.assertEqual((await self.receive(self.dm("help")))["type"], "dm")
+
+    async def test_visitor_wywo_needs_matching_policy_worker_and_eligible_sender(self):
+        from repeater.web.visitor_events import scope
+        person, other = self.person(64, "River"), self.person(128, "Creek")
+        key, other_key = person[0].get_public_key().hex(), other[0].get_public_key().hex()
+        policy = self.policy | dict(name="Sample Station", visitors="open", visitor_wywo=True)
+        for change, requested, watches in (({}, False, True), ({"visitor_wywo": False}, True, True),
+                                           ({"visitor_wywo": 1}, True, True), ({}, True, False),
+                                           ({"visitors": "shadow"}, True, True),
+                                           ({"hold_policy": "DISABLED"}, True, True)):
+            await self.subscribe(policy | change, visitors=change.get("visitors", "open"),
+                                 watches=watches, visitor_wywo=requested)
+            self.assertFalse(self.sub.visitor_wywo)
+            self.assertNotIn("alias", await self.receive(self.dm_from(person, "reg")))
+            with self.assertRaises(ValueError):
+                await self.sub.update_watches(self.sub.watch_session, [], visitor_watches={key: ["Public"]})
+
+        await self.subscribe(policy | dict(visitors="named", visitor_keys=[key]), visitors=scope("named", [key]),
+                             watches=True, visitor_wywo=True)
+        self.assertTrue(self.sub.visitor_wywo)
+        event = await self.receive(self.dm_from(other, "reg"))
+        self.assertTrue(event["shadow"])
+        self.assertNotIn("alias", event)
+        event = await self.receive(self.dm_from(person, "wywo add #" + "a" * 31))
+        self.assertEqual((event["alias"], event["text"]), ("River", "WYWO ADD #" + "a" * 31))
+        for bad in ([], {key: "Public"}, {key: ["Public", "Public"]}, {key: ["private"]},
+                    {key[:24]: ["Public"]}, {self.sub.peer: []}, {self.sub.station: []}, {other_key: []},
+                    {f"{n:064x}": [] for n in range(65)}):
+            with self.assertRaises(ValueError):
+                await self.sub.update_watches(self.sub.watch_session, [], visitor_watches=bad)
+        self.assertEqual(self.sub.visitor_watches, {})
+
+    async def test_visitor_mentions_use_only_the_current_unique_contact_and_its_watches(self):
+        person, other = self.person(64, "River"), self.person(128, "Creek")
+        key, other_key = person[0].get_public_key().hex(), other[0].get_public_key().hex()
+        policy = self.policy | dict(name="Sample Station", visitors="open", visitor_wywo=True,
+                                    trial_channel="#testing", hold_policy="APPROVED_MENTIONS",
+                                    community_review="reviewed")
+        await self.subscribe(policy, visitors="open", visitor_wywo=True, watches=True, all_posts=True)
+        for slot, name in enumerate(("Public", "#austin", "#testing", "#private")):
+            self.bridge.set_channel(slot, name, _public_key(name) if slot != 3 else b"x" * 16)
+
+        async def post(name, text, *, metrics=(-85, 3)):
+            return await self.receive(self.public_test_packet(name, _public_key(name).hex(), text), metrics)
+
+        self.assertIsNone(await post("Public", "@[River] before signup"))
+        self.assertEqual((await self.receive(self.dm_from(person, "reg")))["alias"], "River")
+        watches = {key: ["Public", "#testing", "#private"], other_key: ["#austin"]}
+        result = await self.sub.update_watches(self.sub.watch_session, ["#austin"], [], watches)
+        self.assertEqual(result["watching"], ["#austin"])
+        self.assertEqual(result["visitor_watches"], {key: ["#testing", "Public"], other_key: ["#austin"]})
+        for name, text in (("Public", "before @[River]"), ("Public", "unaddressed"), ("Public", "@[Alex] owner"),
+                           ("Public", "@[Creek] wrong watch"), ("#austin", "@[River] wrong watch"),
+                           ("Public", "@[River] @[Creek] both"), ("Public", "@[River] opt out !nohold"),
+                           ("#testing", "@[River] WYWO 0123456789abcdef"), ("#private", "@[River] private")):
+            self.assertIsNone(await post(name, text), (name, text))
+        self.assertIsNone(await post("Public", "@[River] synthetic", metrics=None))
+        mention = await post("#testing", "@[RIVER], try the ridge.")
+        self.assertEqual((mention["visitor_key"], mention["visitor_alias"], mention["public_key"],
+                          mention["recipient_key"]), (key, "River", self.sub.peer, self.sub.station))
+        self.assertTrue({"trial_token", "all_posts", "watch_owner"}.isdisjoint(mention))
+        self.assertNotIn("visitor_key", await post("#austin", "@[Alex] approved"))
+        # An approved all-post watch and a visitor mention can apply to the same reception.
+        await self.sub.update_watches(self.sub.watch_session, ["#austin"], ["#austin"], watches)
+        owner = await post("#austin", "@[Creek] hello")
+        self.assertTrue(owner["all_posts"])
+        self.assertNotIn("visitor_key", owner)
+        visitor = self.sub.queue.get_nowait()
+        self.assertEqual((visitor["visitor_key"], visitor["packet_id"]), (other_key, owner["packet_id"]))
+        self.assertNotIn("all_posts", visitor)
+        self.assertTrue((await post("#austin", "unaddressed post"))["all_posts"])
+        self.assertTrue(self.sub.queue.empty())
+
+        # Ambiguity even outside the watch list invalidates the contact. A change of
+        # name, removal or later re-use of the name never transfers that person's key.
+        impostor = self.person(192, "river")
+        self.assertNotIn("alias", await self.receive(self.dm_from(person, "yes")))
+        self.assertIsNone(await post("Public", "@[River] ambiguous"))
+        self.bridge.contacts.remove(impostor[0].get_public_key())
+        self.assertEqual((await post("Public", "@[River] clear"))["visitor_key"], key)
+        for name in ("alex", "Sample Station", " Bad ", "Bad]", ""):
+            self.bridge.contacts.update(Contact(public_key=bytes.fromhex(key), out_path_len=0, name=name))
+            self.assertNotIn("alias", await self.receive(self.dm_from(person, "reg")), name)
+        self.bridge.contacts.remove(bytes.fromhex(key))
+        self.person(193, "River")
+        self.assertIsNone(await post("Public", "@[River] changed identity"))
+        await self.sub.update_watches(self.sub.watch_session, [], [], {})
+        self.assertIsNone(await post("#austin", "@[Creek] left"))
+
+    async def test_visitor_mentions_respect_explicit_hold_and_leave_room_in_the_queue(self):
+        person = self.person(64, "River")
+        key = person[0].get_public_key().hex()
+        policy = self.policy | dict(name="Sample Station", visitors="open", visitor_wywo=True)
+        await self.subscribe(policy, visitors="open", visitor_wywo=True, watches=True)
+        self.bridge.set_channel(1, "#austin", _public_key("#austin"))
+        await self.sub.update_watches(self.sub.watch_session, [], visitor_watches={key: ["#austin"]})
+        self.assertIsNone(await self.receive(self.group("#austin", "@[River] no marker", 1, _public_key("#austin"))))
+        for n in range(6):
+            await self.arrive(self.group("#austin", f"@[River] !hold {n}", 1, _public_key("#austin")))
+        self.assertEqual(self.sub.queue.qsize(), 4)
+        await self.arrive(self.dm("help"))
+        self.assertEqual(self.sub.queue.qsize(), 5)
+        self.assertFalse(self.sub.overflow.is_set())
+
+    async def test_count_stage_tells_the_worker_a_number_and_nothing_else(self):
+        ingress = await self.visitors("count")
+        self.dispatcher.dedupe_enabled = False
+        first, second = self.person(64), self.person(128)
+        packet = self.dm_from(first, "help", flood=b"")
+        self.assertIsNone(await self.receive(packet))
+        # Another copy of one message, by another route, is the same message.
+        copy = Packet()
+        copy.read_from(packet.write_to())
+        copy.set_path(bytes.fromhex("0d"))
+        self.assertIsNone(await self.receive(copy))
+        self.assertIsNone(await self.receive(self.dm_from(second, "what is the weather where you are today?")))
+        self.assertEqual(ingress.take(), {"seen": 2, "passed": 0, "limited": 0})
+        self.assertIsNone(ingress.take())
+        # Nobody is remembered, no reception is kept, and nobody can be answered.
+        self.assertEqual(ingress.people, {})
+        wire = Frame(packet.write_to())
+        wire.edge_rx_metrics = (-92.0, -3.75)
+        self.sub.on_raw(packet, wire, {})
+        self.assertEqual(self.sub.receptions, {})
+        for person in (first, second):
+            self.assertIsNone(visitor_grants(self.bridge, person[0].get_public_key().hex()))
+        self.assertFalse(ingress.replies)
+        # The approved handset's commands arrive as before.
+        self.assertEqual((await self.receive(self.dm("help")))["type"], "dm")
+        self.assertIsNone(ingress.take())
+
+    async def test_shadow_stage_passes_each_message_and_opens_no_reply(self):
+        ingress = await self.visitors("shadow")
+        person = self.person(64)
+        key, station = person[0].get_public_key().hex(), self.station.get_public_key().hex()
+        event = await self.receive(self.dm_from(person, "ping", flood=bytes.fromhex("12ab")))
+        self.assertEqual((event["type"], event["text"], event["public_key"], event["recipient_key"]),
+                         ("visitor", "LLM PING", key, station))
+        self.assertIs(event["shadow"], True)
+        self.assertIs(event["verified"], True)
+        observation = event["observation"]
+        self.assertEqual((observation["public_key"], observation["route"], observation["hops"],
+                          observation["snr_db"], observation["rssi_dbm"], observation["path_hashes"]),
+                         (key, "relayed", 2, -3.75, -92, ["12", "ab"]))
+        self.assertEqual((observation["source"], observation["verified"]), ("sx1262_rx", True))
+        self.assertEqual(observation["reception_id"], event["reception_id"])
+        self.assertEqual({event["request_id"], event["packet_id"], observation["request_id"],
+                          observation["packet_id"]}, {event["request_id"]})
+        # No opportunity to reply exists anywhere: not under their key, not among the approved handset's.
+        self.assertNotIn("follow_ups", event)
+        self.assertIsNone(visitor_grants(self.bridge, key))
+        self.assertIsNone(ingress.grants_for(key))
+        self.assertFalse(ingress.people[key]["grants"].open())
+        self.assertIsNone(self.sub.grants.available(event["request_id"]))
+        self.assertIsNone(self.sub.bot_dm_grants.available(event["request_id"]))
+        # A command arrives by its name, without the route it does not need. A longer message
+        # arrives as a question, and only its first 80 characters.
+        named = await self.receive(self.dm_from(person, "Help", flood=bytes.fromhex("12ab")))
+        self.assertEqual((named["text"], named["shadow"]), ("HELP", True))
+        self.assertNotIn("path_hashes", named["observation"])
+        self.assertNotIn("question", named)
+        asked = await self.receive(self.dm_from(person, "how well do you hear me from the ridge? " + "x" * 80))
+        self.assertEqual(asked["text"], "LLM ASK")
+        self.assertEqual(asked["question"], ("how well do you hear me from the ridge? " + "x" * 80)[:80])
+        # A link test or a question is answered from the reception of that very message.
+        # Without the radio's own reading of it, it is not passed. A command is.
+        await self.dispatcher._process_received_packet(bytes(self.dm_from(person, "ping").write_to()))
+        await asyncio.sleep(0.005)
+        self.assertTrue(self.sub.queue.empty())
+        await self.dispatcher._process_received_packet(bytes(self.dm_from(person, "mesh").write_to()))
+        await asyncio.sleep(0.005)
+        bare = self.sub.queue.get_nowait()
+        self.assertEqual(bare["text"], "MESH")
+        self.assertNotIn("observation", bare)
+        self.assertEqual(ingress.take(), {"seen": 5, "passed": 4, "limited": 0})
+        # The approved handset's commands arrive as before, with their opportunity.
+        mine = await self.receive(self.dm("help"))
+        self.assertEqual(mine["type"], "dm")
+        self.assertIsNotNone(self.sub.grants.claim(mine["request_id"]))
+
+    async def test_open_stage_gives_a_message_its_reply_under_the_senders_own_key(self):
+        from repeater.web.pilot_requests import VISITOR_FOLLOW_UPS, follow_up_id
+        ingress = await self.visitors("open")
+        first, second = self.person(64), self.person(128)
+        a, b = first[0].get_public_key().hex(), second[0].get_public_key().hex()
+        hello = await self.receive(self.dm_from(first, "help"))
+        self.assertEqual((hello["type"], hello["text"], hello["public_key"], hello["follow_ups"]),
+                         ("visitor", "HELP", a, VISITOR_FOLLOW_UPS))
+        self.assertNotIn("shadow", hello)
+        grants = visitor_grants(self.bridge, a)
+        self.assertIs(grants, ingress.grants_for(a))
+        self.assertIsNotNone(grants.available(hello["request_id"]))
+        follow = [follow_up_id(hello["request_id"], n) for n in range(1, VISITOR_FOLLOW_UPS + 1)]
+        self.assertTrue(all(grants.available(value) and grants.is_follow_up(value) for value in follow))
+        self.assertIsNone(grants.available(follow_up_id(hello["request_id"], VISITOR_FOLLOW_UPS + 1)))
+        # Nothing of it is among the approved handset's opportunities, or under anybody else's key.
+        self.assertIsNone(self.sub.grants.available(hello["request_id"]))
+        self.assertIsNone(self.sub.bot_dm_grants.available(hello["request_id"]))
+        self.assertIsNone(visitor_grants(self.bridge, b))
+        other = await self.receive(self.dm_from(second, "ping"))
+        self.assertEqual((other["text"], other["public_key"]), ("LLM PING", b))
+        theirs = visitor_grants(self.bridge, b)
+        self.assertIsNot(theirs, grants)
+        self.assertIsNone(theirs.available(hello["request_id"]))
+        self.assertIsNone(grants.available(other["request_id"]))
+        # The approved handset and the station itself are never visitors.
+        for key in (self.peer.get_public_key().hex(), self.station.get_public_key().hex(), "f0" * 32, a[:12]):
+            self.assertIsNone(visitor_grants(self.bridge, key))
+        # Anything new from a person withdraws what was left of their welcome. Each message
+        # keeps its own reply, and the same person is given no second set within ten minutes.
+        again = await self.receive(self.dm_from(first, "mesh"))
+        self.assertNotIn("follow_ups", again)
+        self.assertFalse(any(grants.available(value) for value in follow))
+        self.assertIsNotNone(grants.available(hello["request_id"]))
+        self.assertIsNotNone(grants.available(again["request_id"]))
+        # A command that stores, deletes or asks for consent never carries follow-ups.
+        third = self.person(192)
+        for text in ("reg", "leave", "link on", "yes", "wywo all"):
+            self.assertNotIn("follow_ups", await self.receive(self.dm_from(third, text)), text)
+        self.assertEqual((await self.receive(self.dm_from(third, "hello?")))["follow_ups"], VISITOR_FOLLOW_UPS)
+        # The approved handset is served as before, from its own table.
+        mine = await self.receive(self.dm("help"))
+        self.assertEqual(mine["type"], "dm")
+        self.assertIsNone(grants.available(mine["request_id"]))
+        self.assertIsNotNone(self.sub.grants.claim(mine["request_id"]))
+        self.assertEqual(ingress.take(), {"seen": 9, "passed": 9, "limited": 0})
+        # When the worker's connection ends, every opportunity ends with it.
+        await self.sub.detach()
+        self.assertIsNone(visitor_grants(self.bridge, a))
+        self.assertIsNone(visitor_grants(self.bridge, b))
+
+    async def test_named_stage_answers_the_listed_key_and_keeps_everybody_else_in_shadow(self):
+        listed, other = self.person(64), self.person(128)
+        a, b = listed[0].get_public_key().hex(), other[0].get_public_key().hex()
+        ingress = await self.visitors("named", [a])
+        event = await self.receive(self.dm_from(listed, "help"))
+        self.assertNotIn("shadow", event)
+        self.assertEqual(event["follow_ups"], 2)
+        self.assertIsNotNone(visitor_grants(self.bridge, a).available(event["request_id"]))
+        quiet = await self.receive(self.dm_from(other, "help"))
+        self.assertIs(quiet["shadow"], True)
+        self.assertNotIn("follow_ups", quiet)
+        self.assertIsNone(visitor_grants(self.bridge, b))
+        self.assertIsNone(ingress.grants_for(b))
+        self.assertFalse(ingress.people[b]["grants"].open())
+
+    async def test_the_stations_own_limits_drop_and_count_and_never_end_the_connection(self):
+        from repeater.web import visitor_events
+        ingress = await self.visitors("open")
+        people = [self.person(number) for number in (64, 100, 136, 172)]
+        for index in range(visitor_events.PER_KEY):
+            self.assertIsNotNone(await self.receive(self.dm_from(people[0], "help")), index)
+        # One more from the same person in ten minutes is counted and dropped.
+        self.assertIsNone(await self.receive(self.dm_from(people[0], "help")))
+        self.assertEqual(ingress.take(), {"seen": 9, "passed": 8, "limited": 1})
+        # Other people are still passed, up to the limit for everybody.
+        for person in people[1:3]:
+            for index in range(visitor_events.PER_KEY):
+                self.assertIsNotNone(await self.receive(self.dm_from(person, "help")), index)
+        self.assertEqual(visitor_events.ALL_KEYS, 3 * visitor_events.PER_KEY)
+        key = people[3][0].get_public_key().hex()
+        self.assertIsNone(await self.receive(self.dm_from(people[3], "help")))
+        self.assertEqual(ingress.take(), {"seen": 17, "passed": 16, "limited": 1})
+        # Somebody who was not passed is not remembered and has no opportunity.
+        self.assertNotIn(key, ingress.people)
+        self.assertIsNone(visitor_grants(self.bridge, key))
+        self.assertFalse(self.sub.overflow.is_set())
+        self.assertEqual((await self.receive(self.dm("help")))["type"], "dm")
+
+    async def test_a_visitors_message_gives_way_to_a_queue_the_worker_has_not_read(self):
+        ingress = await self.visitors("open")
+        people = [self.person(number) for number in (64, 100, 136, 172, 208)]
+        for person in people[:4]:
+            await self.arrive(self.dm_from(person, "help"))
+        self.assertEqual(self.sub.queue.qsize(), 4)
+        await self.arrive(self.dm_from(people[4], "help"))
+        self.assertEqual(self.sub.queue.qsize(), 4)
+        self.assertEqual(ingress.take(), {"seen": 5, "passed": 4, "limited": 1})
+        self.assertIsNone(visitor_grants(self.bridge, people[4][0].get_public_key().hex()))
+        # The approved handset's command still has its place, and the connection stays up.
+        await self.arrive(self.dm("help"))
+        self.assertEqual(self.sub.queue.qsize(), 5)
+        self.assertFalse(self.sub.overflow.is_set())
+        events = [self.sub.queue.get_nowait() for _ in range(5)]
+        self.assertEqual([event["type"] for event in events], ["visitor"] * 4 + ["dm"])
+
+    async def test_acknowledgements_of_visitor_replies_never_take_the_approved_handsets_places(self):
+        from repeater.web import pilot_events
+        await self.visitors("open")
+        person, stranger = self.person(64), self.person(128)
+        key, peer = person[0].get_public_key().hex(), self.peer.get_public_key().hex()
+        await self.receive(self.dm_from(person, "help"))
+        # More replies to visitors than the table holds are waiting for their acknowledgement.
+        for tag in range(1, 40):
+            pilot_events.track_quote(self.bridge, key, tag)
+        self.assertEqual(len(self.sub.visitor_tags), 16)
+        self.assertEqual(self.sub.tags, {})
+        # The approved handset still has every place of its own.
+        for tag in range(101, 117):
+            pilot_events.track_quote(self.bridge, peer, tag)
+        self.assertEqual(len(self.sub.tags), 16)
+        # Each acknowledgement reaches the worker once, whoever the reply was for.
+        for tag in (1, 101, 1, 39):
+            self.sub.on_ack(tag)
+        self.assertEqual([self.sub.queue.get_nowait() for _ in range(2)],
+                         [{"type": "ack", "tag": 1, "visitor": True}, {"type": "ack", "tag": 101}])
+        self.assertTrue(self.sub.queue.empty())
+        # With a worker that has stopped reading, the acknowledgements of visitor replies fill
+        # the first half of the queue and no more, and never end the connection.
+        self.assertEqual(sorted(self.sub.visitor_tags), list(range(2, 17)))
+        for tag in range(2, 17):
+            self.sub.on_ack(tag)
+        self.assertEqual(self.sub.queue.qsize(), 8)
+        self.assertEqual(self.sub.visitor_tags, {})
+        self.assertFalse(self.sub.overflow.is_set())
+        # The other half stays the approved handset's: eight of its own still fit.
+        for tag in range(102, 110):
+            self.sub.on_ack(tag)
+        self.assertEqual(self.sub.queue.qsize(), 16)
+        self.assertFalse(self.sub.overflow.is_set())
+        while not self.sub.queue.empty():
+            self.sub.queue.get_nowait()
+        # A key that no message of its own opened anything for registers nothing.
+        pilot_events.track_quote(self.bridge, stranger[0].get_public_key().hex(), 500)
+        self.assertNotIn(500, self.sub.visitor_tags | self.sub.tags)
+
+    async def test_follow_ups_are_given_to_a_bounded_number_of_messages_an_hour(self):
+        from repeater.web import visitor_events
+        await self.visitors("open")
+        given = 0
+        for number in range(visitor_events.FOLLOW_UP_GRANTS + 2):
+            event = await self.receive(self.dm_from(self.person(32 + number), "help"))
+            given += "follow_ups" in event
+        self.assertEqual(given, visitor_events.FOLLOW_UP_GRANTS)
+        self.assertNotIn("follow_ups", event)
+
+    async def test_copies_of_a_visitors_flooded_message_are_answered_once_where_visitors_are_answered(self):
+        # The daemon runs its dispatcher with duplicate filtering off, so every relayed copy
+        # of a flood reaches the companion (see the test for the approved handset below).
+        self.dispatcher.dedupe_enabled = False
+        person = self.person(64)
+        returns = {}
+        for stage in (None, "shadow", "open"):
+            if stage:
+                await self.visitors(stage)
+            before = len([p for p in self.injected if p.get_payload_type() == 8])
+            base = self.dm_from(person, "help", flood=b"")
+            events = []
+            for path in (b"", bytes.fromhex("0d"), bytes.fromhex("a57e")):
+                copy = Packet()
+                copy.read_from(base.write_to())
+                copy.set_path(path)
+                event = await self.receive(copy)
+                if event:
+                    events.append(event)
+            for _ in range(60):
+                await asyncio.sleep(0.05)
+            returns[stage] = len([p for p in self.injected if p.get_payload_type() == 8]) - before
+            # However many copies arrive, the worker is told of one message.
+            self.assertEqual(len(events), 1 if stage else 0, stage)
+        # Where nobody new is answered, what the companion does with a stranger's message is
+        # what it did before this stage existed. Where visitors are answered, one path return.
+        self.assertEqual(returns["shadow"], returns[None])
+        self.assertEqual(returns["open"], 1)
+        self.assertGreaterEqual(returns[None], 1)
+
+    async def test_live_channel_scope_and_same_frame_addressed_alive(self):
+        policy = self.policy | {"linktest_live": "#bot", "name": "Sample Station"}
+        for scope in ("dm", "#bot"):
+            await self.subscribe(policy, live=scope)
+            pkt = self.public_test_packet("#bot", _public_key("#bot"), "!@[Sample Station] alive")
+            pkt.set_path(bytes.fromhex("12ab"))
+            event = await self.receive(pkt)
+            if scope == "dm":
+                self.assertIsNone(event)
+                continue
+            self.assertEqual((event["type"], event["via"], event["text"], event["sender"]),
+                             ("linktest_live", "channel", "LLM ALIVE", "Joe"))
+            self.assertEqual(event["observation"]["path_hashes"], ["12", "ab"])
+            self.assertEqual(event["observation"]["snr_db"], -3.75)
+            self.assertNotIn("public_key", event)
+            self.assertIsNone(self.sub.grants.claim(event["request_id"]))
+            self.assertIsNone(self.sub.bot_dm_grants.claim(event["request_id"]))
+            self.assertIsNotNone(self.sub.bot.claim_channel(event["request_id"], "@[Joe] Online."))
+            self.assertIsNone(self.sub.bot.claim_channel(event["request_id"], "@[Joe] Online."))
+        for bad in ("ping", "is anyone alive?", "@[Other] llm ping"):
+            self.assertIsNone(await self.receive(self.public_test_packet("#bot", _public_key("#bot"), bad)))
+        self.assertIsNone(await self.receive(self.public_test_packet("#bot", b"x"*16, "llm ping")))
+        unknown = await self.receive(self.public_test_packet("#bot", _public_key("#bot"), "llm strange secret"))
+        self.assertEqual(unknown["text"], "LLM HELP")
+        self.assertNotIn("secret", str(unknown))
+        await self.subscribe(policy | {"linktest_live":"dm"}, live="#bot")
+        self.assertIsNone(self.sub.bot)
+
+    async def test_live_multi_records_distinct_prefilter_routes_in_six_seconds(self):
+        await self.subscribe(self.policy | {"linktest_live": "#bot", "name": "Sample Station"}, live="#bot")
+        pkt = self.public_test_packet("#bot", _public_key("#bot"), "llm multi")
+        for path in (b"", bytes.fromhex("1234"), bytes.fromhex("1234")):
+            pkt.set_path(path)
+            self.assertIsNone(await self.receive(pkt))
+        await asyncio.sleep(6.05)
+        result = self.sub.queue.get_nowait()
+        self.assertEqual(result["routes"], [{"route": "direct", "hops": 0},
+                                            {"route": "relayed", "hops": 2, "path_hashes":["12","34"]}])
+        self.assertTrue(result["multi_complete"])
+        self.assertEqual(result["text"], "LLM MULTI")
+        self.assertIsNone(await self.receive(pkt))
+
+    async def test_live_dm_scope_separate_grant_and_question_privacy(self):
+        await self.subscribe(self.policy | {"linktest_live": "#bot", "name":"Sample Station"}, live="dm")
+        for text, cmd in (("llm ping","LLM PING"), ("hello?","LLM ASK"), ("llm about","LLM ABOUT")):
+            ev = await self.receive(self.dm(text))
+            self.assertEqual((ev["type"],ev["via"],ev["text"]), ("linktest_live","dm",cmd))
+            if cmd == "LLM ASK":
+                self.assertEqual(ev["question"], "hello?")
+            self.assertIsNone(self.sub.grants.claim(ev["request_id"]))
+            self.assertIsNotNone(self.sub.bot_dm_grants.claim(ev["request_id"]))
+        old = await self.receive(self.dm("HELP"))
+        self.assertEqual(old["type"], "dm")
+        self.assertIsNone(self.sub.bot_dm_grants.claim(old["request_id"]))
+        self.assertIsNotNone(self.sub.grants.claim(old["request_id"]))
+
+    async def test_tour_and_one_welcomed_first_message_may_be_answered_more_than_once(self):
+        from repeater.web.pilot_requests import FOLLOW_UPS, follow_up_id
+        grants = self.sub.grants
+
+        def follow_ups(event):
+            return [follow_up_id(event["request_id"], n) for n in range(1, FOLLOW_UPS + 1)]
+
+        # No welcome was asked for: an ordinary command has its one reply.
+        plain = await self.receive(self.dm("help"))
+        self.assertNotIn("follow_ups", plain)
+        self.assertFalse(any(grants.available(value) for value in follow_ups(plain)))
+        tour = await self.receive(self.dm("Tour?"))
+        self.assertEqual((tour["type"], tour["text"], tour["follow_ups"]), ("dm", "TOUR", FOLLOW_UPS))
+        self.assertTrue(all(grants.available(value) and grants.is_follow_up(value) for value in follow_ups(tour)))
+        self.assertIsNone(grants.claim(follow_up_id(tour["request_id"], FOLLOW_UPS + 1)))
+        # Anything new from the person withdraws what was left of them. Each message keeps its own reply.
+        after = await self.receive(self.dm("mesh"))
+        self.assertNotIn("follow_ups", after)
+        self.assertFalse(any(grants.available(value) for value in follow_ups(tour)))
+        self.assertIsNotNone(grants.claim(tour["request_id"]))
+        self.assertIsNotNone(grants.claim(after["request_id"]))
+
+        # A welcome was asked for. A command that stores, deletes or consents does not use it up.
+        await self.subscribe(self.policy | {"linktest_live": "#bot", "name": "Sample Station"}, live="dm", welcome=True)
+        grants = self.sub.grants
+        for text in ("reg", "?", "pause", "link on", "yes"):
+            self.assertNotIn("follow_ups", await self.receive(self.dm(text)), text)
+        self.assertTrue(self.sub.welcome)
+        # A plain message is the first one welcomed. Its own reply is the link-test bot's, and
+        # the follow-ups are command replies.
+        hello = await self.receive(self.dm("hello?"))
+        self.assertEqual((hello["type"], hello["text"], hello["follow_ups"]), ("linktest_live", "LLM ASK", FOLLOW_UPS))
+        self.assertFalse(self.sub.welcome)
+        self.assertTrue(all(grants.available(value) for value in follow_ups(hello)))
+        self.assertFalse(any(self.sub.bot_dm_grants.available(value) for value in follow_ups(hello)))
+        self.assertIsNotNone(self.sub.bot_dm_grants.claim(hello["request_id"]))
+        # One welcome for one connection: the next plain message and the next command are ordinary.
+        again = await self.receive(self.dm("hello again?"))
+        self.assertNotIn("follow_ups", again)
+        self.assertFalse(any(grants.available(value) for value in follow_ups(hello)))
+        self.assertNotIn("follow_ups", await self.receive(self.dm("link")))
+
+        # Without the full command set nothing is ever marked.
+        await self.subscribe({k: v for k, v in self.policy.items() if k != "live_commands"}, welcome=True)
+        self.assertFalse(self.sub.welcome)
+        legacy = await self.receive(self.dm("help"))
+        self.assertNotIn("follow_ups", legacy or {})
+
+    async def test_native_directed_last_hop_not_attributed(self):
+        ev = await self.receive(self.dm("link"))
+        self.assertEqual(
+            (ev["text"], ev["observation"]["route"], ev["observation"]["hops"]),
+            ("LINK", "unknown", None),
+        )
+        self.assertEqual((ev["observation"]["rssi_dbm"], ev["observation"]["snr_db"]), (-92, -3.75))
+        self.assertEqual(ev["observation"]["reception_id"], ev["reception_id"])
+
+    async def test_negotiated_shadow_uses_this_authenticated_frame_without_grant(self):
+        self.assertIsNone(await self.receive(self.dm("ping")))
+        await self.subscribe(self.policy | {"name": "Sample Station"}, shadow=True)
+        for verb in ("ping", "!LLM ping", "@[Sample Station] llm path", "path"):
+            packet = self.dm(verb)
+            packet.header = (packet.header & ~3) | 1
+            packet.set_path(b"\xab\xcd")
+            event = await self.receive(packet)
+            self.assertEqual(event["type"], "linktest_shadow")
+            self.assertEqual(event["text"], "LLM " + verb.split()[-1].upper())
+            self.assertEqual(event["observation"]["path_hashes"], ["ab", "cd"])
+            self.assertEqual(event["observation"]["packet_id"], event["request_id"])
+            self.assertIsNone(self.sub.grants.claim(event["request_id"]))
+            self.sub.shadow_pending.clear()  # Normally cleared by the SSE consumer.
+        for body in ("@[Another Station] ping", "ping extra text", "llm health", "why?", "llm"):
+            self.assertIsNone(await self.receive(self.dm(body)))
+        await self.dispatcher._process_received_packet(bytes(self.dm("llm ping").write_to()))
+        await asyncio.sleep(0.005)
+        self.assertTrue(self.sub.queue.empty())
+        normal = await self.receive(self.dm("HELP"))
+        self.assertEqual(normal["type"], "dm")
+        self.assertIsNotNone(self.sub.grants.claim(normal["request_id"]))
+
+    async def test_shadow_ping_from_encrypted_frame_to_existing_edge_database(self):
+        from mesh_edge.config import Config
+        from mesh_edge.service import Platform
+        from mesh_edge.storage import connect
+
+        await self.subscribe(self.policy, shadow=True)
+        packet = self.dm("llm ping")
+        packet.header = (packet.header & ~3) | 1
+        packet.set_path(bytes.fromhex("1234"))
+        event = await self.receive(packet)
+        key = self.peer.get_public_key().hex()
+        config = Config(mode="SHADOW", users={key: "Tester"},
+                        pilot_companion_key=self.station.get_public_key().hex())
+        db = connect()
+        self.addCleanup(db.close)
+        platform = Platform(db, config, clock=lambda: event["received_at"], linktest_settings={})
+        self.addCleanup(platform.worker.shutdown)
+        platform.admin("linktest_history", {"operation": "enable", "public_key": key,
+                                            "participant_consented": True})
+        platform.linktest.native(event)
+        row = platform.admin("linktest_status", {})["recent"][0]
+        self.assertIn("I heard the last one, 34, at SNR -3.75 dB: its signal, not yours", row["would_send"])
+        self.assertEqual(row["rf_transmissions"], 0)
+        self.assertIsNone(self.sub.grants.claim(event["request_id"]))
+        history = platform.linktest.store.history(key, event["received_at"])
+        self.assertEqual((history[0]["path_hashes"], history[0]["snr_db"]), (["12", "34"], -3.75))
+
+    async def test_reading_carries_the_radio_modulation_label_when_the_driver_reports_one(self):
+        from repeater.web.pilot_events import radio_profile
+
+        self.assertNotIn("profile", (await self.receive(self.dm("LINK")))["observation"])
+        radio = self.dispatcher.radio
+        radio.spreading_factor, radio.bandwidth, radio.coding_rate = 7, 62500, 5
+        self.assertEqual(radio_profile(self.dispatcher), "sx1262:sf7:bw62500:cr5")
+        event = await self.receive(self.dm("LINK"))
+        self.assertEqual(event["observation"]["profile"], "sx1262:sf7:bw62500:cr5")
+        self.assertEqual(event["observation"]["snr_db"], -3.75)
+        radio.spreading_factor = 99
+        self.assertNotIn("profile", (await self.receive(self.dm("LINK")))["observation"])
+        # The label is optional. A driver that cannot report its settings costs the label only.
+        from types import SimpleNamespace
+
+        class Unreadable:
+            @property
+            def spreading_factor(self):
+                raise RuntimeError("radio not ready")
+
+        self.assertIsNone(radio_profile(SimpleNamespace(radio=Unreadable())))
+        self.assertIsNone(radio_profile(SimpleNamespace()))
+        self.assertIsNone(radio_profile(None))
+        # Both ways the driver may hold the coding rate give one label, and odd values give none.
+        for stored, label in ((1, "sx1262:sf7:bw62500:cr5"), (8, "sx1262:sf7:bw62500:cr8"), (4, "sx1262:sf7:bw62500:cr8"),
+                              (9, None), (5.0, None), (True, None)):
+            self.assertEqual(radio_profile(SimpleNamespace(radio=SimpleNamespace(
+                spreading_factor=7, bandwidth=62500.0, coding_rate=stored))), label, stored)
+
+    async def test_native_flood_and_missing_measurements(self):
+        for path, expected in ((b"", "direct"), (bytes([1, 2]), "relayed")):
+            packet = self.dm("LINK PATH")
+            packet.header = (packet.header & ~3) | 1
+            packet.set_path(path)
+            ev = await self.receive(packet, (None, None))
+            self.assertEqual(
+                (ev["observation"]["route"], ev["observation"]["hops"]), (expected, len(path))
+            )
+            self.assertIsNone(ev["observation"]["snr_db"])
+
+    async def test_traversed_hashes_follow_authenticated_path_request_only(self):
+        for width in (1, 2, 3):
+            raw = bytes(range(1, 2 * width + 1))
+            packet = self.dm("LINK PATH")
+            packet.header = (packet.header & ~3) | 1
+            packet.set_path(raw, ((width - 1) << 6) | 2)
+            obs = (await self.receive(packet))["observation"]
+            self.assertEqual(obs["hops"], 2)
+            self.assertEqual(obs["path_hashes"], [raw[:width].hex(), raw[width:].hex()])
+        packet = self.dm("LINK")
+        packet.header = (packet.header & ~3) | 1
+        packet.set_path(bytes.fromhex("1234"))
+        self.assertNotIn("path_hashes", (await self.receive(packet))["observation"])
+        self.assertNotIn("path_hashes", (await self.receive(self.dm("LINK PATH")))["observation"])
+
+    async def test_competing_physical_copies_and_unmarked_input(self):
+        p = self.dm("LINK")
+        a, b = Packet(), Packet()
+        a.read_from(p.write_to())
+        b.read_from(p.write_to())
+        for packet, metrics in ((a, (-94, 2)), (b, (-115, -13))):
+            wire = Frame(packet.write_to())
+            wire.edge_rx_metrics = metrics
+            self.sub.on_raw(packet, wire, {})
+        await deliver_received(self.bridge, b)
+        await asyncio.sleep(0.005)
+        ev = self.sub.queue.get_nowait()
+        self.assertEqual(ev["observation"]["snr_db"], -13)
+        self.assertNotEqual(ev["reception_id"], self.sub.receptions[id(a)][3]["reception_id"])
+        await self.dispatcher._process_received_packet(bytes(self.dm("LINK ADVICE").write_to()))
+        await asyncio.sleep(0.005)
+        self.assertNotIn("observation", self.sub.queue.get_nowait())
+
+    async def test_one_path_return_for_every_copy_of_one_flooded_dm(self):
+        # The repeater daemon runs its dispatcher with duplicate filtering off
+        # (repeater.dispatcher_dedupe_enabled defaults to false), so every relayed
+        # copy of a flood reaches the companion.
+        self.dispatcher.dedupe_enabled = False
+        base = self.dm("HELP")
+        base.header = (base.header & ~3) | 1
+        events = []
+        for path in (b"", bytes.fromhex("0d"), bytes.fromhex("a57e")):
+            copy = Packet()
+            copy.read_from(base.write_to())
+            copy.set_path(path)
+            event = await self.receive(copy)
+            if event:
+                events.append(event)
+        for _ in range(60):
+            await asyncio.sleep(0.05)
+        returns = [p for p in self.injected if p.get_payload_type() == 8]
+        self.assertEqual(len(returns), 1)
+        self.assertEqual(len(events), 1)
+        self.assertEqual((events[0]["text"], events[0]["observation"]["route"]), ("HELP", "direct"))
+        # A second message is a different packet and is answered as usual.
+        other = self.dm("HELP")
+        other.header = (other.header & ~3) | 1
+        self.assertEqual((await self.receive(other))["text"], "HELP")
+        for _ in range(60):
+            await asyncio.sleep(0.05)
+        self.assertEqual(len([p for p in self.injected if p.get_payload_type() == 8]), 2)
+
+    async def test_bounded_explicit_holds_from_exact_verified_public_keys(self):
+        for name, slot in (("Public", 0), ("#austin", 1), ("#sanantonio", 2)):
+            text = "@[Alex] !hold Try the hill."
+            ev = await self.receive(self.group(name, text, slot, _public_key(name)))
+            self.assertEqual((ev["sender"], ev["channel"], ev["text"]), ("Joe", name, text))
+        for text in (
+            "@[Alex] !hold !nohold declined",
+            "@[Someone] !hold other",
+            "Unaddressed",
+            "@[Alex] missing",
+        ):
+            self.assertIsNone(
+                await self.receive(self.group("#austin", text, 1, _public_key("#austin")))
+            )
+        self.assertIsNone(
+            await self.receive(
+                self.group("#unauthorized", "@[Alex] !hold x", 3, _public_key("#unauthorized"))
+            )
+        )
+        self.assertIsNone(
+            await self.receive(self.group("#austin", "@[Alex] !hold private", 1, b"x" * 16))
+        )
+        self.assertIsNone(
+            await self.receive(
+                self.group("Public", "@[Alex] !hold shadowed", 4, _public_key("Public"))
+            )
+        )
+
+    async def test_managed_public_watches_withhold_unsubscribed_and_private_slot_traffic(self):
+        policy = self.policy | {"trial_channel": "#testing", "hold_policy": "APPROVED_MENTIONS",
+                                "community_review": "reviewed"}
+        await self.subscribe(policy, watches=True)
+        for slot, name, key in [(0, "Public", _public_key("Public")), (1, "#austin", _public_key("#austin")),
+                                (2, "#Upper", _public_key("#Upper")), (3, "#testing", _public_key("#testing")),
+                                (4, "#private-key", b"X" * 16)]:
+            self.bridge.set_channel(slot, name, key)
+        self.assertEqual(await self.sub.available_channels(), ["#Upper", "#austin", "#testing", "Public"])
+        async def deliver(name, message):
+            return await self.receive(self.public_test_packet(name, _public_key(name).hex(), message))
+        self.assertIsNone(await deliver("#Upper", "@[Alex] !hold before opt-in"))
+        with self.assertRaises(ValueError):
+            await self.sub.update_watches("bad session", ["#Upper"])
+        result = await self.sub.update_watches(self.sub.watch_session, ["#austin", "#Upper", "#testing", "#private-key"])
+        self.assertEqual(result["watching"], ["#Upper", "#austin", "#testing"])
+        self.assertIsNotNone(await deliver("#austin", "@[Alex] reviewed automatic mention"))
+        # The reviewed rule covers every channel on the person's own list, added ones included.
+        self.assertEqual((await deliver("#Upper", "@[Alex] a plain mention"))["channel"], "#Upper")
+        self.assertIsNone(await deliver("#Upper", "@[Alex] a plain mention !nohold"))
+        self.assertIsNone(await deliver("#Upper", "@[Other] !hold wrong person"))
+        self.assertIsNone(await deliver("#Upper", "@[Alex] !hold withheld !nohold"))
+        self.assertEqual((await deliver("#Upper", "@[Alex] !hold requested"))["channel"], "#Upper")
+        normal = await deliver("#testing", "@[Alex] !hold ordinary held mail")
+        self.assertNotIn("trial_token", normal)
+        self.assertIsNone(await deliver("#testing", "@[Alex] WYWO bbbbbbbbbbbbbbbb !hold"))
+        await self.sub.update_watches(self.sub.watch_session, [])
+        self.assertIsNone(await deliver("#austin", "@[Alex] !hold after pause"))
+        self.assertIsNone(await deliver("#testing", "@[Alex] !hold after deletion"))
+
+    async def test_opted_all_posts_require_physical_verified_slot_and_keep_trials_separate(self):
+        policy = self.policy | {"trial_channel": "#testing"}
+        await self.subscribe(policy, watches=True)
+        names = ["#testing", "#Upper"]
+        for slot, name in enumerate(names, 1):
+            self.bridge.set_channel(slot, name, _public_key(name))
+        with self.assertRaises(ValueError):
+            await self.sub.update_watches(self.sub.watch_session, names, ["#testing"])
+        await self.subscribe(policy, watches=True, all_posts=True)
+        async def send(name, line, *, key=None, physical=True):
+            pkt = self.public_test_packet(name, (key or _public_key(name)).hex(), line)
+            return await self.receive(pkt, metrics=(-80.0, 2.25) if physical else None)
+        async def set_watches(personal):
+            return await self.sub.update_watches(self.sub.watch_session, names, personal)
+        self.assertIsNone(await send("#testing", "before consent"))
+        for bad in (["#other"], ["#testing", "#testing"], "all", [False]):
+            with self.assertRaises(ValueError):
+                await set_watches(bad)
+        self.assertEqual((await set_watches(["#testing"]))["all_posts"], ["#testing"])
+        self.assertIsNone(await send("#testing", "local UI event", physical=False))
+        self.assertIsNone(await send("#testing", "different key", key=b"x" * 16))
+        self.assertIsNone(await send("#Upper", "unaddressed on mentions-only slot"))
+        self.assertIsNone(await send("#testing", "keep this private !NoHold"))
+        self.assertIsNone(await send("#testing", "please do not !hold."))
+        self.assertIsNone(await send("#testing", "@[Alex] WYWO 0123456789abcdef"))
+        for body in ("Anyone up for a walk?", "@[Someone else] hi!", "👩‍🔬", "Rain\nthen sun"):
+            evt = await send("#testing", body)
+            self.assertEqual((evt["public_key"], evt["text"], evt["all_posts"]),
+                             (self.sub.peer, body, True))
+            self.assertNotIn("trial_token", evt)
+        trial = await self.receive(self.dm("WYWO TEST #testing"))
+        body = f"@[Alex] WYWO {trial['trial_token']}"
+        self.assertIsNone(await send("#testing", body))  # Joe cannot present Alex's one-use token.
+        self.counter += 1
+        pkt = PacketBuilder.create_group_datagram("#testing", self.peer, body, "Alex",
+                [{"name": "#testing", "secret": _public_key("#testing")}], self.counter)
+        separate = await self.receive(pkt)
+        self.assertEqual(separate["trial_token"], trial["trial_token"])
+        self.assertNotIn("all_posts", separate)
+        await set_watches([])
+        self.assertIsNone(await send("#testing", "after switching back"))
+        self.assertNotIn("all_posts", await send("#testing", "@[Alex] !hold address-only"))
+        await self.sub.update_watches(self.sub.watch_session, [], [])
+        self.assertIsNone(await send("#testing", "@[Alex] !hold stopped"))
+
+    async def test_reviewed_mentions_match_only_current_single_addressee_on_public_keys(self):
+        def packet(name, text, slot, secret=None):
+            return self.group(name, text, slot, secret or _public_key(name))
+
+        previous = packet("Public", "@[Alex] Before policy change", 0)
+        self.assertIsNone(await self.receive(previous))
+        await self.subscribe(
+            self.policy
+            | {"hold_policy": "APPROVED_MENTIONS", "community_review": "Recorded channel review"}
+        )
+        self.assertTrue(self.sub.queue.empty())
+        for name, slot in (("Public", 0), ("#austin", 1), ("#sanantonio", 2)):
+            text = "@[ALEX], try the north antenna."
+            event = await self.receive(packet(name, text, slot))
+            self.assertEqual(
+                (event["channel"], event["text"], event["sender"]), (name, text, "Joe")
+            )
+        for text in (
+            "@[Alex] correction !NoHold",
+            "@[Alex] please do not !hold.",
+            "@[AlexX] other recipient",
+            "@[Alex]Peter",
+            "Heard from @[Alex]",
+            "@[Alex] @[Jo] group message",
+            "@[Alex]!",
+            "@[Alex] !hold",
+        ):
+            self.assertIsNone(await self.receive(packet("#austin", text, 1)), text)
+        self.assertIsNone(await self.receive(packet("#austin", "@[Alex] private", 1, b"x" * 16)))
+        self.assertIsNone(await self.receive(packet("#public", "@[Alex] different channel", 3)))
+
+    async def test_review_requires_explicit_policy_and_documented_acceptance(self):
+        for update in (
+            {},
+            {"community_review": "An unrelated review"},
+            {"hold_policy": "APPROVED_MENTIONS"},
+            {"hold_policy": "APPROVED_MENTIONS", "community_review": "  "},
+            {"hold_policy": "APPROVED_MENTIONS", "community_review": True},
+            {"hold_policy": "EXPLICIT_HOLD", "community_review": "Historical review"},
+        ):
+            await self.subscribe(self.policy | update)
+            self.assertIsNone(
+                await self.receive(self.group("Public", "@[Alex] test", 0, _public_key("Public")))
+            )
+            event = await self.receive(
+                self.group("Public", "@[Alex] !hold test", 0, _public_key("Public"))
+            )
+            self.assertEqual(event["text"], "@[Alex] !hold test")
+        for value in ("DISABLED", "unknown"):
+            await self.subscribe(self.policy | {"hold_policy": value, "community_review": "Review"})
+            self.assertIsNone(
+                await self.receive(
+                    self.group("Public", "@[Alex] !hold test", 0, _public_key("Public"))
+                )
+            )
+
+
+    async def test_one_post_trial_enforces_public_slot_exact_text_and_sender(self):
+        name = "#testing"
+        key = _public_key(name)
+        await self.subscribe(self.policy | {"trial_channel": name})
+        self.bridge.set_channel(6, name, key)
+        self.assertNotIn(name, await self.sub.channel_names())
+        self.assertEqual(await self.sub.verified_trial_channel(), name)
+
+        def post(text, sender="Alex", secret=key):
+            self.counter += 1
+            return PacketBuilder.create_group_datagram(
+                name, self.peer, text, sender, [{"name": name, "secret": secret}], self.counter
+            )
+
+        trial = await self.receive(self.dm("WYWO TEST #testing"))
+        body = f"@[Alex] WYWO {trial['trial_token']}"
+        for packet in (post(body + " !nohold"), post(body, sender="Joe"), post(body, secret=b"x"*16)):
+            self.assertIsNone(await self.receive(packet))
+        self.bridge.set_channel(4, name, key)
+        self.assertIsNone(await self.sub.verified_trial_channel())
+        self.assertIsNone(await self.receive(post(body)))
+        self.bridge.set_channel(4, "#other", _public_key("#other"))
+        self.assertEqual((await self.receive(post(body)))["trial_token"], trial["trial_token"])
+        self.assertIsNone(await self.receive(post(body)))
+        next_trial = await self.receive(self.dm("WYWO TEST #testing"))
+        await self.receive(self.dm("LEAVE"))
+        self.assertIsNone(await self.receive(post(f"@[Alex] WYWO {next_trial['trial_token']}")))
+
+
+if __name__ == "__main__":
+    unittest.main()

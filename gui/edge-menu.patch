@@ -1,0 +1,29 @@
+--- a/meshcore_gui/__main__.py
++++ b/meshcore_gui/__main__.py
+@@ -94,6 +94,12 @@
+             repeater_config_archive=_repeater_config_archive,
+             channel_region_store=_channel_region_store,
+         ).render()
++
++
++@ui.page('/edge/{section}')
++def _page_edge(section: str):
++    from meshcore_gui.gui.edge_admin import render
++    render(section)
+ 
+ 
+ @ui.page('/route/{msg_key}')
+--- a/meshcore_gui/gui/dashboard.py
++++ b/meshcore_gui/gui/dashboard.py
+@@ -558,6 +558,11 @@
+                     # Dynamic channel items populated by _update_submenus
+ 
+             ui.separator().classes('my-1')
++
++            from meshcore_gui.gui.edge_admin import SECTIONS
++            with ui.expansion('EDGE INTELLIGENCE', icon='insights').classes('w-full'):
++                for key, label in SECTIONS.items():
++                    self._make_sub_btn(label, lambda k=key: ui.navigate.to(f'/edge/{k}'))
+ 
+             # ── Standalone menu items (MAP, DEVICE, ACTIONS, RX LOG)
+             _items = list(_STANDALONE_ITEMS)

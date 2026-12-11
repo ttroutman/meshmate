@@ -1,0 +1,68 @@
+# MeshMate architecture
+
+MeshMate runs beside an openHop repeater. openHop owns the radio, packet forwarding and the companion identity. A separate Python worker handles commands, storage, diagnostics and optional local inference. The operator interface uses a private Unix socket that checks the connecting process’s user ID. Ordinary forwarding can continue when the worker is offline.
+
+```text
+MeshCore radio
+    |
+openHop router and companion
+    |  authenticated local event stream
+    v
+MeshMate worker --------------------------------> SQLite
+    |  commands, consent, measurements, queues       |
+    |<----------------------------------------------+
+    |  authorized reply and airtime reservation
+    v
+openHop dispatcher --> radio
+
+Linux metrics and archive metadata --> MeshDiag --> operator reports
+Operator CLI and optional GUI -------> private worker socket
+```
+
+## Modes and permissions
+
+| Mode | Behavior |
+| --- | --- |
+| `OFF` | Stops sampling and radio commands. Local deletion and expiry remain available. |
+| `PASSIVE` | Reads station telemetry. This is the default. |
+| `SHADOW` | Keeps station operation passive. Offline replay uses fixtures and a simulated transport. |
+| `PILOT` | Allows a commissioned companion and one approved full-service handset. Visitor access requires separate settings. |
+| `ENABLED` | Requires explicit deployment approval and agreement between the station policy and worker configuration. |
+
+Live operation requires a scoped credential, a matching connection and authorization to transmit. A saved boot approval is bound to the commissioned policy and selected link-test scope. Changing those permissions invalidates the old approval. The operator can stop application transmissions with `python3 -m mesh_edge pilot kill`. This leaves the repeater's own forwarding and protocol acknowledgements under openHop control.
+
+## From a direct message to a reply
+
+1. **Authenticate.** The companion decrypts a message addressed to it. The station plugin ties the sender's full key, packet and current connection to a short-lived reply opportunity. It also correlates available receive measurements with the exact packet.
+2. **Validate.** `mesh_edge/live_openhop.py` checks the event against the negotiated identity, capabilities and frame limits. The listener passes accepted events into bounded queues. The session thread in `mesh_edge/pilot.py` owns command decisions and database writes.
+3. **Choose a response.** `commands.py` handles explicit commands. Link tests use measurements from the station. `visitors.py` applies a narrower command set and separate limits. A confirmed `YES` must follow the acknowledgement of the matching consent prompt and arrive within the consent window.
+4. **Reserve airtime.** The worker checks the operator switch, request age, reply size, load, rate limits and airtime. A native quote binds the outbound packet to a learned route and expected acknowledgement. The worker records the reservation before handing off the reply. A missing route cannot trigger a flooded DM.
+5. **Settle.** An acknowledgement must match the outstanding transmission and its deadline. An uncertain handoff keeps its airtime debit. A restart leaves unconfirmed inbox pages available for explicit retrieval. Startup never replays an outbound backlog.
+
+An approved reply can wait up to 75 seconds for transient conditions to clear. Visitors can wait up to 45 seconds. A retry requires evidence that transmission has not started. A newer request from the same sender can replace a waiting reply. Tours and welcomes have separately authorized, paced follow-ups that stop when the user writes again.
+
+The optional public `#bot` service uses a distinct channel grant. It can answer addressed link tests on that channel. Inbox retrieval and chat use DMs only.
+
+Visitor replies yield to the approved handset. They have separate per-person and aggregate budgets and use the remaining daily airtime allowance. The native dispatcher admits them only when the resulting transmit time fits within half of the repeater's one-minute limit. These estimates cover local transmissions. Relays and independent protocol traffic also consume airtime.
+
+## Personal inboxes
+
+The station plugin and worker must both enable community WYWO. `named` limits replies to a short list of keys. `open` permits authenticated contacts. The approved handset keeps its own permissions in either case. Community registration does not grant AI chat, link history or all-post collection.
+
+The worker synchronizes active watches with the station for each connection. The plugin verifies public channel slots and keys, checks the current contact name and filters out ambiguous mentions. It sends a separate event for each eligible visitor mention, even when the approved handset also watches all posts on that channel. The worker rechecks the recipient, consent, watch, timestamp, hold policy and duplicate digest before saving.
+
+`community_wywo.py` manages membership and consent. `wywo.py` supplies shared, recipient-scoped storage and pagination. A page advances only after the matching acknowledgement. The final page removes the held item. See [Privacy and consent](PRIVACY.md) for retention and deletion.
+
+## Diagnostics and local AI
+
+MeshDiag combines Linux metrics, station counters and optional archive metadata. Its time buckets preserve measurement source and distinguish missing readings from zero. A separate archive helper can project selected data under the archive owner's account. LinkIQ keeps consenting users' signal statistics apart from station diagnostics.
+
+Explicit commands and measurements take priority over free-form chat. A local model can classify an unresolved question when chat is off or generate a short DM during an opted-in conversation. The TF-IDF classifier can compare topic choices in memory without selecting the reply. The model has no direct radio, administrative or database interface.
+
+## Development boundaries
+
+The worker uses a single SQLite writer, an owner-private directory, a rollback journal and a 30 MiB primary database cap. The radio adapter and the worker share a versioned policy. Keep the two sides in sync when changing command parsing, identity checks, delivery grants or watch formats.
+
+The offline replay CLI accepts synthetic authentication and observation fields. Use it for tests only. Exercise changes to the native bridge against the supported openHop packages with simulated radios before deploying them to a station.
+
+[Getting started](README.md) · [Deployment](DEPLOYMENT.md) · [Link tests](LINKTEST.md) · [Diagnostics](DIAGNOSTICS.md) · [Operator interface](GUI.md)

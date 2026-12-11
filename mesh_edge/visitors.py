@@ -1,0 +1,1012 @@
+"""Answering people the station has not approved ("visitors"). See LIVE_HELP.md.
+
+The station answers one approved handset. This is the second, narrower path for everyone
+else, and it is off unless the operator commissions a stage (`visitors` in mesh_edge/config.py):
+
+  count   the station counts messages from other people. The worker keeps the daily number.
+  shadow  each message arrives here, and the worker works out what it would reply and whether
+          a limit would refuse it. Nothing is transmitted and nothing about the sender is
+          written to disk: the shadow's own records live in memory.
+  named   the listed keys are answered. Every other key stays in shadow.
+  open    any contact is answered.
+
+What a visitor can use: HELP and its topics, TOUR, PING, PATH, MESH, and the plain questions
+the keyword table recognizes. A separately commissioned option allows personal WYWO
+registration by DM and saving public mentions. No visitor reply uses the model.
+
+What bounds it, all in code:
+
+- The approved handset comes first. A visitor's reply is offered to the radio only while
+  the approved handset is waiting for nothing (mesh_edge/pilot.py), and the two never share
+  a limit: a visitor's reply is counted in its own tables and never against the station's
+  reply limits for the approved handset.
+- The limits (VISITOR_LIMITS in mesh_edge/config.py): per visitor in ten minutes and a day,
+  all visitors together in ten minutes and a day, people answered for the first time in an
+  hour and a day, welcomes started in an hour and a day. Over a limit there is no reply.
+- The station admits a visitor's reply only while the repeater has half of its transmit
+  minute to spare (FOLLOW_UP_SHARE in deploy/live/directed_reply.py), and only along a route
+  the companion has stored for that contact. It is never flooded.
+- One reply waits per visitor, and one is in flight per visitor. A reply that cannot go out
+  yet is tried again for WAIT_SECONDS and then dropped.
+- The stop switch, re-arming and a disconnect end everything that waits. `visitors pause`
+  ends it without touching the approved handset.
+
+What is stored, on disk, about a visitor who was answered:
+
+- visitor_replies: when a reply was sent, its airtime, whether it was acknowledged. 24 hours.
+- visitor_known: that this person was answered in the last 24 hours.
+- visitor_welcomes: that this person had the welcome, and when. 30 days.
+
+Each of the three names the person by a keyed hash of their public key, made with a secret
+that never leaves this station (`visitor_ref_key` in settings). These tables contain no
+keys or text. Consenting WYWO members also have a key, name, subscriptions and held
+public mentions (community_wywo.py). LEAVE erases those, deletes the second and third and removes the
+hash from the first, which keeps only its times so that the limit for all visitors holds.
+It does so before anything else is asked about the message: paused, in shadow, late or over
+a limit, the records go. For ten minutes the worker then remembers in memory, never on disk,
+that this hash left and when it was last replied to, so that LEAVE does not reset a person's
+ten-minute limit. Their daily limit and their welcome do start again: what those are counted
+from is what LEAVE deletes. The limits for all visitors hold whatever one person does.
+visitor_marks holds bare times, and visitor_counts holds daily numbers for the operator.
+"""
+
+import hmac
+import http.client
+import secrets
+import sqlite3
+import time
+from collections import OrderedDict
+from hashlib import sha256
+
+import meshdiag_prompt as prompt
+
+from . import features
+from .chat import CONTROLS
+from .commands import is_privacy_command
+from .community_wywo import CommunityWYWO
+from .linkiq import correlate
+from .live_help import ACK_WINDOW, BUSY, STRAINED, ack_wait, fresh, quote_reason, send_reason
+from .storage import immediate
+from .tour import GAP_SECONDS, follow_up_id
+from .wywo import pack, printable
+
+# The station grants a visitor two follow-ups (deploy/live/pilot_requests.py holds the same
+# number), so a visitor's message is answered with three transmissions at most.
+VISITOR_FOLLOW_UPS = 2
+# The companion's own acknowledgement of the visitor's message goes out first.
+GRACE_SECONDS = 1.0
+# How long a reply may wait for a clear radio, for transmit time to spare, or for the route
+# back to become known, before it is dropped. A first message usually arrives flooded, and
+# the two radios then exchange their paths. The station's opportunity lasts 90 s.
+WAIT_SECONDS = 45
+RETRY_SECONDS = 2
+# Visitors with a reply waiting, and welcomes under way, at one time.
+MAX_WAITING = 4
+MAX_RUNS = 2
+# A welcome ends this long after its answer went out, which is WAIT_SECONDS after the message
+# at the latest. The station's follow-ups last 300 s from the message.
+RUN_SECONDS = 240
+WELCOME_DAYS = 30
+COUNT_DAYS = 14
+# What the station answers to a quote when the reply would not leave the repeater half of
+# its transmit minute. As in mesh_edge/governor.py.
+AIRTIME = "airtime budget"
+NO_ROUTE = "unknown route"
+# Two replies with the same text and the same second expect the same acknowledgement, whoever
+# they go to. The station refuses the second before it spends anything, and the next second
+# gives it another.
+AMBIGUOUS = "packet or ACK ambiguity"
+WAIT = "WAIT"
+# The commands a visitor's welcome may follow. Any plain message may carry one too. The
+# station plugin holds the same set (deploy/openhop/visitor_events.py). Tests keep them equal.
+WELCOME_AFTER = frozenset(("HELP", "HELP PING", "HELP MESH", "MESH", "TOUR"))
+# What a visitor may ask of the link-test bot by name. Any other of its commands needs approval.
+OPEN_VERBS = frozenset(("LLM PING", "LLM PATH", "LLM ALIVE", "LLM HELP", "LLM ABOUT", "LLM ASK"))
+# The keyword table's topics that are answered from the message itself or from the station.
+OPEN_TOPICS = frozenset(("signal", "route", "station", "mesh"))
+
+SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS visitor_replies(
+        token TEXT PRIMARY KEY, ref TEXT, request TEXT UNIQUE, created REAL NOT NULL, state TEXT NOT NULL,
+        estimated_ms REAL NOT NULL, ack_tag INTEGER, kind TEXT NOT NULL)""",
+    "CREATE INDEX IF NOT EXISTS visitor_replies_created ON visitor_replies(created)",
+    "CREATE TABLE IF NOT EXISTS visitor_known(ref TEXT PRIMARY KEY, seen REAL NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS visitor_welcomes(ref TEXT PRIMARY KEY, given REAL NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS visitor_marks(at REAL NOT NULL, name TEXT NOT NULL)",
+    """CREATE TABLE IF NOT EXISTS visitor_counts(
+        day TEXT NOT NULL, name TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(day, name))""",
+)
+
+
+def purge(db, now):
+    """No stage that answers anybody is commissioned: delete what was kept about visitors, and
+    the secret their hashes were made with.
+
+    Daily numbers name nobody and stay for COUNT_DAYS. The operator's pause stays too.
+    """
+    tables = {row[0] for row in db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'visitor!_%' ESCAPE '!'")}
+    with db:
+        for table in ("visitor_replies", "visitor_known", "visitor_welcomes", "visitor_marks"):
+            if table in tables:
+                db.execute(f"DELETE FROM {table}")
+        if "visitor_counts" in tables:
+            db.execute("DELETE FROM visitor_counts WHERE day<?",
+                       (time.strftime("%Y-%m-%d", time.gmtime(now - COUNT_DAYS * 86400)),))
+        db.execute("DELETE FROM settings WHERE key='visitor_ref_key'")
+
+
+def scope(stage, keys):
+    """What the worker asks of the station at connect: the stage, and for the named stage a
+    digest of the listed keys with it, so that two ends with different lists agree on nothing.
+    deploy/openhop/visitor_events.py holds the same function. Tests keep them equal."""
+    if stage != "named":
+        return stage
+    return "named:" + sha256(",".join(sorted(keys)).encode("utf-8")).hexdigest()
+
+
+def expire(db, now):
+    """Expiry of what is kept about visitors while no desk runs, as in a passive mode."""
+    with db:
+        Ledger(db).prune(now)
+
+
+def forget(db, key):
+    """The operator's deletion of one person while no desk runs. True when the key could be one."""
+    if not isinstance(key, str) or len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
+        return False
+    row = db.execute("SELECT value FROM settings WHERE key='visitor_ref_key'").fetchone()
+    if row is not None:
+        with db:
+            Ledger(db).forget(hmac.digest(bytes.fromhex(row[0]), bytes.fromhex(key), "sha256").hex())
+    return True
+
+
+def request_digest(ref, request_id):
+    return sha256((ref + ":" + request_id).encode("ascii")).hexdigest()
+
+
+class Ledger:
+    """The records the limits are read from.
+
+    There are two: one in the service's database for replies that were sent, and one in
+    memory for the replies a shadow stage only worked out. No method commits. The caller does.
+    """
+
+    def __init__(self, db):
+        self.db = db
+        for statement in SCHEMA:
+            db.execute(statement)
+
+    def known(self, ref, now):
+        return self.db.execute("SELECT 1 FROM visitor_known WHERE ref=? AND seen>?", (ref, now - 86400)).fetchone() is not None
+
+    def see(self, ref, now):
+        self.db.execute("INSERT INTO visitor_known VALUES(?,?) ON CONFLICT(ref) DO UPDATE SET seen=excluded.seen",
+                        (ref, now))
+
+    def marks(self, name, now, seconds):
+        return self.db.execute("SELECT count(*) FROM visitor_marks WHERE name=? AND at>?",
+                               (name, now - seconds)).fetchone()[0]
+
+    def mark(self, name, now):
+        self.db.execute("INSERT INTO visitor_marks VALUES(?,?)", (now, name))
+
+    def welcomed(self, ref):
+        row = self.db.execute("SELECT given FROM visitor_welcomes WHERE ref=?", (ref,)).fetchone()
+        return row[0] if row else None
+
+    def welcome(self, ref, now):
+        self.db.execute("INSERT OR REPLACE INTO visitor_welcomes VALUES(?,?)", (ref, now))
+
+    def pool(self, now):
+        """Replies to all visitors: in ten minutes, in a day, their airtime in a day, the latest."""
+        return tuple(self.db.execute(
+            """SELECT count(CASE WHEN created>? THEN 1 END), count(*), coalesce(sum(estimated_ms),0), max(created)
+               FROM visitor_replies WHERE created>?""", (now - 600, now - 86400)).fetchone())
+
+    def own(self, ref, now):
+        """Replies to one visitor in ten minutes and in a day. The welcome's messages are not counted here."""
+        return tuple(self.db.execute(
+            """SELECT count(CASE WHEN created>? THEN 1 END), count(*) FROM visitor_replies
+               WHERE ref=? AND kind='reply' AND created>?""", (now - 600, ref, now - 86400)).fetchone())
+
+    def in_flight(self, ref):
+        return self.db.execute("SELECT 1 FROM visitor_replies WHERE ref=? AND state='IN_FLIGHT'",
+                               (ref,)).fetchone() is not None
+
+    def state(self, token):
+        row = self.db.execute("SELECT state FROM visitor_replies WHERE token=?", (token,)).fetchone()
+        return row[0] if row else None
+
+    def record(self, token, ref, request, now, state, cost, tag, kind):
+        self.db.execute("INSERT INTO visitor_replies VALUES(?,?,?,?,?,?,?,?)",
+                        (token, ref, request, now, state, cost, tag, kind))
+
+    def recent(self, ref, now):
+        """When this visitor was replied to in the last ten minutes."""
+        return [row[0] for row in self.db.execute(
+            "SELECT created FROM visitor_replies WHERE ref=? AND kind='reply' AND created>?", (ref, now - 600))]
+
+    def refusal(self, ref, kind, now, config, *, request=None, cost=0, approved_ms=0, planned=1, carried=0):
+        """Why one more reply may not be sent, or None.
+
+        planned: how many transmissions it stands for, with those already promised to others.
+        carried: replies to this visitor in the last ten minutes that a LEAVE took off the disk.
+        """
+        if request is not None and self.db.execute(
+                "SELECT 1 FROM visitor_replies WHERE request=?", (request,)).fetchone():
+            return "duplicate request"
+        short, day, spent, last = self.pool(now)
+        if last is not None and now < last:
+            return "clock rollback"
+        if kind == "reply" and ref is not None:
+            own_short, own_day = self.own(ref, now)
+            if (own_short + carried >= config.visitor_limit("per_10m")
+                    or own_day >= config.visitor_limit("per_day")):
+                return "visitor limit"
+        if (short + planned > config.visitor_limit("all_per_10m")
+                or day + planned > config.visitor_limit("all_per_day")):
+            return "all visitors limit"
+        if approved_ms + spent + cost > config.airtime_budget_ms:
+            return AIRTIME
+
+    def forget(self, ref):
+        self.db.execute("DELETE FROM visitor_known WHERE ref=?", (ref,))
+        self.db.execute("DELETE FROM visitor_welcomes WHERE ref=?", (ref,))
+        # The times stay, without the person, until the day's limit for all visitors has passed.
+        self.db.execute("UPDATE visitor_replies SET ref=NULL, request=NULL WHERE ref=?", (ref,))
+
+    def prune(self, now):
+        self.db.execute("DELETE FROM visitor_replies WHERE created<=? AND state!='IN_FLIGHT'", (now - 86400,))
+        self.db.execute("DELETE FROM visitor_known WHERE seen<=?", (now - 86400,))
+        self.db.execute("DELETE FROM visitor_welcomes WHERE given<=?", (now - WELCOME_DAYS * 86400,))
+        self.db.execute("DELETE FROM visitor_marks WHERE at<=?", (now - 86400,))
+
+
+class VisitorDesk:
+    """Decides and hands over the replies to visitors. Runs on the session thread, like the governor."""
+
+    def __init__(self, governor, transport, companion_key, *, linktest=None, context=None, mesh_summary=None,
+                 reference=None, visitor_wywo=None):
+        # linktest: a LinkTest of the visitors' own (mesh_edge/linktest.py), so that their hint
+        # and pointer rations never touch the approved handset's. context(ts) gives the station
+        # facts a reading is set against. mesh_summary() gives the MESH line. reference() gives
+        # the commissioned SNR reference. None of them reads anything kept about a person.
+        self.governor, self.transport, self.companion_key = governor, transport, companion_key
+        self.db, self.clock = governor.db, governor.clock
+        self.linktest, self.context, self.mesh_summary, self.reference = linktest, context, mesh_summary, reference
+        self.jobs = OrderedDict()       # visitor key -> the one reply waiting for them
+        self.runs = OrderedDict()       # visitor key -> their welcome under way
+        if visitor_wywo is None:
+            visitor_wywo = self.config.visitor_wywo
+        self.community = CommunityWYWO(governor.commands.wywo) if visitor_wywo else None
+        self.watch_revision = 0
+        self.inbox_requests = OrderedDict()
+        self.receipts = {}             # token -> (key, WYWO reply), only until ACK or timeout
+        self.waits = {}                 # token -> seconds to wait for that reply's acknowledgement
+        # keyed hash -> a LEAVE of the last ten minutes: when it came, when it was confirmed, and
+        # when that person was replied to in the ten minutes before. In memory only.
+        self.left = OrderedDict()
+        self.tallies = {}
+        self.maintained = None
+        self.last = None
+        self.ledger = Ledger(self.db)
+        memory = sqlite3.connect(":memory:")
+        memory.row_factory = sqlite3.Row
+        self.shadow = Ledger(memory)
+        with immediate(self.db):
+            self.db.execute("INSERT OR IGNORE INTO settings VALUES('visitor_ref_key',?)", (secrets.token_hex(32),))
+            self._ref_key = bytes.fromhex(self.db.execute(
+                "SELECT value FROM settings WHERE key='visitor_ref_key'").fetchone()[0])
+            # A restart settles every reply in flight as unconfirmed.
+            self.db.execute("UPDATE visitor_replies SET state='UNKNOWN_DELIVERY' WHERE state='IN_FLIGHT'")
+            self.paused = self.db.execute(
+                "SELECT 1 FROM settings WHERE key='visitors_paused' AND value='true'").fetchone() is not None
+
+    @property
+    def config(self):
+        return self.governor.config
+
+    def _ref(self, key):
+        """The name a visitor has in the tables: a keyed hash, useless off this station."""
+        return hmac.digest(self._ref_key, bytes.fromhex(key), "sha256").hex()
+
+    def wywo_ready(self):
+        return self.community is not None and getattr(self.transport, "visitor_wywo_negotiated", False) is True
+
+    def watches(self):
+        if self.paused or not self.wywo_ready() or not self.config.wywo:
+            return {}
+        return self.community.watches()
+
+    def collect(self, event):
+        if (self.paused or not self.wywo_ready() or not self.config.wywo
+                or not self.transport.answers_visitor(event.get("visitor_key"))):
+            return "collection disabled"
+        with immediate(self.db):
+            result = self.community.collect(event, self.clock())
+        if result == "held":
+            self._count("mentions_held")
+        return result
+
+    def revoke_wywo(self, key):
+        """Cancel pending consent and replies, including anything already awaiting an ACK."""
+        if self.community is None:
+            return
+        self.community.leave(key)
+        self.watch_revision += 1
+        if self.jobs.get(key, {}).get("wywo"):
+            self.jobs.pop(key)
+        for token, (recipient, _) in list(self.receipts.items()):
+            if recipient == key:
+                del self.receipts[token]
+
+    # ------------------------------------------------------------------ the operator's numbers
+
+    def _count(self, name, n=1):
+        self.tallies[name] = self.tallies.get(name, 0) + n
+
+    def _note(self, name, shadow=False):
+        self._count(("would_" if shadow else "") + name)
+        self.last = name
+        return name
+
+    def _refused(self, reason, shadow=False):
+        self._count(("would_refuse:" if shadow else "refused:") + reason)
+        self.last = reason
+        return reason
+
+    def flush(self):
+        """Write the counts gathered since the last call: daily numbers, nothing about anyone."""
+        if not self.tallies:
+            return
+        tallies, self.tallies = self.tallies, {}
+        day = time.strftime("%Y-%m-%d", time.gmtime(self.clock()))
+        with self.db:
+            self.db.executemany(
+                """INSERT INTO visitor_counts VALUES(?,?,?)
+                   ON CONFLICT(day,name) DO UPDATE SET n=n+excluded.n""",
+                [(day, name, n) for name, n in tallies.items()])
+
+    def count(self, frame):
+        """The station's own numbers: messages from other people seen, passed on and held back."""
+        for name, label in (("seen", "seen"), ("passed", "passed"), ("limited", "station_limited")):
+            if frame.get(name):
+                self._count(label, frame[name])
+        self.flush()
+
+    def _repeat_inbox_request(self, event):
+        # A second copy can arrive after the native packet cache has expired.
+        # Some commands change storage even if no reply can be sent. Remember
+        # the digest independently of the RF ledger, including after LEAVE.
+        if self.community is None or event.get("shadow"):
+            return False
+        command = event["text"]
+        if command != "LEAVE" and not self.community.handles(command):
+            return False
+        now = self.clock()
+        self._expire_requests(now)
+        digest = request_digest(self._ref(event["public_key"]), event["request_id"])
+        if digest in self.inbox_requests:
+            return True
+        if len(self.inbox_requests) >= 64:
+            self.inbox_requests.popitem(last=False)
+        self.inbox_requests[digest] = now
+        return False
+
+    def _expire_requests(self, now):
+        while self.inbox_requests and next(iter(self.inbox_requests.values())) <= now - 600:
+            self.inbox_requests.popitem(last=False)
+
+    def stale(self, event=None):
+        """A message the main loop reached too late to answer. A LEAVE among them still deletes."""
+        try:
+            if event is not None and self._repeat_inbox_request(event):
+                return self._refused("duplicate request")
+            if event is not None and event.get("text") == "LEAVE":
+                self._forget(event["public_key"], self._ref(event["public_key"]), self.clock())
+            elif (event is not None and self.community is not None and is_privacy_command(event.get("text"))
+                  and self.community.handles(event["text"])):
+                self.community.handle(event, self.clock())
+                self.watch_revision += 1
+            self._count("refused:stale before handling")
+        finally:
+            self.flush()
+
+    # ------------------------------------------------------------------ a message arrives
+
+    def offer(self, event):
+        """Decide what a visitor's message gets. The transport has checked the frame."""
+        try:
+            if self._repeat_inbox_request(event):
+                return self._refused("duplicate request")
+            return self._offer(event)
+        finally:
+            self.flush()
+
+    def _offer(self, event):
+        config, now = self.config, self.clock()
+        key, command = event["public_key"], event["text"]
+        shadow = event.get("shadow") is True
+        ref = self._ref(key)
+        personal = (not shadow and self.wywo_ready() and self.transport.answers_visitor(key)
+                    and self.community.handles(command))
+        reply = None
+        if personal:
+            self.watch_revision += 1
+        if personal and is_privacy_command(command):
+            # Erasing data or stopping a watch never depends on spare airtime.
+            reply = self.community.handle(event, now)
+        if command == "LEAVE":
+            # Before anything else is asked. Paused, in shadow, late or over a limit: what is
+            # kept about this person goes now. Only the confirmation depends on the rest.
+            self._forget(key, ref, now)
+        if self.paused:
+            return self._note("paused")
+        if self.linktest is None:
+            return self._note("off")
+        if not fresh(event.get("received_at"), now, 30):
+            return self._refused("stale request", shadow)
+        ledger = self.shadow if shadow else self.ledger
+        self._sweep(now)
+        if not shadow:
+            # Anything new from a person takes the place of what waited for them and ends
+            # their welcome. The station has withdrawn the welcome's opportunities already.
+            if self.jobs.pop(key, None) is not None:
+                self._count("refused:superseded by a newer message")
+            self._end_run(key)
+        if command == "LEAVE":
+            return self._leave(event, key, ref, shadow, now)
+        tour = command == "TOUR"
+        welcome = self._welcome_due(event, ref, ledger, now, tour, shadow)
+        # Defer opt-in, new watches and reading mail until the request has
+        # passed the visitor budgets, duplicate filter and operator switch.
+        text = None if personal else self._compose(event, ref)
+        if welcome and text:
+            # The welcome that follows says where the help is. No pointer to it on this reply.
+            text = text.removesuffix(prompt.DM_HINT)
+        pages = []
+        if tour:
+            text = features.visitor_intro(config) if welcome else features.visitor_overview(config)
+            pages = features.visitor_pages(config) if welcome else []
+        elif welcome and (text is None or prompt.is_pointer(text)):
+            # A first message that would get no answer, or only the pointer, gets the introduction.
+            text, pages = features.visitor_intro(config), features.visitor_pages(config)
+        elif welcome:
+            pages = features.visitor_pages(config, welcome=True)
+        if not personal and not text:
+            return self._note("no_reply", shadow)
+        if not personal and not printable(text, 150):
+            return self._refused("payload limit", shadow)
+        request = request_digest(ref, event["request_id"])
+        reason = ledger.refusal(ref, "reply", now, config, request=request, approved_ms=self._approved_ms(now),
+                                planned=1 + (0 if shadow else self._promised()),
+                                carried=0 if shadow else self._carried(ref, now))
+        if reason:
+            return self._refused(reason, shadow)
+        new = not ledger.known(ref, now)
+        if new and (ledger.marks("new", now, 3600) >= config.visitor_limit("new_per_hour")
+                    or ledger.marks("new", now, 86400) >= config.visitor_limit("new_per_day")):
+            return self._refused("new people limit", shadow)
+        if shadow:
+            with ledger.db:
+                if new:
+                    ledger.mark("new", now)
+                ledger.see(ref, now)
+                ledger.record(secrets.token_hex(16), ref, request, now, "SHADOW", 0, None, "reply")
+                if pages:
+                    ledger.mark("welcome", now)
+                    ledger.welcome(ref, now)
+                    for _ in pages:
+                        ledger.record(secrets.token_hex(16), ref, None, now, "SHADOW", 0, None, "welcome")
+            self._admitted(ref, text)
+            self._count("would_answer")
+            if pages:
+                self._count("would_welcome")
+            self.last = "SHADOW"
+            return "SHADOW"
+        if not self.governor.help_armed(self.companion_key):
+            return self._refused("kill switch")
+        if len(self.jobs) >= MAX_WAITING:
+            return self._refused("visitor queue full")
+        if personal:
+            if reply is None:
+                reply = self.community.handle(event, now)
+            if reply is None:
+                return self._note("no_reply")
+            text = reply.text
+            if not printable(text, 150):
+                return self._refused("payload limit")
+        with self.db:
+            if new:
+                ledger.mark("new", now)
+            ledger.see(ref, now)
+        self.jobs[key] = dict(key=key, ref=ref, request_id=event["request_id"], received_at=event["received_at"],
+                              text=text, kind="reply", pages=pages, anonymous=False, wywo=reply,
+                              due=max(now, event["received_at"] + GRACE_SECONDS),
+                              generation=self.governor.tx_generation)
+        self.last = "QUEUED"
+        return "QUEUED"
+
+    def _forget(self, key, ref, now):
+        """Delete what is kept about one person, and drop what waits for them.
+
+        On disk and in the shadow's memory alike, so that a LEAVE is honoured whichever stage
+        the person was answered in. What stays is in memory for ten minutes: that this hash
+        left, and when it was replied to in the ten minutes before, so that the ten-minute
+        limit holds across a LEAVE.
+        """
+        while self.left and next(iter(self.left.values()))["at"] <= now - 600:
+            self.left.popitem(last=False)
+        entry = self.left.pop(ref, None)
+        times = self.ledger.recent(ref, now) + (entry["replies"] if entry else [])
+        with immediate(self.db):
+            self.ledger.forget(ref)
+            self.revoke_wywo(key)
+        with self.shadow.db:
+            self.shadow.forget(ref)
+        if self.jobs.pop(key, None) is not None:
+            self._count("refused:superseded by a newer message")
+        self._end_run(key)
+        if self.linktest is not None:
+            self.linktest.router._known.discard("dm:" + ref)
+        if entry is not None or len(self.left) < 64:
+            self.left[ref] = dict(at=now, confirmed=entry["confirmed"] if entry else None,
+                                  replies=[at for at in times if at > now - 600])
+        self._count("forgotten")
+
+    def forget(self, key):
+        """The operator's deletion of one person by their key. True when the key could be one."""
+        if not isinstance(key, str) or len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
+            return False
+        try:
+            self._forget(key, self._ref(key), self.clock())
+        finally:
+            self.flush()
+        return True
+
+    def _carried(self, ref, now):
+        """Replies to this person in the last ten minutes that a LEAVE took off the disk."""
+        entry = self.left.get(ref)
+        return sum(1 for at in entry["replies"] if at > now - 600) if entry else 0
+
+    def _promised(self):
+        """Transmissions the limit for all visitors must still carry: replies that wait and
+        the messages of welcomes not yet finished. A new reply is planned with these, so
+        that a welcome once begun is not cut short by that limit."""
+        return (sum(1 + len(job["pages"]) for job in self.jobs.values())
+                + sum(len(run["pages"]) - run["sent"] for run in self.runs.values()))
+
+    def _leave(self, event, key, ref, shadow, now):
+        """The line that confirms a LEAVE. The deletion itself is done (_forget) and depends on none of this."""
+        if shadow:
+            return self._note("answer", shadow)
+        entry = self.left.get(ref)
+        if entry is None:
+            return self._refused("visitor queue full")
+        if entry["confirmed"] is not None and entry["confirmed"] > now - 600:
+            # Confirmed a moment ago. A repeated LEAVE deletes again and is not confirmed again.
+            return self._note("no_reply")
+        reason = self.ledger.refusal(None, "leave", now, self.config, approved_ms=self._approved_ms(now),
+                                     planned=1 + self._promised())
+        if reason:
+            return self._refused(reason)
+        if not self.governor.help_armed(self.companion_key):
+            return self._refused("kill switch")
+        if len(self.jobs) >= MAX_WAITING:
+            return self._refused("visitor queue full")
+        entry["confirmed"] = now
+        # The confirmation is recorded without the person: a time and its airtime.
+        self.jobs[key] = dict(key=key, ref=ref, request_id=event["request_id"], received_at=event["received_at"],
+                              text=features.VISITOR_LEFT, kind="leave", pages=[], anonymous=True,
+                              due=max(now, event["received_at"] + GRACE_SECONDS),
+                              generation=self.governor.tx_generation)
+        self.last = "QUEUED"
+        return "QUEUED"
+
+    def _welcome_due(self, event, ref, ledger, now, tour, shadow):
+        """Whether this message is followed by the visitor's welcome, or TOUR by its two messages."""
+        config, command = self.config, event["text"]
+        if not (command in WELCOME_AFTER or command.startswith("LLM ")) or not features.visitor_pages(config):
+            return False
+        # A welcome counts against the caps from its first message (_advance). One that waits
+        # behind its answer, or has sent no message yet, is counted as about to, so that
+        # several people writing in the same second cannot start more than the caps allow.
+        # One that its own person stops before the first message costs the station nothing.
+        waiting = 0 if shadow else sum(1 for job in self.jobs.values() if job["pages"])
+        pending = waiting + (0 if shadow else sum(1 for run in self.runs.values() if not run["marked"]))
+        if not shadow and (event.get("follow_ups") != VISITOR_FOLLOW_UPS or len(self.runs) + waiting >= MAX_RUNS):
+            # The station grants the follow-ups. Without them there is nothing to send with.
+            return False
+        given = ledger.welcomed(ref)
+        if given is not None and now - given < (86400 if tour else WELCOME_DAYS * 86400):
+            return False
+        if (ledger.marks("welcome", now, 3600) + pending >= config.visitor_limit("welcomes_per_hour")
+                or ledger.marks("welcome", now, 86400) + pending >= config.visitor_limit("welcomes_per_day")):
+            return False
+        # Room for the answer and the welcome together, beside what is already promised to
+        # others, so that a welcome is never cut short by the limit for all visitors.
+        return ledger.refusal(None, "welcome", now, config, approved_ms=self._approved_ms(now),
+                              planned=1 + features.VISITOR_PAGES + (0 if shadow else self._promised())) is None
+
+    def _approved_ms(self, now):
+        """Airtime of the replies to the approved handset in the last day. Visitors come after it."""
+        return self.db.execute("SELECT coalesce(sum(estimated_ms),0) FROM delivery_transactions WHERE created>?",
+                               (now - 86400,)).fetchone()[0]
+
+    # ------------------------------------------------------------------ what to say
+
+    def _compose(self, event, ref):
+        """The reply to a visitor's message, or None when there is nothing to say. Stores nothing.
+
+        The formatter knows the person by the keyed hash, as the tables do, so the worker
+        holds a visitor's key only while a reply to it waits.
+        """
+        config, command = self.config, event["text"]
+        if command in ("HELP", "LLM HELP"):
+            return features.visitor_help(config, tour=config.visitor_limit("welcomes_per_hour") > 0
+                                         and config.visitor_limit("welcomes_per_day") > 0)
+        if command == "HELP PING":
+            return features.VISITOR_HELP_PING
+        if command == "HELP MESH" and config.meshdiag:
+            return features.HELP_MESH
+        if command in ("MESH", "HELP MESH"):
+            if config.meshdiag and self.mesh_summary:
+                return pack(self.mesh_summary())
+            return "MESH (network report) is switched off on this station. HELP lists what is on."
+        if command == "LLM ALIVE":
+            return features.visitor_alive(config)
+        if command not in OPEN_VERBS:
+            # Every other command stores something, asks for consent or uses the model.
+            return features.visitor_approval(config)
+        identity = "dm:" + ref
+        router = self.linktest.router
+        if command != "LLM ASK":
+            return self._preview(event, ref, command)
+        question = event.get("question")
+        if not isinstance(question, str) or prompt.small_talk(question):
+            return None
+        if question.strip().casefold() in CONTROLS:
+            return features.visitor_approval(config)
+        explained = prompt.explain(question)
+        if explained == prompt.DM_HELP:
+            return features.VISITOR_HELP_PING
+        placed = None if explained else prompt.topic(question)
+        if explained or placed in OPEN_TOPICS:
+            answers = {}
+            if placed == "mesh" and config.meshdiag and self.mesh_summary:
+                answers = {"mesh": pack(self.mesh_summary())}
+            text = self._preview(event, ref, "LLM ASK", dm_question=question, answers=answers)
+            if text and not prompt.is_pointer(text):
+                return text
+        elif placed == "messages" and self.wywo_ready() and config.wywo and not event.get("shadow"):
+            # No private count or contents in a conversational answer. Only ? and M read mail.
+            return features.visitor_describe(question, config, placed)[1] or (
+                "Send ? to read your saved mentions. Send REG to sign up first.")
+        elif placed in ("advice", "history", "messages"):
+            return features.visitor_approval(config)
+        _, text = features.visitor_describe(question, config, placed)
+        if text:
+            return text
+        # Not placed. The model is never asked for a visitor. One pointer in ten minutes.
+        return features.visitor_pointer(config) if router.fallback(identity, commit=False) else None
+
+    def _preview(self, event, ref, text, **more):
+        """A measured answer, built from the reception of this very message."""
+        obs = correlate(event)
+        if obs is None:
+            return None
+        context = dict(self.context(event["received_at"])) if self.context else {}
+        if self.reference:
+            context["snr_reference"] = self.reference()
+        result = self.linktest.preview(text, via="dm", sender="visitor", public_key=ref, observation=obs,
+                                       context=context, live=True, commit=False, limit_bytes=150, **more)
+        return result.text if result.action == "preview" and result.text else None
+
+    def _admitted(self, ref, text):
+        """A reply was handed over, or would have been. Count it against the visitor's own rations."""
+        router, identity = self.linktest.router, "dm:" + ref
+        if prompt.is_pointer(text):
+            router.fallback(identity)
+        router.with_hint(identity, router.help, 150)
+
+    # ------------------------------------------------------------------ handing over
+
+    def busy(self):
+        return bool(self.jobs or self.runs)
+
+    def step(self):
+        """Hand over at most one reply that is due. Called while the approved handset waits for nothing."""
+        try:
+            return self._step()
+        finally:
+            self.flush()
+
+    def _step(self):
+        now = self.clock()
+        self._maintain(now)
+        self._sweep(now)
+        for key in list(self.jobs):
+            job = self.jobs[key]
+            if now < job["due"]:
+                continue
+            decision = self._attempt(job, now)
+            if decision == WAIT:
+                job["due"] = now + RETRY_SECONDS
+                self.jobs.move_to_end(key)
+            else:
+                self.jobs.pop(key, None)
+            self.last = decision
+            return decision
+        for key in list(self.runs):
+            decision = self._advance(key, self.runs[key], now)
+            if decision is not None:
+                self.last = decision
+                return decision
+        return None
+
+    def _attempt(self, job, now):
+        if job["generation"] != self.governor.tx_generation:
+            # Stopped or re-armed while it waited. Arming again does not revive it.
+            return self._refused("kill switch")
+        if not job["received_at"] - 5 <= now <= job["received_at"] + WAIT_SECONDS:
+            return self._refused(job.get("cause") or "expired before reply")
+        reply = job.get("wywo")
+        if reply and (not self.wywo_ready() or not self.community.valid(job["key"], reply, now)):
+            return self._refused("WYWO reply expired")
+        decision, token = self._send(job["key"], None if job["anonymous"] else job["ref"], job["request_id"],
+                                     job["text"], job["kind"], now, job)
+        if decision == "IN_FLIGHT":
+            if reply and (reply.consent or reply.held_id is not None):
+                self.receipts[token] = (job["key"], reply)
+            self._admitted(job["ref"], job["text"])
+            if job["pages"]:
+                self.runs[job["key"]] = dict(ref=job["ref"], origin=job["request_id"], pages=list(job["pages"]),
+                                             sent=0, waiting=token, due=None, started=now, marked=False,
+                                             generation=job["generation"])
+                self._count("welcomes")
+        return decision
+
+    def _send(self, key, ref, request_id, text, kind, now, holder):
+        """One reply through the limits, the station's quote and the ledger. Returns (decision, token)."""
+        governor, transport, config, db = self.governor, self.transport, self.config, self.db
+        if not governor.help_armed(self.companion_key):
+            return self._refused("kill switch"), None
+        if not transport.answers_visitor(key):
+            return self._refused("disconnected before reply"), None
+        if ref is not None and self.ledger.in_flight(ref):
+            # One unacknowledged reply per person. Another visitor's is not held up by it.
+            holder["cause"] = "delivery pending"
+            return WAIT, None
+        request = request_digest(ref, request_id) if ref is not None else None
+        approved = self._approved_ms(now)
+        carried = self._carried(ref, now) if ref is not None else 0
+        reason = self.ledger.refusal(ref, kind, now, config, request=request, approved_ms=approved, carried=carried)
+        if reason:
+            return self._refused(reason), None
+        timestamp = int(now)
+        try:
+            quote = transport.quote(key, text, timestamp, request_id=request_id, visitor=True)
+        except (http.client.HTTPException, OSError, ValueError, RuntimeError):
+            return self._refused("quote unavailable"), None
+        now = self.clock()
+        reason = quote_reason(quote, config, now)
+        if reason in (BUSY, AIRTIME, STRAINED, NO_ROUTE, AMBIGUOUS):
+            # The station issued no quote and left the request open. Each of these passes:
+            # a busy radio, a full transmit minute, a board under load, a route not learned yet,
+            # and the same line due to two people in the same second.
+            holder["cause"] = reason
+            return WAIT, None
+        if reason:
+            return self._refused(reason), None
+        cost, tag = quote["estimated_ms"], quote["expected_ack"]
+        token = secrets.token_hex(16)
+        with immediate(db):
+            reason = self.ledger.refusal(ref, kind, now, config, request=request, cost=cost, approved_ms=approved,
+                                         carried=carried)
+            if not reason and not governor.help_armed(self.companion_key):
+                reason = "kill switch"
+            reply = holder.get("wywo")
+            if not reason and reply and not self.community.valid(key, reply, now):
+                reason = "WYWO reply expired"
+            if not reason and db.execute(
+                    """SELECT 1 FROM visitor_replies WHERE ack_tag=? AND state='IN_FLIGHT' UNION ALL
+                       SELECT 1 FROM live_help_receipts r JOIN delivery_transactions t USING(token)
+                       WHERE r.ack_tag=? AND t.state='IN_FLIGHT'""", (tag, tag)).fetchone():
+                reason = "ambiguous ACK tag"
+            if not reason:
+                self.ledger.record(token, ref, request, now, "IN_FLIGHT", cost, tag, kind)
+        if reason:
+            return self._refused(reason), None
+        self.waits[token] = ack_wait(quote)
+        # The record and its airtime are on disk before the handoff. An uncertain handoff
+        # keeps them and is never repeated.
+        try:
+            result = transport.send_directed(key, text, timestamp, quote, request_id=request_id, visitor=True)
+        except (http.client.HTTPException, OSError, ValueError, RuntimeError):
+            result = None
+        if (isinstance(result, dict) and result.get("sent") is True and result.get("is_flood") is False
+                and result.get("expected_ack") == tag):
+            self._count("welcome_messages" if kind == "welcome" else "answered")
+            return "IN_FLIGHT", token
+        self.waits.pop(token, None)
+        if isinstance(result, dict) and result.get("sent") is False and result.get("untransmitted") is True:
+            # The station vouches that nothing reached the radio and has reopened the request.
+            with db:
+                db.execute("DELETE FROM visitor_replies WHERE token=? AND state='IN_FLIGHT'", (token,))
+            holder["cause"] = send_reason(result)
+            return WAIT, None
+        with db:
+            db.execute("UPDATE visitor_replies SET state='UNKNOWN_DELIVERY' WHERE token=?", (token,))
+        self._count("refused:" + send_reason(result))
+        return "UNKNOWN_DELIVERY", None
+
+    # ------------------------------------------------------------------ the welcome
+
+    def _end_run(self, key):
+        """A welcome is over: completed when every message of it was acknowledged, stopped otherwise."""
+        run = self.runs.pop(key, None)
+        if run is None:
+            return
+        done = run["sent"] == len(run["pages"]) and (
+            run["waiting"] is None or self.ledger.state(run["waiting"]) == "ACKNOWLEDGED")
+        self._count("welcomes_completed" if done else "welcomes_stopped")
+
+    def _sweep(self, now):
+        """End the welcomes that can send nothing more: out of time, or stopped or re-armed since they began."""
+        for key in list(self.runs):
+            run = self.runs[key]
+            if run["generation"] != self.governor.tx_generation or not 0 <= now - run["started"] <= RUN_SECONDS:
+                self._end_run(key)
+
+    def _advance(self, key, run, now):
+        """Send a welcome's next message when it is due: after the last was acknowledged, and a gap."""
+        governor = self.governor
+        if run["generation"] != governor.tx_generation or not governor.help_armed(self.companion_key):
+            return self._end_run(key)
+        if not 0 <= now - run["started"] <= RUN_SECONDS:
+            return self._end_run(key)
+        if run["waiting"] is not None:
+            state = self.ledger.state(run["waiting"])
+            if state == "IN_FLIGHT":
+                return None
+            if state != "ACKNOWLEDGED":
+                # Nothing more is sent to a handset that may not be hearing.
+                return self._end_run(key)
+            run["waiting"] = None
+            if run["sent"] == len(run["pages"]):
+                return self._end_run(key)
+            run["due"] = now + GAP_SECONDS
+        if now < run["due"]:
+            return None
+        number = run["sent"] + 1
+        decision, token = self._send(key, run["ref"], follow_up_id(run["origin"], number),
+                                     run["pages"][number - 1], "welcome", now, run)
+        if decision == WAIT:
+            run["due"] = now + RETRY_SECONDS
+        elif decision == "IN_FLIGHT":
+            run["sent"], run["waiting"] = number, token
+            if not run["marked"]:
+                # The welcome counts as given, for the person and against the station's caps,
+                # once its first message was handed over.
+                run["marked"] = True
+                with self.db:
+                    self.ledger.mark("welcome", now)
+                    self.ledger.welcome(run["ref"], now)
+        else:
+            self._end_run(key)
+        return decision
+
+    # ------------------------------------------------------------------ acknowledgements and upkeep
+
+    def acknowledge(self, tag):
+        """Settle the visitor reply this acknowledgement belongs to. True when there was one in time."""
+        if type(tag) is not int or not 0 <= tag <= 0xFFFFFFFF:
+            return False
+        now = self.clock()
+        with immediate(self.db):
+            row = self.db.execute("SELECT token,created FROM visitor_replies WHERE ack_tag=? AND state='IN_FLIGHT'",
+                                  (tag,)).fetchone()
+            if row is None:
+                return False
+            wait = self.waits.pop(row["token"], ACK_WINDOW)
+            ok = row["created"] <= now < row["created"] + wait
+            self.db.execute("UPDATE visitor_replies SET state=? WHERE token=?",
+                            ("ACKNOWLEDGED" if ok else "UNKNOWN_DELIVERY", row["token"]))
+            receipt = self.receipts.pop(row["token"], None)
+            if ok and receipt:
+                self.community.ack(*receipt, now)
+        if ok:
+            self._count("acknowledged")
+            self.flush()
+        return ok
+
+    def _maintain(self, now):
+        """Release replies whose acknowledgement did not come, and once a minute delete what is old."""
+        overdue = [row["token"] for row in self.db.execute(
+            "SELECT token,created FROM visitor_replies WHERE state='IN_FLIGHT' AND created<=?", (now - ACK_WINDOW,))
+            if row["created"] <= now - self.waits.get(row["token"], ACK_WINDOW)]
+        if overdue:
+            with self.db:
+                self.db.executemany("UPDATE visitor_replies SET state='UNKNOWN_DELIVERY' WHERE token=?",
+                                    [(token,) for token in overdue])
+            for token in overdue:
+                self.waits.pop(token, None)
+                self.receipts.pop(token, None)
+        if self.maintained is None or not 0 <= now - self.maintained < 60:
+            if self.community is not None:
+                self.community.prune(now)
+                self._expire_requests(now)
+            self.maintained = now
+            day = time.strftime("%Y-%m-%d", time.gmtime(now - COUNT_DAYS * 86400))
+            with self.db:
+                self.ledger.prune(now)
+                self.db.execute("DELETE FROM visitor_counts WHERE day<?", (day,))
+            with self.shadow.db:
+                self.shadow.prune(now)
+
+    def prune(self):
+        self._maintain(self.clock())
+
+    def disconnected(self):
+        """The connection that issued the reply opportunities is gone. Nothing waits past it."""
+        if self.jobs:
+            self._count("refused:disconnected before reply", len(self.jobs))
+            self.jobs.clear()
+        for key in list(self.runs):
+            self._end_run(key)
+        with immediate(self.db):
+            self.db.execute("UPDATE visitor_replies SET state='UNKNOWN_DELIVERY' WHERE state='IN_FLIGHT'")
+        self.waits.clear()
+        self.receipts.clear()
+        if self.community is not None:
+            self.community.pending.clear()
+        self.flush()
+
+    def pause(self, paused):
+        """The operator's switch: no visitor is answered or worked out while it is on. It survives a restart."""
+        with self.db:
+            if paused:
+                self.db.execute("INSERT OR REPLACE INTO settings VALUES('visitors_paused','true')")
+            else:
+                self.db.execute("DELETE FROM settings WHERE key='visitors_paused'")
+        self.paused = bool(paused)
+        if self.paused:
+            if self.community is not None:
+                self.community.pending.clear()
+            if self.jobs:
+                self._count("refused:paused", len(self.jobs))
+                self.jobs.clear()
+            for key in list(self.runs):
+                self._end_run(key)
+        self.flush()
+        return {"paused": self.paused}
+
+    def status(self):
+        """What the operator sees: the stage, the limits, and numbers. No key, no hash, no text."""
+        from .config import VISITOR_LIMITS
+
+        self.flush()
+        now, config = self.clock(), self.config
+        today = time.strftime("%Y-%m-%d", time.gmtime(now))
+        week = time.strftime("%Y-%m-%d", time.gmtime(now - 6 * 86400))
+        short, day, spent, _ = self.ledger.pool(now)
+        return {
+            "stage": config.visitors,
+            "negotiated": getattr(self.transport, "visitors_negotiated", None),
+            "wywo_negotiated": self.wywo_ready(),
+            "paused": self.paused,
+            "limits": {name: config.visitor_limit(name) for name in VISITOR_LIMITS},
+            "waiting": len(self.jobs),
+            "welcomes_under_way": len(self.runs),
+            "replies_10m": short,
+            "replies_24h": day,
+            "estimated_ms_24h": spent,
+            "people_24h": self.db.execute("SELECT count(*) FROM visitor_known WHERE seen>?",
+                                          (now - 86400,)).fetchone()[0],
+            "last_decision": self.last,
+            "today": dict(self.db.execute("SELECT name,n FROM visitor_counts WHERE day=?", (today,)).fetchall()),
+            "last_7_days": dict(self.db.execute(
+                "SELECT name,sum(n) FROM visitor_counts WHERE day>=? GROUP BY name", (week,)).fetchall()),
+        }

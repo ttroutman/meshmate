@@ -1,0 +1,153 @@
+--- a/repeater/engine.py
++++ b/repeater/engine.py
+@@ -300,6 +300,8 @@
+ 
+         self._start_background_tasks()
+ 
++    directed_single_attempt = True
++
+     async def __call__(
+         self, packet: Packet, metadata: Optional[dict] = None, local_transmission: bool = False
+     ) -> bool:
+@@ -481,6 +483,9 @@
+                     tx_radio_ids = (planned,)
+ 
+             fanout = bool(tx_radio_ids) and len(tx_radio_ids) > 1
++            directed_guard = metadata.get("_directed_guard") if local_transmission else None
++            if directed_guard and (fanout or not fwd_pkt.is_route_direct()):
++                return False
+             extra_tx_tasks = []
+             for extra_pkt, extra_delay in getattr(result, "extras", ()):
+                 if fanout:
+@@ -511,7 +516,7 @@
+             lbt_backoff_delays_ms = None
+             lbt_channel_busy = False
+ 
+-            if not can_tx and not local_transmission:
++            if not can_tx and (not local_transmission or directed_guard):
+                 logger.warning(
+                     f"Duty-cycle limit exceeded. Airtime={airtime_ms:.1f}ms, "
+                     f"wait={wait_time:.1f}s before retry"
+@@ -531,13 +536,19 @@
+                     delay += wait_time
+                     failure_reason = "TX failed (deferred)"
+                     failure_label = "Deferred local TX failed"
+-                tx_task = await self._schedule_egress_tx(
+-                    fwd_pkt,
+-                    delay,
+-                    airtime_ms,
+-                    tx_radio_ids,
+-                    local_transmission=local_transmission,
+-                )
++                if directed_guard:
++                    # Single SX1262 only. Do not wait for link recovery, retry a
++                    # failed TX, fan out or defer this worker's reply for budget.
++                    tx_task = await self.schedule_retransmit(
++                        fwd_pkt, delay, airtime_ms, directed_guard=directed_guard)
++                else:
++                    tx_task = await self._schedule_egress_tx(
++                        fwd_pkt,
++                        delay,
++                        airtime_ms,
++                        tx_radio_ids,
++                        local_transmission=local_transmission,
++                    )
+                 try:
+                     tx_result = await self._await_egress_tx(tx_task, fwd_pkt)
+                 except Exception as e:
+@@ -1818,6 +1829,7 @@
+         airtime_ms: float = 0.0,
+         local_transmission: bool = False,
+         preferred_tx_radio_id: Optional[str] = None,
++        directed_guard=None,
+     ):
+         """Schedule a packet retransmission with delay and return the task.
+ 
+@@ -1827,6 +1839,8 @@
+ 
+         async def delayed_send():
+             await asyncio.sleep(delay)
++            if directed_guard and (self._tx_lock.locked() or not directed_guard(fwd_pkt)):
++                return False
+ 
+             # Each attempt gets its own lock acquisition so the 1-second retry
+             # backoff (local_transmission only) happens OUTSIDE the lock.
+--- a/repeater/packet_router.py
++++ b/repeater/packet_router.py
+@@ -433,6 +433,7 @@
+         expected_crc=None,
+         origin_hash=None,
+         ack_timeout_s: float = 5.0,
++        directed_guard=None,
+     ):
+         dispatcher = getattr(self.daemon, "dispatcher", None)
+         wait_crc = None
+@@ -446,6 +447,11 @@
+                     getattr(packet, "_rx_radio_id", None) or getattr(packet, "rx_radio_id", None)
+                 ),
+             }
++
++            if directed_guard is not None:
++                if self._inject_lock.locked() or not packet.is_route_direct() or wait_for_ack:
++                    return False
++                metadata["_directed_guard"] = directed_guard
+ 
+             # Tag the originating companion before anything reaches the air: enqueue()
+             # is a bare queue.put, so the packet itself is the only carrier that
+--- a/repeater/web/companion_endpoints.py
++++ b/repeater/web/companion_endpoints.py
+@@ -25,6 +25,7 @@
+ )
+ 
+ from .auth.middleware import require_auth
++from .pilot_auth import require_pilot, check_reply
+ 
+ logger = logging.getLogger("CompanionAPI")
+ 
+@@ -37,11 +38,16 @@
+     to the daemon's event loop via ``asyncio.run_coroutine_threadsafe``.
+     """
+ 
++    from .pilot_stats import pilot_stats
++
+     def __init__(self, daemon_instance=None, event_loop=None, config=None, config_manager=None):
+         self.daemon_instance = daemon_instance
+         self.event_loop = event_loop
+         self.config = config or {}
++        from repeater.directed_reply import DirectedReplies
++
+         self.config_manager = config_manager
++        self._directed_replies = DirectedReplies()
+ 
+         http_cfg = self.config.get("http", {}) if isinstance(self.config, dict) else {}
+         self._sse_queue_maxsize = max(32, int(http_cfg.get("sse_queue_maxsize", 64)))
+@@ -535,6 +541,29 @@
+ 
+     @cherrypy.expose
+     @cherrypy.tools.json_out()
++    @require_pilot
++    def directed_text(self, **kwargs):
++        """Quote or submit a single learned-route DM from the local edge worker."""
++        from repeater.web.pilot_events import track_quote
++
++        self._require_post()
++        if cherrypy.request.remote.ip not in ("127.0.0.1", "::1"):
++            raise cherrypy.HTTPError(403, "Local worker required")
++        body = self._get_json_body()
++        request_bound = check_reply(body)
++        if not isinstance(body, dict) or not isinstance(body.get("companion_name"), str):
++            raise cherrypy.HTTPError(400, "companion_name required")
++        bridge = self._get_bridge(name=body["companion_name"])
++        sender = self._pub_key_from_hex(body.get("sender_public_key"))
++        peer = self._pub_key_from_hex(body.get("pub_key"))
++        data = self._run_async(self._directed_replies.process(
++            self.daemon_instance, bridge, body, sender, peer, request_bound=request_bound))
++        if body.get("operation") == "quote" and "quote_token" in data:
++            track_quote(bridge, peer.hex(), data["expected_ack"])
++        return self._success(data)
++
++    @cherrypy.expose
++    @cherrypy.tools.json_out()
+     @require_auth
+     def send_text(self, **kwargs):
+         """POST /api/companion/send_text  {pub_key, text, txt_type?, attempt?, timestamp?, wait_for_ack?, companion_name?}"""

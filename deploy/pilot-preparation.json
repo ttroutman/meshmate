@@ -1,0 +1,13 @@
+{
+  "mode": "SHADOW",
+  "meshdiag": true,
+  "linkiq": true,
+  "wywo": true,
+  "ai": false,
+  "users": {},
+  "channels": [],
+  "hold_policy": "EXPLICIT_HOLD",
+  "retention_hours": 24,
+  "link_hours": 24,
+  "operator_approved": false
+}

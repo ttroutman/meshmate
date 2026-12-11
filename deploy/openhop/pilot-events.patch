@@ -1,0 +1,80 @@
+--- a/repeater/web/companion_endpoints.py
++++ b/repeater/web/companion_endpoints.py
+@@ -793,6 +793,45 @@
+     # ==================================================================
+ 
+     @cherrypy.expose
++    @require_auth
++    def pilot_events(self):
++        from repeater.directed_reply import active_bridge
++        from .pilot_events import KEY, frames
++
++        req = cherrypy.request
++        if req.method != "GET" or req.remote.ip != "127.0.0.1" or any(
++            h in req.headers for h in ("X-Forwarded-For", "Forwarded")
++        ):
++            raise cherrypy.HTTPError(403, "Local pilot subscription required")
++        station = req.headers.get("X-Edge-Station", "")
++        peer = req.headers.get("X-Edge-Peer", "")
++        name = req.headers.get("X-Edge-Companion", "")
++        if not name or not KEY.fullmatch(station) or not KEY.fullmatch(peer) or station == peer:
++            raise cherrypy.HTTPError(400, "Pilot identity required")
++        bridge = self._get_bridge(name=name)
++        local_key = bytes.fromhex(station)
++
++        def active():
++            return active_bridge(self.daemon_instance, bridge, local_key, name)
++
++        if not active():
++            raise cherrypy.HTTPError(409, "Pilot identity unavailable")
++        cherrypy.response.headers["Content-Type"] = "text/event-stream"
++        cherrypy.response.headers["Cache-Control"] = "no-store"
++        cherrypy.response.headers["X-Accel-Buffering"] = "no"
++        return frames(bridge, station, peer, self._run_async, active,
++                      self.daemon_instance.dispatcher, req.edge_help_policy,
++                      wywo_all_posts=req.headers.get("X-Edge-WYWO-All-Posts") == "1",
++                      wywo_watches=req.headers.get("X-Edge-WYWO-Watches") == "1",
++                      visitor_wywo=req.headers.get("X-Edge-Visitor-WYWO") == "1",
++                      linktest_shadow=req.headers.get("X-Edge-Linktest-Shadow") == "1",
++                      linktest_live=req.headers.get("X-Edge-Linktest-Live"),
++                      welcome=req.headers.get("X-Edge-Welcome") == "1",
++                      visitors=req.headers.get("X-Edge-Visitors"))
++
++    pilot_events._cp_config = {"response.stream": True}
++
++    @cherrypy.expose
+     def events(self, **kwargs):
+         """GET /api/companion/events — Server-Sent Events stream for push callbacks.
+ 
+--- a/repeater/packet_router.py
++++ b/repeater/packet_router.py
+@@ -38,6 +38,11 @@
+ # because records and the recent_packets fallback still carry detailed text variants
+ # (e.g. "Max flood hops limit reached (5/5)").
+ _EXPECTED_DROP_REASONS = frozenset(DropReason)
++
++
++async def _deliver_received(bridge, packet):
++    receive = getattr(bridge, "_edge_pilot_receiver", bridge.process_received_packet)
++    return await receive(packet)
+ 
+ 
+ def _companion_dedup_key(packet) -> str | None:
+@@ -347,7 +352,7 @@
+         # with "dictionary changed size during iteration".
+         for bridge in list(bridges.values()):
+             try:
+-                result = await bridge.process_received_packet(packet)
++                result = await _deliver_received(bridge, packet)
+             except Exception as e:
+                 logger.debug("Companion bridge %s error: %s", context, e)
+                 continue
+@@ -383,7 +388,7 @@
+             # A raising bridge must not abort the candidate loop: the colliding
+             # room-server / repeater identity below still gets offered the packet.
+             try:
+-                bridge_result = await companion_bridges[dest_hash].process_received_packet(packet)
++                bridge_result = await _deliver_received(companion_bridges[dest_hash], packet)
+             except Exception as e:
+                 logger.debug("Companion bridge candidate error: %s", e)
+             else:

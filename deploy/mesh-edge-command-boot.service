@@ -1,0 +1,15 @@
+[Unit]
+Description=Restore the commissioned MeshCore edge command service
+Wants=openhop-repeater.service
+After=network-online.target openhop-repeater.service
+ConditionPathIsSymbolicLink=/opt/mesh-edge/resume-commands
+
+[Service]
+Type=oneshot
+ExecStart=/opt/mesh-edge/boot-commands
+TimeoutStartSec=240
+RemainAfterExit=yes
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

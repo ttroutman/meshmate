@@ -1,0 +1,8 @@
+{"timestamp":1800000000,"via":"dm","sender":"Sample Handset","verified":true,"public_key":"1717171717171717171717171717171717171717171717171717171717171717","text":"?"}
+{"timestamp":1800000065,"via":"channel","channel":"#bot","public_channel":true,"sender":"Sample Node","text":"anyone tried this?"}
+{"timestamp":1800000130,"via":"dm","sender":"Sample Handset","verified":true,"public_key":"1717171717171717171717171717171717171717171717171717171717171717","text":"ping","measurement":{"route":"direct","hops":0,"snr_db":-6.0,"profile":"fixture-sf7"},"context":{"rf_reference":{"sf":7,"profile":"fixture-sf7","floor_db":-7.5}}}
+{"timestamp":1800000195,"via":"channel","channel":"#bot","public_channel":true,"sender":"Sample Node","text":"!LLM path","measurement":{"route":"relayed","hops":2,"snr_db":4.5,"path_hashes":["2a","b6"],"profile":"fixture-sf7"}}
+{"timestamp":1800000260,"via":"dm","sender":"Sample Handset","verified":true,"public_key":"1717171717171717171717171717171717171717171717171717171717171717","text":"llm help"}
+{"timestamp":1800000325,"via":"dm","sender":"Sample Handset","verified":true,"public_key":"1717171717171717171717171717171717171717171717171717171717171717","text":"How was my signal?","measurement":{"route":"direct","hops":0,"snr_db":-6.0,"profile":"fixture-sf7"},"candidate_note":"NA"}
+{"timestamp":1800000390,"via":"channel","channel":"#bot","public_channel":true,"sender":"Sample Node","text":"llm trace"}
+{"timestamp":1800000455,"via":"dm","sender":"Sample Handset","verified":true,"public_key":"1717171717171717171717171717171717171717171717171717171717171717","text":"llm ping","measurement":{"route":"relayed","hops":2,"snr_db":4.5,"path_hashes":["2a","b6"],"profile":"fixture-sf7"},"candidate_note":"Signal measured 999 dB."}

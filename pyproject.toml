@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "meshmate"
+version = "0.1.0"
+requires-python = ">=3.11"
+description = "MeshCore companion services for missed mentions, link tests and station diagnostics"
+readme = "README.md"
+keywords = ["meshcore", "openhop", "radio", "mesh", "diagnostics"]
+dependencies = []
+
+[project.scripts]
+meshmate = "mesh_edge.cli:main"
+mesh-edge = "mesh_edge.cli:main"
+
+[tool.setuptools]
+py-modules = ["meshdiag_prompt"]
+
+[tool.setuptools.packages.find]
+include = ["mesh_edge*"]
+
+[tool.setuptools.package-data]
+mesh_edge = ["topic_tfidf.json"]

@@ -1,0 +1,1761 @@
+"""People the station has not approved ("visitors"): the worker's side, in memory. See LIVE_HELP.md."""
+
+import io
+import json
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import meshdiag_prompt as prompt
+from deploy.live import pilot_requests
+from deploy.live.check_command_policy import validate_config
+from deploy.live.check_runtime import ready
+from deploy.openhop import visitor_events
+from mesh_edge import features, visitors
+from mesh_edge import live_openhop as client
+from mesh_edge.commands import Commands
+from mesh_edge.config import VISITOR_LIMITS, VISITOR_STAGES, Config
+from mesh_edge.governor import Governor
+from mesh_edge.linktest import LinkTest
+from mesh_edge.linktest_shadow import Shadow
+from mesh_edge.live_help import BUSY, STRAINED, LiveHelp
+from mesh_edge.pilot import REQUEST_GRACE_SECONDS, PilotSession
+from mesh_edge.storage import connect
+from mesh_edge.tour import GAP_SECONDS, follow_up_id
+from mesh_edge.visitors import MAX_WAITING, WAIT, WAIT_SECONDS, VisitorDesk
+from tests.test_live_commands import RequestTransport
+from tests.test_live_help import CONSOLE, HANDSET, OTHER
+from tests.test_tour import CAPITALS, REAL
+
+VISITOR = "d4" * 32
+SECOND = "e5" * 32
+REVIEW = "Synthetic review record for the tests, 2026-12-10."
+MESH = "Mesh here, last 10 min: 3.2 packets/min heard. Normal for this site."
+
+
+def config(**changes):
+    base = dict(mode="PILOT", live_help=True, live_commands=True, operator_approved=True,
+                pilot_companion_key=CONSOLE, pilot_companion_name="Demo-Relay", users={HANDSET: "Tester"},
+                meshdiag=True, wywo=True, linkiq=True, channels=("#austin",), linktest_live="dm",
+                dm_cooldown_seconds=0, user_per_10m=30, global_per_10m=30, global_per_day=1000,
+                visitors="open", visitor_review=REVIEW)
+    return Config(**(base | changes))
+
+
+class VisitorTransport(RequestTransport):
+    """Quotes and hands over like the station: the approved handset as before, a visitor by its own key."""
+
+    def __init__(self, clock):
+        super().__init__(clock)
+        self.visitors_negotiated = "open"
+        self.visitor_keys = frozenset()
+        self.refusals = []
+        self.asked = []
+        self.sent = []
+        self.tag = 5000
+
+    def answers_visitor(self, key):
+        return self.visitors_negotiated == "open" or (
+            self.visitors_negotiated == "named" and key in self.visitor_keys)
+
+    def quote(self, key, text, timestamp, *, request_id, visitor=False):
+        if not visitor:
+            return super().quote(key, text, timestamp, request_id=request_id)
+        self.asked.append((key, text, request_id))
+        if self.refusals:
+            return {"learned_directed": False, "refusal": self.refusals.pop(0)}
+        self.tag += 1
+        return {"estimated_ms": 460, "local_tx_pct": 3.0, "learned_directed": True, "resources_ok": True,
+                "queue_clear": True, "expected_ack": self.tag, "observed_at": self.clock(), **self.overrides}
+
+    def send_directed(self, key, text, timestamp, quote, *, request_id, visitor=False):
+        if not visitor:
+            return super().send_directed(key, text, timestamp, quote, request_id=request_id)
+        self.sent.append((key, text, request_id, quote["expected_ack"]))
+        return {"sent": True, "expected_ack": quote["expected_ack"], "is_flood": False, **self.result}
+
+
+class Settings(unittest.TestCase):
+    def test_off_by_default_and_each_stage_needs_what_it_uses(self):
+        self.assertEqual(Config().visitors, "off")
+        self.assertEqual(VISITOR_STAGES, ("off", "count", "shadow", "named", "open"))
+        for stage in ("count", "shadow"):
+            self.assertEqual(config(visitors=stage, visitor_review="").visitors, stage)
+        self.assertEqual(config(visitors="named", visitor_review="", visitor_keys=[VISITOR]).visitor_keys, [VISITOR])
+        self.assertEqual(config().visitors, "open")
+        bad = [
+            dict(visitors="everyone"), dict(visitors=True), dict(visitors=None),
+            # Only on a commissioned command service, and replies only where link tests are live.
+            dict(visitors="count", visitor_review="", live_commands=False, linktest_live=None, wywo=False,
+                 linkiq=False, channels=()),
+            dict(visitors="shadow", visitor_review="", linktest_live=None),
+            dict(linktest_live=None),
+            # The named stage lists one to four other people by full key, and no other stage lists any.
+            dict(visitors="named", visitor_review=""),
+            dict(visitors="named", visitor_review="", visitor_keys=[VISITOR[:12]]),
+            dict(visitors="named", visitor_review="", visitor_keys=[HANDSET]),
+            dict(visitors="named", visitor_review="", visitor_keys=[CONSOLE]),
+            dict(visitors="named", visitor_review="", visitor_keys=[VISITOR, VISITOR]),
+            dict(visitors="named", visitor_review="", visitor_keys=[f"{n:02x}" * 32 for n in range(1, 6)]),
+            dict(visitor_keys=[VISITOR]),
+            dict(visitors="shadow", visitor_review="", visitor_keys=[VISITOR]),
+            # Open needs the operator's written review, and only open carries one.
+            dict(visitor_review=""), dict(visitor_review="   "), dict(visitor_review=7),
+            dict(visitors="shadow"), dict(visitors="named", visitor_keys=[VISITOR]),
+        ]
+        for changes in bad:
+            with self.subTest(**changes), self.assertRaises(ValueError):
+                config(**changes)
+        with self.assertRaises(ValueError):
+            Config(visitors="count")
+
+    def test_limits_default_to_the_plan_and_stay_inside_their_bounds(self):
+        cfg = config()
+        self.assertEqual({name: cfg.visitor_limit(name) for name in VISITOR_LIMITS},
+                         {"per_10m": 3, "per_day": 10, "all_per_10m": 6, "all_per_day": 60, "new_per_hour": 10,
+                          "new_per_day": 30, "welcomes_per_hour": 2, "welcomes_per_day": 6})
+        for name, (default, low, high) in VISITOR_LIMITS.items():
+            self.assertLessEqual(low, default)
+            # No setting gives visitors more than twice what the plan proposed.
+            self.assertEqual(high, default * 2, name)
+            self.assertEqual(config(visitor_limits={name: high}).visitor_limit(name), high)
+            for value in (low - 1, high + 1, 1.0, True, "3", None):
+                with self.subTest(name=name, value=value), self.assertRaises(ValueError):
+                    config(visitor_limits={name: value})
+        with self.assertRaises(ValueError):
+            config(visitor_limits={"per_minute": 1})
+        with self.assertRaises(ValueError):
+            config(visitor_limits=[3])
+        # Welcomes can be switched off altogether.
+        self.assertEqual(config(visitor_limits={"welcomes_per_hour": 0}).visitor_limit("welcomes_per_hour"), 0)
+
+    def test_the_numbers_shared_with_the_station_plugin_are_equal(self):
+        self.assertEqual(visitors.VISITOR_FOLLOW_UPS, pilot_requests.VISITOR_FOLLOW_UPS)
+        self.assertEqual(features.VISITOR_PAGES, visitors.VISITOR_FOLLOW_UPS)
+        self.assertLessEqual(visitors.VISITOR_FOLLOW_UPS, pilot_requests.FOLLOW_UPS)
+        self.assertEqual(visitors.WELCOME_AFTER, visitor_events.WELCOME_AFTER)
+        self.assertEqual(visitor_events.STAGES, VISITOR_STAGES[1:])
+        # The station passes more than the worker's widest setting answers, so its limit never decides.
+        self.assertGreater(visitor_events.PER_KEY, VISITOR_LIMITS["per_10m"][2])
+        self.assertGreater(visitor_events.ALL_KEYS, VISITOR_LIMITS["all_per_10m"][2])
+        self.assertGreater(visitor_events.FOLLOW_UP_GRANTS, VISITOR_LIMITS["welcomes_per_hour"][2])
+        # A reply waits less long than the station keeps its opportunity open, and a welcome
+        # ends before its follow-ups do.
+        self.assertLess(WAIT_SECONDS + 10, pilot_requests.GRANT_SECONDS)
+        self.assertLess(visitors.RUN_SECONDS, pilot_requests.FOLLOW_UP_SECONDS)
+        self.assertEqual(visitors.GRACE_SECONDS, REQUEST_GRACE_SECONDS)
+        self.assertEqual(features.VISITOR_UNSURE_LEAD, prompt.UNSURE_LEAD)
+
+
+class Commissioning(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.staged = self.root / "staged"
+        self.staged.mkdir()
+        self.cfg = {"mode": "PILOT", "users": {HANDSET: "Tester"}, "channels": ["#austin"], "live_help": True,
+                    "live_commands": True, "operator_approved": True, "pilot_companion_name": "Demo-Relay",
+                    "pilot_companion_key": CONSOLE, "linktest_live": "dm"}
+        self.policy = {"mode": "commands-v1", "live_commands": True, "peer": HANDSET, "alias": "Tester",
+                       "station": CONSOLE, "name": "Demo-Relay", "channels": ["#austin"], "token": "synthetic",
+                       "linktest_live": "dm"}
+        (self.root / "openhop-token").write_text("synthetic")
+        self.review = self.root / "visitors-review.txt"
+        self.review.write_text(REVIEW + "\n")
+        self.write()
+
+    def write(self):
+        for name, data in (("commands.json", self.cfg), ("command-policy.json", self.policy)):
+            (self.root / name).write_text(json.dumps(data))
+
+    def staged_files(self):
+        return tuple(json.loads((self.staged / name).read_text()) for name in ("commands.json", "command-policy.json"))
+
+    def restage(self):
+        for name in ("commands.json", "command-policy.json"):
+            (self.staged / name).unlink(missing_ok=True)
+
+    def test_each_stage_is_written_to_both_files_and_an_upgrade_keeps_it(self):
+        # A station commissioned before the option existed reads as off and stays off.
+        validate_config(self.root, self.staged)
+        self.assertEqual(self.staged_files(), (self.cfg, self.policy))
+        for stage, extra, fields in (
+                ("count", [], {"visitors": "count"}),
+                ("shadow", [], {"visitors": "shadow"}),
+                ("named", [VISITOR, SECOND], {"visitors": "named", "visitor_keys": [VISITOR, SECOND]}),
+                ("open", [str(self.review)], {"visitors": "open", "visitor_review": REVIEW})):
+            self.restage()
+            validate_config(self.root, self.staged, channels=extra, visitors=stage)
+            cfg, policy = self.staged_files()
+            self.assertEqual((cfg, policy), (self.cfg | fields, self.policy | fields), stage)
+            self.assertEqual(Config(**cfg).visitors, stage)
+            # The next upgrade and every boot find the two files in agreement.
+            again = self.root / f"again-{stage}"
+            again.mkdir()
+            for name, data in (("commands.json", cfg), ("command-policy.json", policy)):
+                (again / name).write_text(json.dumps(data))
+            (again / "openhop-token").write_text("synthetic")
+            validate_config(again)
+            # Switching off removes every trace of it from both files.
+            (again / "staged").mkdir()
+            validate_config(again, again / "staged", visitors="off")
+            self.assertEqual(json.loads((again / "staged" / "commands.json").read_text()), self.cfg)
+            self.assertEqual(json.loads((again / "staged" / "command-policy.json").read_text()), self.policy)
+
+    def test_a_stage_the_two_files_disagree_on_is_refused(self):
+        for cfg, policy in (({"visitors": "count"}, {}), ({}, {"visitors": "count"}),
+                            ({"visitors": "count"}, {"visitors": "shadow"}),
+                            ({"visitors": "named", "visitor_keys": [VISITOR]},
+                             {"visitors": "named", "visitor_keys": [SECOND]}),
+                            ({"visitors": "open", "visitor_review": REVIEW},
+                             {"visitors": "open", "visitor_review": REVIEW + " Changed."})):
+            with self.subTest(cfg=cfg, policy=policy):
+                saved = self.cfg, self.policy
+                self.cfg, self.policy = self.cfg | cfg, self.policy | policy
+                self.write()
+                with self.assertRaises(ValueError):
+                    validate_config(self.root)
+                self.cfg, self.policy = saved
+                self.write()
+
+    def test_wrong_use_of_the_option_writes_nothing(self):
+        blank = self.root / "blank.txt"
+        blank.write_text("  \n")
+        for kwargs in (dict(visitors="named"), dict(visitors="named", channels=[HANDSET]),
+                       dict(visitors="named", channels=[VISITOR[:8]]), dict(visitors="open"),
+                       dict(visitors="open", channels=[str(blank)]),
+                       dict(visitors="open", channels=[str(self.review), str(self.review)]),
+                       dict(visitors="count", channels=[VISITOR]), dict(visitors="shadow", channels=["#austin"]),
+                       dict(visitors="count", linktest_live="dm"), dict(visitors="count", trial_channel="#testing"),
+                       dict(visitors="count", manual_discovery="on")):
+            with self.subTest(**kwargs), self.assertRaises((ValueError, OSError)):
+                validate_config(self.root, self.staged, **kwargs)
+            self.assertEqual(list(self.staged.iterdir()), [])
+        # Replies to visitors need live link tests, at the station as in the worker.
+        for data in (self.cfg, self.policy):
+            del data["linktest_live"]
+        self.write()
+        with self.assertRaises(ValueError):
+            validate_config(self.root, self.staged, visitors="shadow")
+        validate_config(self.root, self.staged, visitors="count")
+
+    def test_the_install_check_waits_for_the_stage_the_station_agreed_to(self):
+        status = {"mode": "PILOT", "connected": True, "armed": False, "verified_trial_channel": None}
+        policy = {"mode": "PILOT"}
+        self.assertTrue(ready(status, disarmed=True, policy=policy))
+        staged = policy | {"visitors": "shadow"}
+        self.assertFalse(ready(status, disarmed=True, policy=staged))
+        for visitors_status, expected in (({"negotiated": "shadow", "error": None}, True),
+                                          ({"negotiated": None, "error": None}, False),
+                                          ({"negotiated": "count", "error": None}, False),
+                                          ({"negotiated": "shadow", "error": "KeyError"}, False), ("shadow", False)):
+            self.assertIs(ready(status | {"visitors": visitors_status}, disarmed=True, policy=staged), expected)
+
+
+class Wording(unittest.TestCase):
+    def lines(self, cfg):
+        return [line for line in (
+            features.visitor_help(cfg), features.visitor_help(cfg, tour=False), *features.visitor_pages(cfg),
+            *features.visitor_pages(cfg, welcome=True), features.visitor_intro(cfg), features.visitor_overview(cfg),
+            features.visitor_approval(cfg), features.visitor_alive(cfg), features.visitor_pointer(cfg),
+            features.VISITOR_HELP_PING, features.VISITOR_LEFT, features.VISITOR_LEAVE)]
+
+    def test_every_line_fits_one_reply_and_names_only_what_a_visitor_can_use(self):
+        usable = {"PING", "PATH", "MESH", "HELP", "TOUR", "LEAVE"}
+        self.assertLessEqual(usable, REAL | {"PING", "PATH"})
+        for name in ("Demo-Relay", "North Hill Water Tower Bot", "N" * 32):
+            for mesh in (True, False):
+                for limits in (None, {"per_10m": 1}, {"per_10m": 6}):
+                    cfg = config(pilot_companion_name=name, meshdiag=mesh, visitor_limits=limits)
+                    for line in self.lines(cfg):
+                        with self.subTest(line=line):
+                            self.assertTrue(line and line.isascii() and line.isprintable())
+                            self.assertLessEqual(len(line.encode()), 120)
+                            # A word in capitals is a command, and only one a visitor has.
+                            self.assertEqual(set(CAPITALS.findall(line.replace(name, ""))) - usable, set())
+                            if not mesh:
+                                self.assertNotIn("MESH", line)
+                    self.assertEqual(len(features.visitor_pages(cfg)), features.VISITOR_PAGES)
+        cfg = config()
+        self.assertEqual(features.visitor_pages(cfg), [
+            "1/2: I'm Demo-Relay, a bot on this repeater. PING tells you how well I hear you. "
+            "PATH shows the route your message took.",
+            "2/2: MESH shows mesh traffic. HELP lists commands. Limit: 3 replies per 10 min. "
+            "LEAVE deletes what I keep about you."])
+        self.assertTrue(features.visitor_pages(cfg, welcome=True)[0].startswith("Welcome! 1/2: I'm Demo-Relay"))
+        self.assertEqual(features.visitor_pages(cfg, welcome=True)[1], features.visitor_pages(cfg)[1])
+        self.assertEqual(features.visitor_help(cfg),
+                         "Send HELP and a topic: PING (link test), MESH (traffic). Or send TOUR. "
+                         "Limit: 3 replies per 10 min.")
+        self.assertNotIn("TOUR", features.visitor_help(cfg, tour=False))
+        self.assertTrue(prompt.is_pointer(features.visitor_pointer(cfg)))
+        # Nothing a visitor is told names what the approved handset alone can use.
+        for line in self.lines(cfg):
+            for word in ("LINK", "REG", "WYWO", "CHAT", "MULTI", "HEALTH"):
+                self.assertNotIn(word, line)
+
+    def test_a_question_about_the_station_gets_a_visitors_line(self):
+        cfg = config()
+        approval = features.visitor_approval(cfg)
+        for question, kind, part in (
+                ("how do i test my signal", "fact", "Send PING"),
+                ("what does path do", "fact", "Send PATH"),
+                ("how busy is the mesh", "fact", "Send MESH"),
+                ("what can you do", "overview", "I can test your signal (PING), show your route (PATH)"),
+                ("is there a list of commands", "overview", "Send HELP for more"),
+                ("what do you keep about me", "fact", "Send LEAVE"),
+                ("how do i sign up for held replies", "approval", approval),
+                ("what is wywo", "approval", approval),
+                ("what is the multi command", "approval", approval),
+                ("how do i see my link history", "approval", approval)):
+            found, text = features.visitor_describe(question, cfg)
+            self.assertEqual(found, kind, question)
+            self.assertIn(part, text, question)
+        for question in ("what is the capital of texas", "tell me a joke", "hello"):
+            self.assertEqual(features.visitor_describe(question, cfg), (None, ""))
+        self.assertEqual(features.visitor_describe("what else", cfg, "help")[0], "overview")
+
+
+class DeskCase(unittest.TestCase):
+    def setUp(self):
+        self.now, self.sequence = 1_800_000_000.0, 0
+        self.clock = lambda: self.now
+        self.db = connect()
+        self.addCleanup(self.db.close)
+        self.cfg = self.settings()
+        self.cmd = Commands(self.db, self.cfg, self.clock)
+        self.gov = Governor(self.db, self.cfg, self.cmd, self.clock)
+        self.transport = VisitorTransport(self.clock)
+        self.live = LiveHelp(self.gov, self.transport, CONSOLE, mesh_summary=lambda: MESH)
+        self.live.arm()
+        shadow = Shadow(self.db, {}, clock=self.clock)
+        self.linktest = LinkTest(bot_name="Demo-Relay", site="G3", clock=self.clock)
+        self.desk = self.new_desk(context=shadow.context, mesh_summary=lambda: MESH, reference=lambda: None)
+
+    def new_desk(self, **kwargs):
+        desk = VisitorDesk(self.gov, self.transport, CONSOLE, linktest=self.linktest, **kwargs)
+        self.addCleanup(desk.shadow.db.close)
+        return desk
+
+    def settings(self, **changes):
+        return config(**changes)
+
+    def set_limits(self, **limits):
+        self.cfg = self.gov.config = self.cfg.updated({"visitor_limits": limits})
+
+    def message(self, text, key=VISITOR, *, question=None, follow_ups=None, shadow=False, observed=True):
+        self.sequence += 1
+        request = f"{self.sequence:064x}"
+        event = dict(type="visitor", verified=True, public_key=key, recipient_key=CONSOLE, request_id=request,
+                     text="LLM ASK" if question else text, received_at=self.now)
+        if question:
+            event["question"] = question
+        if follow_ups:
+            event["follow_ups"] = follow_ups
+        if shadow:
+            event["shadow"] = True
+        if observed:
+            reception = f"{self.sequence:032x}"
+            event.update(packet_id=request, reception_id=reception, observation=dict(
+                verified=True, source="sx1262_rx", request_id=request, packet_id=request, reception_id=reception,
+                public_key=key, route="direct", hops=0, snr_db=-3.5, rssi_dbm=-92))
+        return event
+
+    def say(self, text=None, key=VISITOR, **fields):
+        """One message through the desk: (decision, the reply that went to the radio or None)."""
+        before = len(self.transport.sent)
+        decision = self.desk.offer(self.message(text, key, **fields))
+        if decision != "QUEUED":
+            return decision, None
+        self.now += 1.1
+        decision = self.desk.step()
+        sent = self.transport.sent[before:]
+        return decision, (sent[-1][1] if sent else None)
+
+    def ack(self, index=-1):
+        return self.desk.acknowledge(self.transport.sent[index][3])
+
+    def answered(self, text=None, key=VISITOR, **fields):
+        """A message that is answered and whose reply is acknowledged. Returns the reply."""
+        decision, reply = self.say(text, key, **fields)
+        self.assertEqual(decision, "IN_FLIGHT", text or fields.get("question"))
+        self.assertTrue(self.ack())
+        return reply
+
+    def counts(self):
+        return self.desk.status()["today"]
+
+    def stored(self):
+        """Everything in the database, as text."""
+        tables = [row[0] for row in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+        return json.dumps({table: [tuple(row) for row in self.db.execute(f"SELECT * FROM {table}")]
+                           for table in tables}, default=str)
+
+
+class Desk(DeskCase):
+    def test_a_visitors_ping_is_answered_from_that_message_and_nothing_names_them_on_disk(self):
+        decision, reply = self.say("LLM PING")
+        self.assertEqual(decision, "IN_FLIGHT")
+        self.assertIn("SNR -3.5 dB", reply)
+        self.assertLessEqual(len(reply.encode()), 150)
+        key, text, request, tag = self.transport.sent[0]
+        self.assertEqual((key, request), (VISITOR, f"{1:064x}"))
+        self.assertTrue(self.ack())
+        row = self.db.execute("SELECT * FROM visitor_replies").fetchone()
+        self.assertEqual((row["state"], row["kind"], row["estimated_ms"]), ("ACKNOWLEDGED", "reply", 460))
+        self.assertEqual(len(row["ref"]), 64)
+        # The key, the message and the reply are nowhere in the database. The person is a
+        # keyed hash that means nothing off this station.
+        stored = self.stored()
+        self.assertNotIn(VISITOR, stored)
+        self.assertNotIn(reply[:20], stored)
+        self.assertNotIn("PING", stored)
+        elsewhere = connect()
+        self.addCleanup(elsewhere.close)
+        other = VisitorDesk(Governor(elsewhere, self.cfg, Commands(elsewhere, self.cfg, self.clock), self.clock),
+                            self.transport, CONSOLE)
+        self.addCleanup(other.shadow.db.close)
+        self.assertNotEqual(other._ref(VISITOR), self.desk._ref(VISITOR))
+        self.assertEqual(self.desk._ref(VISITOR), row["ref"])
+        # None of it is in the approved handset's ledger or counted against its limits.
+        self.assertEqual(self.db.execute("SELECT count(*) FROM delivery_transactions").fetchone()[0], 0)
+        self.assertEqual(self.gov.reply_budget()["used"], 0)
+        self.assertEqual(self.counts(), {"answered": 1, "acknowledged": 1})
+        status = json.dumps(self.desk.status())
+        self.assertNotIn(VISITOR, status)
+        self.assertNotIn(row["ref"], status)
+
+    def test_what_a_visitor_can_use_and_what_needs_approval(self):
+        self.set_limits(per_10m=6, per_day=20, all_per_10m=12, all_per_day=120, new_per_day=60)
+        approval = features.visitor_approval(self.cfg)
+        cases = (
+            ("HELP", features.visitor_help(self.cfg)), ("LLM HELP", features.visitor_help(self.cfg)),
+            ("HELP PING", features.VISITOR_HELP_PING), ("HELP MESH", features.HELP_MESH), ("MESH", MESH),
+            ("LLM ALIVE", "Online. Try PING, PATH, MESH or HELP."),
+            *((command, approval) for command in (
+                "REG", "?", "M", "YES", "PAUSE", "RESUME", "CLEAR", "LINK", "LINK ON", "LINK OFF", "LINK HIST",
+                "LINK PATH", "LINK ADVICE", "WYWO TEST", "WYWO ALL", "WYWO ADD #austin", "WYWO CHANNELS",
+                "HELP LINK", "HELP WYWO", "HELP CHAT", "LLM MULTI", "LLM HEALTH", "LLM TRACE")),
+        )
+        before = self.stored_tables()
+        for number, (command, expected) in enumerate(cases):
+            decision, reply = self.say(command, f"{number + 16:02x}" * 32)
+            self.assertEqual((decision, reply), ("IN_FLIGHT", expected), command)
+            self.assertLessEqual(len(reply.encode()), 120)
+            self.now += 700
+        # None of them signed anybody up, asked for consent, or stored a reading.
+        self.assertEqual(self.stored_tables(), before)
+
+    def stored_tables(self):
+        return {table: self.db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+                for table in ("registrations", "pending_consent", "held_messages", "subscriptions", "link_consent",
+                              "delivery_transactions", "live_help_seen")}
+
+    def test_plain_questions_get_the_fixed_lines_and_the_model_is_never_asked(self):
+        self.set_limits(per_10m=6, per_day=20, all_per_10m=12, all_per_day=120)
+        approval = features.visitor_approval(self.cfg)
+        for number, (question, part) in enumerate((
+                ("can you hear me?", "SNR -3.5 dB"),
+                ("what is snr", "SNR"),
+                ("how busy is the mesh", "3.2 packets/min"),
+                ("what can you do", "I can test your signal (PING)"),
+                ("what does ping do", features.VISITOR_HELP_PING),
+                ("how do i sign up for held replies", approval),
+                ("any messages for me?", approval),
+                ("how can i improve my signal", approval),
+                ("tell me a joke", features.visitor_pointer(self.cfg)))):
+            decision, reply = self.say(question=question, key=f"{number + 16:02x}" * 32)
+            self.assertEqual(decision, "IN_FLIGHT", question)
+            self.assertIn(part, reply, question)
+            self.assertLessEqual(len(reply.encode()), 150)
+            self.now += 700
+        # A sign-off gets no transmission, and the pointer is given once in ten minutes.
+        self.assertEqual(self.say(question="thanks"), ("no_reply", None))
+        self.assertEqual(self.say(question="tell me a joke")[0], "IN_FLIGHT")
+        self.assertEqual(self.say(question="tell me another"), ("no_reply", None))
+        self.now += 601
+        self.assertEqual(self.say(question="and another")[1], features.visitor_pointer(self.cfg))
+        # The desk has no model to ask: nothing it is built from can reach one.
+        self.assertFalse(hasattr(self.desk, "model"))
+        self.assertFalse(hasattr(self.desk, "chat"))
+
+    def test_a_first_reply_points_to_help_once(self):
+        self.assertTrue(self.answered("LLM PING").endswith(prompt.DM_HINT))
+        self.now += 5
+        self.assertFalse(self.answered("LLM PING").endswith(prompt.DM_HINT))
+        # The formatter knows the person by the keyed hash, as the tables do: the worker holds
+        # a visitor's key only while a reply to it waits.
+        self.assertEqual(self.linktest.router._known, {"dm:" + self.desk._ref(VISITOR)})
+        self.assertNotIn(VISITOR, repr(vars(self.linktest.router)))
+        self.assertEqual((self.desk.jobs, self.desk.runs), ({}, {}))
+
+    def test_limits_per_visitor_for_all_visitors_and_for_new_people(self):
+        # Three replies to one visitor in ten minutes. The fourth message gets nothing, silently.
+        for _ in range(3):
+            self.assertEqual(self.say("LLM PING")[0], "IN_FLIGHT")
+            self.assertTrue(self.ack())
+        self.assertEqual(self.say("LLM PING"), ("visitor limit", None))
+        # Another visitor is not affected by that, until the limit for all visitors: six.
+        for _ in range(3):
+            self.assertEqual(self.say("HELP", SECOND)[0], "IN_FLIGHT")
+            self.assertTrue(self.ack())
+        self.assertEqual(self.say("HELP", OTHER), ("all visitors limit", None))
+        self.assertEqual(len(self.transport.sent), 6)
+        self.assertEqual(self.counts()["refused:visitor limit"], 1)
+        self.assertEqual(self.counts()["refused:all visitors limit"], 1)
+        # The approved handset still has every reply of its own.
+        self.assertEqual(self.gov.reply_budget()["used"], 0)
+        event = dict(type="dm", public_key=HANDSET, recipient_key=CONSOLE, verified=True, request_id="77" * 32,
+                     text="HELP", received_at=self.now)
+        self.assertEqual(self.live.handle(event), "IN_FLIGHT")
+        self.assertTrue(self.live.acknowledge(int(self.now)))
+        # Ten minutes later the window has moved on. A day's limit per visitor is ten.
+        self.now += 601
+        for _ in range(3):
+            self.answered("LLM PING")
+        self.now += 601
+        for _ in range(3):
+            self.answered("LLM PING")
+        self.now += 601
+        self.answered("LLM PING")
+        self.assertEqual(self.say("LLM PING"), ("visitor limit", None))
+        self.now += 86400
+        self.answered("LLM PING")
+
+    def test_all_visitors_together_have_a_days_limit_and_a_cap_on_new_people(self):
+        self.set_limits(all_per_day=7, new_per_hour=3, new_per_day=5)
+        people = [f"{n:02x}" * 32 for n in range(32, 48)]
+        for key in people[:3]:
+            self.answered("HELP", key)
+        # A fourth new person within the hour gets nothing, and nothing is kept about them.
+        self.assertEqual(self.say("HELP", people[3]), ("new people limit", None))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM visitor_known").fetchone()[0], 3)
+        # Someone already known is still answered.
+        self.answered("MESH", people[0])
+        self.now += 3601
+        self.answered("HELP", people[3])
+        self.answered("HELP", people[4])
+        # Five new people in the day. The sixth waits for tomorrow, whatever the hour says.
+        self.assertEqual(self.say("HELP", people[5]), ("new people limit", None))
+        self.now += 3601
+        self.assertEqual(self.say("HELP", people[5]), ("new people limit", None))
+        self.answered("MESH", people[1])
+        # Seven replies to all visitors in the day, then nobody.
+        self.assertEqual(self.say("MESH", people[2]), ("all visitors limit", None))
+        self.now += 86400
+        self.answered("HELP", people[5])
+
+    def test_the_airtime_budget_counts_the_approved_handsets_replies_first(self):
+        self.gov.config = self.cfg.updated({"airtime_budget_ms": 1000})
+        self.assertEqual(self.say("LLM PING")[0], "IN_FLIGHT")
+        self.assertTrue(self.ack())
+        self.assertEqual(self.say("HELP", SECOND)[0], "IN_FLIGHT")      # 920 ms of 1,000
+        self.assertEqual(self.say("HELP", OTHER), ("airtime budget", None))
+        # The approved handset's own check never counts what visitors were sent.
+        event = dict(type="dm", public_key=HANDSET, recipient_key=CONSOLE, verified=True, request_id="78" * 32,
+                     text="HELP", received_at=self.now)
+        self.assertEqual(self.live.handle(event), "IN_FLIGHT")
+
+    def welcome(self, text="LLM PING", key=VISITOR, **fields):
+        decision, first = self.say(text, key, follow_ups=2, **fields)
+        self.assertEqual(decision, "IN_FLIGHT")
+        return first
+
+    def follow(self):
+        """Acknowledge what is in flight, pass the gap, and return what was sent next."""
+        before = len(self.transport.sent)
+        self.assertTrue(self.ack())
+        self.assertIsNone(self.desk.step())
+        self.now += GAP_SECONDS - 1
+        self.assertIsNone(self.desk.step())
+        self.now += 1
+        decision = self.desk.step()
+        return decision, self.transport.sent[before:]
+
+    def test_a_first_message_is_answered_and_then_welcomed_with_two_messages(self):
+        first = self.welcome()
+        self.assertIn("SNR -3.5 dB", first)
+        # The welcome says where the help is, so the answer carries no pointer to it.
+        self.assertFalse(first.endswith(prompt.DM_HINT))
+        origin = self.transport.sent[0][2]
+        pages = features.visitor_pages(self.cfg, welcome=True)
+        # Nothing follows until the answer was acknowledged, and then only after a gap.
+        self.now += 5
+        self.assertIsNone(self.desk.step())
+        self.assertEqual(self.desk.status()["welcomes_under_way"], 1)
+        decision, sent = self.follow()
+        self.assertEqual((decision, sent), ("IN_FLIGHT", [(VISITOR, pages[0], follow_up_id(origin, 1), sent[0][3])]))
+        decision, sent = self.follow()
+        self.assertEqual((decision, sent[0][:3]), ("IN_FLIGHT", (VISITOR, pages[1], follow_up_id(origin, 2))))
+        self.assertTrue(self.ack())
+        self.assertIsNone(self.desk.step())
+        self.assertEqual(self.desk.status()["welcomes_under_way"], 0)
+        self.assertEqual(len(self.transport.sent), 3)
+        self.assertEqual(self.counts(), {"answered": 1, "acknowledged": 3, "welcomes": 1, "welcome_messages": 2,
+                                         "welcomes_completed": 1})
+        # The welcome's two messages are counted for all visitors, not against this visitor's own three.
+        self.assertEqual(self.desk.ledger.own(self.desk._ref(VISITOR), self.now), (1, 1))
+        self.assertEqual(self.desk.ledger.pool(self.now)[:2], (3, 3))
+        # One welcome per person: the next message is answered and nothing follows.
+        self.now += 5
+        self.assertEqual(self.say("HELP", follow_ups=2)[0], "IN_FLIGHT")
+        self.assertTrue(self.ack())
+        self.now += 60
+        self.assertIsNone(self.desk.step())
+        self.assertEqual(len(self.transport.sent), 4)
+        # After thirty days the mark is deleted, and the person may be welcomed again.
+        self.assertEqual(self.db.execute("SELECT count(*) FROM visitor_welcomes").fetchone()[0], 1)
+        self.now += 30 * 86400 + 61
+        self.desk.prune()
+        self.assertEqual(self.db.execute("SELECT count(*) FROM visitor_welcomes").fetchone()[0], 0)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM visitor_known").fetchone()[0], 0)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM visitor_replies").fetchone()[0], 0)
+
+    def test_a_greeting_or_an_unplaced_first_message_gets_the_introduction(self):
+        for number, question in enumerate(("thanks", "tell me a joke")):
+            key = f"{number + 64:02x}" * 32
+            self.assertEqual(self.welcome(question=question, key=key), features.visitor_intro(self.cfg))
+            decision, sent = self.follow()
+            # After the introduction the two messages follow without the greeting.
+            self.assertEqual(sent[0][1], features.visitor_pages(self.cfg)[0])
+            self.now += 700
+
+    def test_without_the_stations_follow_ups_there_is_no_welcome(self):
+        decision, first = self.say("LLM PING")
+        self.assertEqual(decision, "IN_FLIGHT")
+        self.assertTrue(first.endswith(prompt.DM_HINT))
+        self.assertTrue(self.ack())
+        self.now += 60
+        self.assertIsNone(self.desk.step())
+        self.assertEqual(self.db.execute("SELECT count(*) FROM visitor_welcomes").fetchone()[0], 0)
+        # It is still owed, and comes with the next message the station grants it to.
+        self.welcome("HELP")
+        self.assertEqual(self.follow()[0], "IN_FLIGHT")
+        # A command that needs approval, and LEAVE, never start one.
+        for command in ("REG", "LINK ON", "LEAVE"):
+            self.now += 700
+            self.assertEqual(self.say(command, SECOND, follow_ups=2)[0], "IN_FLIGHT")
+            self.assertNotIn(SECOND, self.desk.runs)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM visitor_welcomes").fetchone()[0], 1)
+
+    def test_what_stops_a_welcome(self):
+        self.set_limits(welcomes_per_hour=4, welcomes_per_day=12)
+        # A new message from the person.
+        self.welcome()
+        self.assertTrue(self.ack())
+        self.now += 2
+        self.assertEqual(self.say("HELP")[0], "IN_FLIGHT")
+        self.assertEqual(self.desk.status()["welcomes_under_way"], 0)
+        self.assertTrue(self.ack())
+        self.now += 60
+        self.assertIsNone(self.desk.step())
+        self.assertEqual(len(self.transport.sent), 2)
+        # An acknowledgement that does not come: nothing more is sent to a handset that may not hear.
+        self.welcome(key=SECOND)
+        self.now += 21
+        self.assertIsNone(self.desk.step())
+        self.assertEqual(self.desk.status()["welcomes_under_way"], 0)
+        self.assertEqual(self.db.execute(
+            "SELECT state FROM visitor_replies ORDER BY created DESC LIMIT 1").fetchone()[0], "UNKNOWN_DELIVERY")
+        # It was not given, so it is still owed to that person.
+        self.assertIsNone(self.desk.ledger.welcomed(self.desk._ref(SECOND)))
+        # The stop switch, and arming again does not revive it.
+        self.now += 700
+        self.welcome(key=OTHER)
+        self.assertTrue(self.ack())
+        self.assertIn(OTHER, self.desk.runs)
+        self.gov.kill()
+        self.live.arm()
+        self.now += GAP_SECONDS + 1
+        self.assertIsNone(self.desk.step())
+        self.assertEqual(self.desk.status()["welcomes_under_way"], 0)
+        self.assertEqual(self.counts()["welcomes_stopped"], 3)
+
+    def test_welcomes_are_capped_for_the_station(self):
+        people = [f"{n:02x}" * 32 for n in range(80, 96)]
+        self.set_limits(all_per_10m=12, all_per_day=120, welcomes_per_day=3)
+        for key in people[:2]:
+            self.welcome(key=key)
+            self.assertEqual(self.follow()[0], "IN_FLIGHT")
+            self.assertEqual(self.follow()[0], "IN_FLIGHT")
+            self.assertTrue(self.ack())
+            self.assertIsNone(self.desk.step())
+        self.assertEqual(self.counts()["welcomes_completed"], 2)
+        # Two welcomes were started this hour. A third newcomer is answered and not welcomed.
+        decision, first = self.say("LLM PING", people[2], follow_ups=2)
+        self.assertEqual(decision, "IN_FLIGHT")
+        self.assertTrue(first.endswith(prompt.DM_HINT))
+        self.assertNotIn(people[2], self.desk.runs)
+        self.assertTrue(self.ack())
+        # It is still owed to them, and given in the next hour.
+        self.now += 3601
+        self.welcome("HELP", key=people[2])
+        self.assertIn(people[2], self.desk.runs)
+        self.assertEqual(self.follow()[0], "IN_FLIGHT")
+        self.assertTrue(self.ack())
+        self.now += 3601
+        # Three in the day.
+        self.assertEqual(self.say("HELP", people[3], follow_ups=2)[0], "IN_FLIGHT")
+        self.assertNotIn(people[3], self.desk.runs)
+        self.assertEqual(self.counts()["welcomes"], 3)
+
+    def test_people_who_write_in_the_same_second_cannot_start_more_welcomes_than_the_caps_allow(self):
+        self.set_limits(all_per_10m=12)
+        people = [f"{n:02x}" * 32 for n in range(176, 180)]
+        for key in people:
+            self.assertEqual(self.desk.offer(self.message("HELP", key, follow_ups=2)), "QUEUED")
+        # Two welcomes an hour. The third and fourth person are answered and not welcomed.
+        self.assertEqual([bool(job["pages"]) for job in self.desk.jobs.values()], [True, True, False, False])
+        self.now += 1.1
+        for _ in people:
+            self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertEqual((len(self.desk.runs), self.counts()["welcomes"]), (2, 2))
+
+    def test_a_welcome_that_has_not_sent_its_first_message_counts_as_about_to(self):
+        # One welcome an hour. It counts against that from its first message, and until then
+        # as about to: behind its answer, and after its answer went out.
+        self.set_limits(all_per_10m=12, welcomes_per_hour=1)
+        first, second, third = (f"{n:02x}" * 32 for n in range(184, 187))
+        self.assertEqual(self.desk.offer(self.message("HELP", first, follow_ups=2)), "QUEUED")
+        self.assertEqual(self.desk.offer(self.message("HELP", second, follow_ups=2)), "QUEUED")
+        self.assertEqual([bool(job["pages"]) for job in self.desk.jobs.values()], [True, False])
+        self.now += 1.1
+        self.assertEqual((self.desk.step(), self.desk.step()), ("IN_FLIGHT", "IN_FLIGHT"))
+        self.assertEqual(self.desk.ledger.marks("welcome", self.now, 3600), 0)
+        self.assertEqual(self.desk.offer(self.message("HELP", third, follow_ups=2)), "QUEUED")
+        self.assertFalse(self.desk.jobs[third]["pages"])
+        self.assertEqual(self.counts()["welcomes"], 1)
+
+    def test_a_welcome_is_not_started_without_room_for_all_of_it(self):
+        for key in (SECOND, SECOND, OTHER, OTHER):
+            self.answered("HELP", key)
+        # Four of six replies are used. The answer fits. The answer and two more do not.
+        decision, first = self.say("LLM PING", follow_ups=2)
+        self.assertEqual(decision, "IN_FLIGHT")
+        self.assertNotIn(VISITOR, self.desk.runs)
+        self.assertIsNone(self.desk.ledger.welcomed(self.desk._ref(VISITOR)))
+
+    def test_switching_welcomes_off_leaves_tour_as_one_line(self):
+        self.set_limits(welcomes_per_hour=0)
+        decision, reply = self.say("TOUR", follow_ups=2)
+        self.assertEqual((decision, reply), ("IN_FLIGHT", features.visitor_overview(self.cfg)))
+        self.assertEqual(self.desk.status()["welcomes_under_way"], 0)
+        self.assertTrue(self.ack())
+        self.now += 5
+        self.assertNotIn("TOUR", self.answered("HELP"))
+
+    def test_tour_is_the_same_two_messages_once_a_day(self):
+        decision, reply = self.say("TOUR", follow_ups=2)
+        self.assertEqual((decision, reply), ("IN_FLIGHT", features.visitor_intro(self.cfg)))
+        decision, sent = self.follow()
+        self.assertEqual(sent[0][1], features.visitor_pages(self.cfg)[0])
+        decision, sent = self.follow()
+        self.assertEqual(sent[0][1], features.visitor_pages(self.cfg)[1])
+        self.assertTrue(self.ack())
+        # Asked again the same day: one line, and nothing follows.
+        self.now += 700
+        decision, reply = self.say("TOUR", follow_ups=2)
+        self.assertEqual((decision, reply), ("IN_FLIGHT", features.visitor_overview(self.cfg)))
+        self.assertEqual(self.desk.status()["welcomes_under_way"], 0)
+        self.assertEqual(self.counts()["welcomes_completed"], 1)
+        # The next day it can be had again.
+        self.now += 86400
+        self.assertEqual(self.say("TOUR", follow_ups=2)[1], features.visitor_intro(self.cfg))
+        self.assertEqual(self.desk.status()["welcomes_under_way"], 1)
+
+    def kept(self, key=VISITOR):
+        """Rows on disk that name this person."""
+        ref = self.desk._ref(key)
+        return sum(self.db.execute(f"SELECT count(*) FROM {table} WHERE ref=?", (ref,)).fetchone()[0]
+                   for table in ("visitor_replies", "visitor_known", "visitor_welcomes"))
+
+    def test_leave_deletes_while_paused_in_shadow_or_late_and_so_does_the_operator(self):
+        self.set_limits(all_per_10m=12)
+        people = [f"{n:02x}" * 32 for n in range(112, 118)]
+        for key in people:
+            self.answered("HELP", key)
+            self.assertEqual(self.kept(key), 2, key)
+        paused, lowered, late, later, operator, welcomed = people
+        # Paused by the operator: no confirmation, and the records go.
+        self.desk.pause(True)
+        self.assertEqual(self.say("LEAVE", paused), ("paused", None))
+        self.desk.pause(False)
+        # The stage was lowered, or this key taken off the list, since the person was answered.
+        self.assertEqual(self.say("LEAVE", lowered, shadow=True), ("answer", None))
+        # Older than a reply may be.
+        event = self.message("LEAVE", late)
+        event["received_at"] = self.now - 60
+        self.assertEqual(self.desk.offer(event), "stale request")
+        # Reached too late by the main loop to be handled at all.
+        self.desk.stale(self.message("LEAVE", later))
+        # The operator's deletion by key.
+        self.assertTrue(self.desk.forget(operator))
+        self.assertFalse(self.desk.forget("not a key"))
+        self.assertFalse(self.desk.forget(None))
+        for key in people[:5]:
+            self.assertEqual(self.kept(key), 0, key)
+        self.assertEqual(self.kept(welcomed), 2)
+        self.assertEqual(self.transport.sent[len(people):], [])
+        self.assertEqual(self.counts()["forgotten"], 5)
+        # A reply that waited for one of them is dropped with the records.
+        self.assertEqual(self.desk.offer(self.message("HELP", welcomed)), "QUEUED")
+        self.assertTrue(self.desk.forget(welcomed))
+        self.assertEqual((self.desk.status()["waiting"], self.kept(welcomed)), (0, 0))
+
+    def test_leave_does_not_reset_a_persons_ten_minute_limit(self):
+        self.set_limits(all_per_10m=12)
+        for _ in range(3):
+            self.answered("HELP")
+        self.assertEqual(self.say("HELP")[0], "visitor limit")
+        self.assertEqual(self.say("LEAVE"), ("IN_FLIGHT", features.VISITOR_LEFT))
+        self.assertTrue(self.ack())
+        # Nothing on disk names them, and they are still at the limit they had reached.
+        self.assertEqual(self.kept(), 0)
+        self.assertNotIn(self.desk._ref(VISITOR), self.stored())
+        self.assertEqual(self.say("HELP")[0], "visitor limit")
+        self.assertEqual(self.say("LEAVE"), ("no_reply", None))
+        self.assertEqual(self.say("HELP")[0], "visitor limit")
+        # Ten minutes after those replies they are answered like anyone, and nothing is carried.
+        self.now += 601
+        self.answered("HELP")
+        self.assertEqual(self.desk._carried(self.desk._ref(VISITOR), self.now), 0)
+        # One key that leaves after every answer gets its three replies in ten minutes and no more.
+        answers = 0
+        for _ in range(5):
+            decision, _ = self.say("HELP", SECOND)
+            if decision == "IN_FLIGHT":
+                answers += 1
+                self.assertTrue(self.ack())
+            if self.say("LEAVE", SECOND)[0] == "IN_FLIGHT":
+                self.assertTrue(self.ack())
+        self.assertEqual(answers, 3)
+        self.assertEqual(self.kept(SECOND), 0)
+
+    def pump(self, seconds=80):
+        """Let everything that waits go out, acknowledging each transmission as it is sent."""
+        acked = len(self.transport.sent)
+        for _ in range(seconds // 2):
+            self.now += 2
+            self.desk.step()
+            while acked < len(self.transport.sent):
+                self.assertTrue(self.desk.acknowledge(self.transport.sent[acked][3]))
+                acked += 1
+
+    def test_room_promised_to_a_welcome_is_not_given_away_before_it_is_used(self):
+        first, second, third, fourth = (f"{n:02x}" * 32 for n in range(120, 124))
+        self.answered("HELP", "77" * 32)
+        # One of six used. Two newcomers write in the same second: there is room for one
+        # welcome of three transmissions and for the other's answer, and not for two welcomes.
+        self.assertEqual(self.desk.offer(self.message("LLM PING", first, follow_ups=2)), "QUEUED")
+        self.assertEqual(self.desk.offer(self.message("LLM PING", second, follow_ups=2)), "QUEUED")
+        self.assertEqual([len(self.desk.jobs[key]["pages"]) for key in (first, second)], [2, 0])
+        # Five of six are spoken for. One more answer fits, and the next does not.
+        self.assertEqual(self.desk.offer(self.message("HELP", third)), "QUEUED")
+        self.assertEqual(self.desk.offer(self.message("HELP", fourth)), "all visitors limit")
+        self.pump()
+        self.assertEqual([sum(1 for sent in self.transport.sent if sent[0] == key) for key in (first, second, third)],
+                         [3, 1, 1])
+        counts = self.counts()
+        self.assertEqual((counts["welcomes"], counts["welcomes_completed"]), (1, 1))
+        self.assertNotIn("welcomes_stopped", counts)
+        self.assertEqual(self.desk.ledger.pool(self.now)[0], 6)
+
+    def test_a_welcome_its_own_person_stops_before_its_first_message_costs_the_station_none(self):
+        self.set_limits(all_per_10m=12)
+        ref = self.desk._ref(VISITOR)
+        for _ in range(2):
+            self.welcome()
+            self.assertIn(VISITOR, self.desk.runs)
+            self.assertTrue(self.ack())
+            # They write again before the first message of the welcome is due.
+            self.answered("HELP")
+            self.assertNotIn(VISITOR, self.desk.runs)
+            self.now += 700
+        self.assertEqual(self.counts()["welcomes_stopped"], 2)
+        self.assertEqual(self.desk.ledger.marks("welcome", self.now, 3600), 0)
+        self.assertIsNone(self.desk.ledger.welcomed(ref))
+        # So a newcomer in the same hour, with two welcomes allowed in it, still gets theirs.
+        self.welcome(key=SECOND)
+        decision, sent = self.follow()
+        self.assertEqual(decision, "IN_FLIGHT")
+        self.assertTrue(sent[0][1].startswith("Welcome! 1/2"))
+        self.assertEqual(self.desk.ledger.marks("welcome", self.now, 3600), 1)
+        self.assertIsNotNone(self.desk.ledger.welcomed(self.desk._ref(SECOND)))
+
+    def test_the_same_line_due_to_two_people_in_one_second_waits_for_the_next(self):
+        # Two replies with the same text and second expect the same acknowledgement. The
+        # station refuses the second before it spends the request, and it goes a moment later.
+        self.transport.refusals = [visitors.AMBIGUOUS]
+        self.assertEqual(self.say("HELP"), (WAIT, None))
+        self.assertEqual(self.desk.status()["waiting"], 1)
+        self.now += visitors.RETRY_SECONDS
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertEqual(self.transport.sent[-1][:2], (VISITOR, features.visitor_help(self.cfg)))
+        self.assertTrue(self.ack())
+        # A message of a welcome waits in the same way and the welcome goes on.
+        self.welcome(key=SECOND)
+        self.assertTrue(self.ack())
+        self.assertIsNone(self.desk.step())
+        self.now += GAP_SECONDS
+        self.transport.refusals = [visitors.AMBIGUOUS]
+        self.assertEqual(self.desk.step(), WAIT)
+        self.now += visitors.RETRY_SECONDS
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertIn(SECOND, self.desk.runs)
+        self.assertNotIn("refused:" + visitors.AMBIGUOUS, self.counts())
+
+    def test_leave_deletes_what_is_kept_and_is_confirmed_once(self):
+        self.welcome()
+        self.assertEqual(self.follow()[0], "IN_FLIGHT")
+        self.assertTrue(self.ack())
+        ref = self.desk._ref(VISITOR)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM visitor_replies WHERE ref=?", (ref,)).fetchone()[0], 2)
+        self.now += 5
+        decision, reply = self.say("LEAVE")
+        self.assertEqual((decision, reply), ("IN_FLIGHT", features.VISITOR_LEFT))
+        self.assertTrue(self.ack())
+        # The welcome that was under way has ended, and no table names the person any more.
+        self.assertEqual(self.desk.status()["welcomes_under_way"], 0)
+        self.assertNotIn(ref, self.stored())
+        self.assertNotIn(VISITOR, self.stored())
+        # The times stay without a name, so that the limit for all visitors still holds.
+        self.assertEqual(self.desk.ledger.pool(self.now)[:2], (3, 3))
+        self.assertEqual(self.desk.ledger.own(ref, self.now), (0, 0))
+        # A repeated LEAVE deletes again and costs no second transmission.
+        self.now += 5
+        self.assertEqual(self.say("LEAVE"), ("no_reply", None))
+        # Their next message is a first one again.
+        self.now += 5
+        self.assertFalse(self.desk.ledger.known(ref, self.now))
+        first = self.welcome("HELP")
+        self.assertEqual(first, features.visitor_help(self.cfg))
+        self.assertEqual(self.desk.status()["welcomes_under_way"], 1)
+
+    def test_leave_is_honoured_when_no_reply_can_be_sent(self):
+        self.assertEqual(self.say("HELP")[0], "IN_FLIGHT")
+        self.assertTrue(self.ack())
+        ref = self.desk._ref(VISITOR)
+        self.assertTrue(self.desk.ledger.known(ref, self.now))
+        self.gov.kill()
+        self.assertEqual(self.say("LEAVE"), ("kill switch", None))
+        self.assertFalse(self.desk.ledger.known(ref, self.now))
+        self.assertNotIn(ref, self.stored())
+
+    def test_a_reply_waits_for_a_route_a_clear_radio_or_transmit_time_and_then_goes(self):
+        for refusal in (visitors.NO_ROUTE, BUSY, visitors.AIRTIME, STRAINED):
+            key = f"{len(self.transport.sent) + 96:02x}" * 32
+            self.transport.refusals = [refusal, refusal]
+            self.assertEqual(self.say("HELP", key), (WAIT, None))
+            self.assertEqual(self.desk.status()["waiting"], 1)
+            self.assertIsNone(self.desk.step())            # not due yet
+            self.now += visitors.RETRY_SECONDS
+            self.assertEqual(self.desk.step(), WAIT)
+            self.now += visitors.RETRY_SECONDS
+            self.assertEqual(self.desk.step(), "IN_FLIGHT")
+            self.assertEqual(self.transport.sent[-1][:2], (key, features.visitor_help(self.cfg)))
+            self.assertEqual(self.desk.status()["waiting"], 0)
+            self.now += 700
+        self.assertEqual(self.counts()["answered"], 4)
+        self.assertEqual({k for k in self.counts() if k.startswith("refused")}, set())
+
+    def test_a_reply_that_cannot_go_out_in_time_is_dropped_and_counted_by_its_cause(self):
+        self.transport.refusals = [visitors.NO_ROUTE] * 100
+        self.assertEqual(self.say("HELP"), (WAIT, None))
+        for _ in range(WAIT_SECONDS // visitors.RETRY_SECONDS + 2):
+            self.now += visitors.RETRY_SECONDS
+            decision = self.desk.step()
+            if decision != WAIT:
+                break
+        self.assertEqual(decision, visitors.NO_ROUTE)
+        self.assertEqual(self.desk.status()["waiting"], 0)
+        self.assertEqual(self.transport.sent, [])
+        self.assertEqual(self.counts(), {"refused:unknown route": 1})
+        # Nothing was sent, so nothing was charged to the person.
+        self.assertEqual(self.desk.ledger.own(self.desk._ref(VISITOR), self.now), (0, 0))
+
+    def test_a_refusal_that_will_not_pass_is_not_retried(self):
+        for refusal in ("unknown contact", "authenticated command consumed or expired", "anything else"):
+            self.transport.refusals = [refusal]
+            decision, reply = self.say("HELP", f"{len(self.transport.asked) + 112:02x}" * 32)
+            self.assertIsNone(reply)
+            self.assertEqual(self.desk.status()["waiting"], 0)
+        self.assertEqual(self.counts(), {"refused:unknown contact": 1,
+                                         "refused:authenticated command consumed or expired": 1,
+                                         "refused:transport declined quote": 1})
+
+    def test_a_handoff_the_station_took_back_is_tried_again_and_an_uncertain_one_is_not(self):
+        self.transport.result = {"sent": False, "untransmitted": True, "reason": "declined before transmit"}
+        self.assertEqual(self.say("HELP")[0], WAIT)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM visitor_replies").fetchone()[0], 0)
+        self.transport.result = {}
+        self.now += visitors.RETRY_SECONDS
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertEqual(len(self.transport.sent), 2)
+        self.now += 700
+        self.transport.result = {"sent": False, "reason": "handoff unconfirmed"}
+        self.assertEqual(self.say("HELP", SECOND)[0], "UNKNOWN_DELIVERY")
+        self.transport.result = {}
+        self.now += 5
+        self.assertIsNone(self.desk.step())
+        # The uncertain one stays charged and is never sent a second time.
+        self.assertEqual(len(self.transport.sent), 3)
+        self.assertEqual(self.desk.ledger.own(self.desk._ref(SECOND), self.now), (1, 1))
+
+    def test_one_reply_in_flight_per_person_and_one_persons_lost_ack_holds_up_nobody_else(self):
+        self.assertEqual(self.say("HELP")[0], "IN_FLIGHT")
+        # No acknowledgement yet. Their next reply waits for it.
+        self.assertEqual(self.say("MESH"), (WAIT, None))
+        # Somebody else is answered meanwhile.
+        self.assertEqual(self.say("HELP", SECOND)[0], "IN_FLIGHT")
+        self.assertTrue(self.ack(0))
+        self.now += visitors.RETRY_SECONDS
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertEqual([sent[:2] for sent in self.transport.sent],
+                         [(VISITOR, features.visitor_help(self.cfg)), (SECOND, features.visitor_help(self.cfg)),
+                          (VISITOR, MESH)])
+        # A newer message takes the place of one that still waits.
+        self.transport.refusals = [BUSY]
+        self.now += 700
+        self.assertEqual(self.say("HELP", OTHER), (WAIT, None))
+        self.transport.refusals = []
+        decision, reply = self.say("MESH", OTHER)
+        self.assertEqual((decision, reply), ("IN_FLIGHT", MESH))
+        self.assertEqual(self.counts()["refused:superseded by a newer message"], 1)
+        # An acknowledgement that comes too late, or twice, settles nothing.
+        self.now += 21
+        self.assertFalse(self.ack())
+        self.assertFalse(self.desk.acknowledge(1))
+        self.assertFalse(self.desk.acknowledge("5001"))
+
+    def test_only_a_few_visitors_wait_at_one_time(self):
+        self.set_limits(all_per_10m=12)
+        self.transport.refusals = [BUSY] * 50
+        people = [f"{n:02x}" * 32 for n in range(128, 128 + MAX_WAITING + 1)]
+        for key in people[:MAX_WAITING]:
+            self.assertEqual(self.desk.offer(self.message("HELP", key)), "QUEUED")
+        self.assertEqual(self.desk.offer(self.message("HELP", people[-1])), "visitor queue full")
+        self.assertEqual(self.desk.status()["waiting"], MAX_WAITING)
+        # Each is tried in turn, not the first one over and over.
+        self.now += 1.1
+        for _ in range(MAX_WAITING):
+            self.assertEqual(self.desk.step(), WAIT)
+        self.assertEqual([asked[0] for asked in self.transport.asked], people[:MAX_WAITING])
+
+    def test_stop_switch_disconnect_and_pause(self):
+        self.transport.refusals = [BUSY] * 10
+        self.assertEqual(self.say("HELP"), (WAIT, None))
+        # Stopped and armed again while it waited: it is not revived.
+        self.gov.kill()
+        self.live.arm()
+        self.now += visitors.RETRY_SECONDS
+        self.assertEqual(self.desk.step(), "kill switch")
+        self.assertEqual(self.desk.status()["waiting"], 0)
+        # Not armed: a message is not even queued.
+        self.gov.kill()
+        self.assertEqual(self.say("HELP"), ("kill switch", None))
+        self.live.arm()
+        # A disconnect ends what waits and settles what is in flight as unconfirmed.
+        self.transport.refusals = []
+        self.assertEqual(self.say("HELP", SECOND)[0], "IN_FLIGHT")
+        self.transport.refusals = [BUSY]
+        self.assertEqual(self.say("HELP", OTHER), (WAIT, None))
+        self.desk.disconnected()
+        self.assertEqual(self.desk.status()["waiting"], 0)
+        self.assertFalse(self.ack())
+        self.assertEqual(self.db.execute("SELECT state FROM visitor_replies").fetchone()[0], "UNKNOWN_DELIVERY")
+        # The operator's pause: nothing is answered or worked out, and it survives a restart.
+        self.transport.refusals = [BUSY]
+        self.now += 700
+        self.assertEqual(self.say("HELP", OTHER), (WAIT, None))
+        self.assertEqual(self.desk.pause(True), {"paused": True})
+        self.assertEqual(self.desk.status()["waiting"], 0)
+        self.assertEqual(self.say("HELP", OTHER), ("paused", None))
+        again = self.new_desk()
+        self.assertTrue(again.paused)
+        self.assertEqual(again.pause(False), {"paused": False})
+        self.assertFalse(self.new_desk().paused)
+        # The approved handset was armed and answered throughout.
+        self.assertTrue(self.live.armed())
+
+    def test_a_restart_settles_what_was_in_flight(self):
+        self.assertEqual(self.say("HELP")[0], "IN_FLIGHT")
+        self.new_desk()
+        self.assertEqual(self.db.execute("SELECT state FROM visitor_replies").fetchone()[0], "UNKNOWN_DELIVERY")
+
+    def test_a_stale_or_repeated_message_is_not_answered(self):
+        event = self.message("HELP")
+        self.assertEqual(self.desk.offer(event | {"received_at": self.now - 31}), "stale request")
+        self.assertEqual(self.desk.offer(event), "QUEUED")
+        self.now += 1.1
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.now += 5
+        self.assertEqual(self.desk.offer(event), "duplicate request")
+        self.assertEqual(len(self.transport.sent), 1)
+
+    def test_shadow_works_everything_out_and_transmits_and_stores_nothing(self):
+        self.set_limits(all_per_10m=10)
+        before = self.stored()
+        # A first message would be answered and welcomed: three transmissions each.
+        self.assertEqual(self.say("LLM PING", shadow=True), ("SHADOW", None))
+        self.assertEqual(self.say("TOUR", SECOND, shadow=True), ("SHADOW", None))
+        # Two welcomes in the hour. A third newcomer would get the answer alone.
+        self.assertEqual(self.say("REG", OTHER, shadow=True), ("SHADOW", None))
+        self.assertEqual(self.say(question="thanks", key=OTHER, shadow=True), ("no_reply", None))
+        # A LEAVE clears the shadow's own memory of that person as well.
+        self.assertEqual(self.desk.shadow.own(self.desk._ref(OTHER), self.now), (1, 1))
+        self.assertEqual(self.say("LEAVE", OTHER, shadow=True), ("answer", None))
+        self.assertEqual(self.desk.shadow.own(self.desk._ref(OTHER), self.now), (0, 0))
+        for _ in range(2):
+            self.assertEqual(self.say("HELP", shadow=True), ("SHADOW", None))
+        # The limits are applied to what would have been sent, so the status shows what they would refuse.
+        self.assertEqual(self.say("HELP", shadow=True), ("visitor limit", None))
+        self.assertEqual(self.say("HELP", "f6" * 32, shadow=True), ("SHADOW", None))
+        self.assertEqual(self.say("HELP", "f7" * 32, shadow=True), ("all visitors limit", None))
+        self.assertEqual(self.transport.asked, [])
+        self.assertEqual(self.transport.sent, [])
+        self.assertEqual(self.counts(), {"would_answer": 7, "would_welcome": 2, "would_no_reply": 1, "forgotten": 1,
+                                         "would_refuse:visitor limit": 1, "would_refuse:all visitors limit": 1})
+        # On disk: the daily numbers, and nothing else changed. No hash of anybody.
+        after = json.loads(self.stored())
+        self.assertEqual(len(after.pop("visitor_counts")), 6)
+        earlier = json.loads(before)
+        earlier.pop("visitor_counts")
+        self.assertEqual(after, earlier)
+        for key in (VISITOR, SECOND, OTHER):
+            self.assertNotIn(self.desk._ref(key), self.stored())
+        self.assertEqual(self.desk.status()["replies_24h"], 0)
+        # A shadow message from someone never takes the place of a real reply that waits.
+        self.transport.refusals = [BUSY]
+        self.now += 700
+        self.assertEqual(self.say("HELP", SECOND), (WAIT, None))
+        self.assertEqual(self.say("MESH", SECOND, shadow=True), ("SHADOW", None))
+        self.assertEqual(self.desk.status()["waiting"], 1)
+
+    def test_the_stations_own_counts_reach_the_status_as_numbers(self):
+        self.desk.count({"seen": 4, "passed": 3, "limited": 1})
+        self.desk.count({"seen": 1, "passed": 0, "limited": 0})
+        self.desk.stale()
+        status = self.desk.status()
+        self.assertEqual(status["today"], {"seen": 5, "passed": 3, "station_limited": 1,
+                                           "refused:stale before handling": 1})
+        self.assertEqual(status["last_7_days"], status["today"])
+        self.assertEqual((status["stage"], status["negotiated"], status["paused"]), ("open", "open", False))
+        self.assertEqual(status["limits"]["per_10m"], 3)
+        # Yesterday's numbers stay in the week, and two weeks later they are deleted.
+        self.now += 86400
+        self.desk.count({"seen": 2, "passed": 2, "limited": 0})
+        status = self.desk.status()
+        self.assertEqual((status["today"]["seen"], status["last_7_days"]["seen"]), (2, 7))
+        self.now += 15 * 86400
+        self.desk.prune()
+        self.assertEqual(self.desk.status()["last_7_days"], {})
+        self.assertEqual(self.db.execute("SELECT count(*) FROM visitor_counts").fetchone()[0], 0)
+
+    def test_a_message_without_its_reception_gets_no_measured_answer(self):
+        self.assertEqual(self.say("LLM PING", observed=False), ("no_reply", None))
+        self.assertEqual(self.say("HELP", observed=False)[0], "IN_FLIGHT")
+
+
+class Session(DeskCase):
+    """The desk inside the worker's session loop, next to the approved handset."""
+
+    def setUp(self):
+        super().setUp()
+        self.session = PilotSession(self.transport, self.live, visitors=self.desk)
+        self.session.connected, self.session.generation = True, 1
+        self.transport.welcome = False
+
+    def deliver(self, event):
+        self.session.visitor_events.put_nowait((1, time.monotonic(), event))
+
+    def approved(self, text="HELP"):
+        self.sequence += 1
+        return dict(type="dm", public_key=HANDSET, recipient_key=CONSOLE, verified=True,
+                    request_id=f"{self.sequence:064x}", text=text, received_at=self.now)
+
+    def test_the_approved_handset_goes_first_and_its_acknowledgement_is_waited_for(self):
+        self.deliver(self.message("HELP"))
+        self.session.events.put_nowait((1, time.monotonic(), self.approved()))
+        self.now += 1.1
+        self.session.drain()
+        # The approved request is in its grace second. The visitor's reply stands aside.
+        self.assertIsNotNone(self.session.pending_dm)
+        self.assertEqual(self.transport.sent, [])
+        self.assertEqual(self.desk.status()["waiting"], 1)
+        with patch("mesh_edge.pilot.REQUEST_GRACE_SECONDS", 0):
+            self.session.drain()
+        self.assertEqual(self.session.last_decision, "IN_FLIGHT")
+        self.assertEqual(len(self.transport.handoffs), 1)
+        # Still nothing for the visitor while the approved reply waits for its acknowledgement.
+        self.session.drain()
+        self.assertEqual(self.transport.sent, [])
+        self.session.events.put_nowait((1, time.monotonic(), {"type": "ack", "tag": int(self.now)}))
+        self.session.drain()
+        self.assertEqual(self.session.status()["last_delivery_state"], "ACKNOWLEDGED")
+        self.assertEqual([sent[:2] for sent in self.transport.sent], [(VISITOR, features.visitor_help(self.cfg))])
+        # The visitor's acknowledgement is not the approved handset's, and reaches the desk.
+        self.session.events.put_nowait((1, time.monotonic(), {"type": "ack", "tag": self.transport.sent[0][3]}))
+        self.session.drain()
+        self.assertEqual(self.db.execute("SELECT state FROM visitor_replies").fetchone()[0], "ACKNOWLEDGED")
+        status = self.session.status()["visitors"]
+        self.assertEqual((status["today"]["answered"], status["today"]["acknowledged"], status["error"]), (1, 1, None))
+
+    def test_a_visitor_waits_while_the_approved_handsets_tour_is_under_way(self):
+        from mesh_edge.tour import FollowUps
+
+        follow = self.live.follow
+        self.assertIsInstance(follow, FollowUps)
+        self.deliver(self.message("HELP"))
+        # The tour's messages and a visitor's reply draw on the same spare half of the transmit
+        # minute. A visitor's reply sent now would put the approved handset's next message off.
+        follow.run = dict(key=HANDSET)
+        with patch.object(follow, "step"):
+            self.now += 1.1
+            for _ in range(3):
+                self.session.drain()
+                self.now += 2
+            self.assertEqual(self.transport.sent, [])
+            self.assertEqual(self.desk.status()["waiting"], 1)
+            follow.run = None
+            self.session.drain()
+        self.assertEqual([sent[:2] for sent in self.transport.sent], [(VISITOR, features.visitor_help(self.cfg))])
+
+    def test_acknowledgements_of_visitor_replies_have_a_queue_of_their_own(self):
+        self.deliver(self.message("HELP"))
+        self.now += 1.1
+        self.session.drain()
+        tag = self.transport.sent[0][3]
+        frames = [{"type": "connected", "visitors": "open"}]
+        frames += [{"type": "visitor_ack", "tag": tag}] + [{"type": "visitor_ack", "tag": n} for n in range(1, 40)]
+
+        calls = []
+
+        def events():
+            calls.append(None)
+            if len(calls) == 1:
+                yield from frames
+            # A second call would mean the connection was ended and opened again.
+            self.session.stop.set()
+
+        self.transport.events = events
+        self.transport.close_stream = lambda: None
+        # The same connection as the reply went out on: the greeting makes it number one again.
+        self.session.generation = 0
+        self.session._listen()
+        # Forty acknowledgements took none of the approved handset's sixteen places, and the
+        # ones that found no room were dropped without ending the connection.
+        self.assertIsNone(self.session.last_error)
+        self.assertEqual((self.session.events.qsize(), self.session.visitor_acks.qsize()), (0, 16))
+        self.session.connected = True
+        self.session.drain()
+        self.assertEqual(self.db.execute("SELECT state FROM visitor_replies").fetchone()[0], "ACKNOWLEDGED")
+        self.assertEqual(self.session.visitor_acks.qsize(), 0)
+
+    def test_a_leave_the_main_loop_reaches_too_late_still_deletes(self):
+        self.deliver(self.message("HELP"))
+        self.now += 1.1
+        self.session.drain()
+        self.session.events.put_nowait((1, time.monotonic(), {"type": "ack", "tag": self.transport.sent[0][3]}))
+        self.session.drain()
+        ref = self.desk._ref(VISITOR)
+        self.assertTrue(self.desk.ledger.known(ref, self.now))
+        self.session.visitor_events.put_nowait((1, time.monotonic() - 6, self.message("LEAVE")))
+        self.session.drain()
+        self.assertFalse(self.desk.ledger.known(ref, self.now))
+        self.assertNotIn(ref, self.stored())
+        self.assertEqual(len(self.transport.sent), 1)
+
+    def test_counts_arrive_from_the_listener_without_touching_the_database_there(self):
+        frames = [{"type": "connected", "visitors": "open"},
+                  {"type": "visitors", "seen": 3, "passed": 2, "limited": 1},
+                  {"type": "visitors", "seen": 1, "passed": 0, "limited": 0}]
+        frames += [self.message("HELP", f"{n:02x}" * 32) for n in range(160, 172)]
+
+        def events():
+            yield from frames
+            self.session.stop.set()
+
+        self.transport.events = events
+        self.transport.close_stream = lambda: None
+        self.session.generation = 0
+        self.session._listen()
+        # Eight places. The rest were dropped and counted, and the connection was not ended.
+        self.assertIsNone(self.session.last_error)
+        self.assertEqual(self.session.visitor_events.qsize(), 8)
+        self.assertEqual(self.session.visitor_counts, {"seen": 4, "passed": 2, "limited": 5})
+        self.assertEqual(self.db.execute("SELECT count(*) FROM visitor_counts").fetchone()[0], 0)
+        self.session.connected = True
+        self.session.drain()
+        self.assertEqual(self.session.visitor_counts, {})
+        today = self.desk.status()["today"]
+        self.assertEqual((today["seen"], today["passed"], today["station_limited"]), (4, 2, 5))
+        # Four of the eight wait for the radio. The other four found the desk's own queue full.
+        self.assertEqual((self.desk.status()["waiting"], today["refused:visitor queue full"]), (MAX_WAITING, 4))
+
+    def test_an_old_or_foreign_message_is_dropped_and_a_fault_in_the_desk_stops_nothing(self):
+        self.session.visitor_events.put_nowait((1, time.monotonic() - 6, self.message("HELP")))
+        self.session.visitor_events.put_nowait((7, time.monotonic(), self.message("HELP", SECOND)))
+        self.session.drain()
+        self.assertEqual(self.desk.status()["waiting"], 0)
+        self.assertEqual(self.counts(), {"refused:stale before handling": 1})
+        with patch.object(self.desk, "offer", side_effect=KeyError("fault")):
+            self.deliver(self.message("HELP"))
+            self.session.drain()
+        self.assertEqual(self.session.last_visitor_error, "KeyError")
+        self.assertEqual(self.session.status()["visitors"]["error"], "KeyError")
+        # The approved handset is answered as if nothing had happened.
+        self.session.events.put_nowait((1, time.monotonic(), self.approved()))
+        with patch("mesh_edge.pilot.REQUEST_GRACE_SECONDS", 0):
+            self.session.drain()
+        self.assertEqual(self.session.last_decision, "IN_FLIGHT")
+
+    def test_a_new_connection_ends_what_the_old_one_left(self):
+        self.transport.refusals = [BUSY] * 5
+        self.deliver(self.message("HELP"))
+        self.now += 1.1
+        self.session.drain()
+        self.assertEqual(self.desk.status()["waiting"], 1)
+        self.session.generation = 2
+        self.session.drain()
+        self.assertEqual(self.desk.status()["waiting"], 0)
+        self.assertEqual(self.counts()["refused:disconnected before reply"], 1)
+        self.deliver(self.message("HELP"))
+        self.session.thread = MagicMock(is_alive=lambda: False)
+        self.transport.close_stream = lambda: None
+        self.session.close()
+        self.assertTrue(self.session.visitor_events.empty())
+
+    def test_without_the_stage_the_session_is_as_before(self):
+        plain = PilotSession(self.transport, self.live)
+        plain.connected, plain.generation = True, 1
+        self.assertIsNone(plain.visitors)
+        self.assertNotIn("visitors", plain.status())
+        plain.drain()
+
+
+class Service(unittest.TestCase):
+    """The service builds the desk from the commissioned stage and gives the operator its switches."""
+
+    def platform(self, db=None, **changes):
+        from mesh_edge.service import Platform
+
+        if db is None:
+            db = connect()
+            self.addCleanup(db.close)
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        token = Path(directory) / "token"
+        token.write_text("ba" * 32)
+        os.chmod(token, 0o600)
+        self.enterContext(patch.dict(os.environ, MESH_EDGE_PILOT_TOKEN_FILE=str(token)))
+        platform = Platform(db, config(**changes), clock=lambda: 1_800_000_000, linktest_settings={})
+        self.addCleanup(platform.worker.shutdown)
+        if platform.pilot and platform.pilot.visitors:
+            self.addCleanup(platform.pilot.visitors.shadow.db.close)
+        if platform.linktest_model is not None:
+            self.addCleanup(platform.linktest_model.close)
+        return platform
+
+    def test_a_kept_decision_to_arm_at_boot_outlives_this_option_and_ends_when_a_stage_is_commissioned(self):
+        import hashlib
+        import json
+        from dataclasses import asdict, fields
+        from unittest.mock import Mock
+
+        from mesh_edge.service import Platform
+
+        def station(db, **changes):
+            pilot = Mock()
+            pilot.status.return_value = dict(connected=True, linktest_live_negotiated=True,
+                                             linktest_channel_negotiated=True, stream_error=None)
+            with patch("mesh_edge.service.create_session", return_value=pilot):
+                p = Platform(db, config(linktest_live="#bot", **changes), clock=lambda: 1_800_000_000,
+                             linktest_settings={})
+            self.addCleanup(p.worker.shutdown)
+            self.addCleanup(p.linktest_model.close)
+            pilot.responder.arm.side_effect = lambda: p.governor.arm_help(CONSOLE)
+            pilot.responder.armed.side_effect = lambda: p.governor.help_armed(CONSOLE)
+            p.linktest_channel = True
+            return p
+
+        db = connect()
+        self.addCleanup(db.close)
+        p = station(db, visitors="off", visitor_review="")
+        # What a worker from before this option kept the decision under: the commissioning
+        # without any of the visitor fields.
+        commissioning = asdict(p.base)
+        new = {"visitors", "visitor_keys", "visitor_review", "visitor_limits", "visitor_wywo"}
+        self.assertEqual(new, {field.name for field in fields(p.base) if field.name.startswith("visitor")})
+        before = hashlib.sha256(json.dumps({name: value for name, value in commissioning.items() if name not in new},
+                                           sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        with db:
+            db.execute("INSERT OR REPLACE INTO settings VALUES('linktest_boot_approval',?)", (before,))
+            db.execute("INSERT OR REPLACE INTO settings VALUES('tx_kill','false')")
+        self.assertTrue(p.boot_arm()["armed"])
+        # The same decision does not arm a station that has since been commissioned to answer
+        # other people. The operator arms that station, and keeps the decision, anew.
+        p.governor._arm_nonce = "another process"
+        staged = station(db, visitors="count", visitor_review="")
+        staged.governor._arm_nonce = "another process again"
+        self.assertFalse(staged.boot_arm()["armed"])
+        self.assertTrue(staged.boot_arm(remember=True)["armed"])
+        staged.governor._arm_nonce = "after the next boot"
+        self.assertTrue(staged.boot_arm()["armed"])
+
+    def test_the_desk_is_built_with_a_formatter_of_its_own_and_station_facts_only(self):
+        p = self.platform(visitors="named", visitor_review="", visitor_keys=[VISITOR])
+        desk = p.pilot.visitors
+        self.assertIsInstance(desk, VisitorDesk)
+        self.assertEqual((p.pilot.transport.visitors, p.pilot.transport.visitor_keys), ("named", frozenset({VISITOR})))
+        # What a visitor is told, and how often, never touches the approved handset's rations.
+        self.assertIs(desk.linktest, p.visitor_linktest)
+        for approved in (p.linktest.worker, p.live_linktest.worker):
+            self.assertIsNot(desk.linktest, approved)
+            self.assertIsNot(desk.linktest.router, approved.router)
+        self.assertIsNone(desk.reference())
+        self.assertIsInstance(desk.context(1_800_000_000), dict)
+        self.assertIsInstance(desk.mesh_summary(), str)
+        self.assertEqual(desk.companion_key, CONSOLE)
+        status = p.admin("pilot_status", {})["visitors"]
+        self.assertEqual((status["stage"], status["negotiated"], status["paused"], status["error"]),
+                         ("named", None, False, None))
+        # The stage that only counts needs no formatter, and a station without a stage has no desk.
+        counting = self.platform(visitors="count", visitor_review="")
+        self.assertIsNone(counting.visitor_linktest)
+        self.assertIsNone(counting.pilot.visitors.linktest)
+        self.assertEqual(counting.admin("visitors", {"operation": "status"})["stage"], "count")
+        plain = self.platform(visitors="off", visitor_review="")
+        self.assertIsNone(plain.pilot.visitors)
+        self.assertEqual(plain.pilot.transport.visitors, "off")
+        self.assertNotIn("visitors", plain.admin("pilot_status", {}))
+        self.assertEqual(plain.admin("visitors", {"operation": "status"}), {"stage": "off"})
+        for operation in ("pause", "resume"):
+            with self.assertRaises(ValueError):
+                plain.admin("visitors", {"operation": operation})
+
+    def test_the_operator_can_pause_visitors_and_change_a_limit_without_an_install(self):
+        p = self.platform()
+        desk = p.pilot.visitors
+        status = p.admin("visitors", {"operation": "status"})
+        self.assertEqual((status["stage"], status["paused"], status["limits"]["per_10m"]), ("open", False, 3))
+        self.assertEqual(p.admin("visitors", {"operation": "pause"}), {"paused": True})
+        self.assertTrue(p.admin("visitors", {"operation": "status"})["paused"])
+        self.assertEqual(p.admin("visitors", {"operation": "resume"}), {"paused": False})
+        changed = p.admin("visitors", {"operation": "limit", "name": "per_10m", "value": 2})
+        self.assertEqual(changed["limits"]["per_10m"], 2)
+        self.assertEqual(changed["limits"]["all_per_10m"], 6)
+        self.assertEqual(desk.config.visitor_limit("per_10m"), 2)
+        p.admin("visitors", {"operation": "limit", "name": "welcomes_per_hour", "value": 0})
+        # Both are kept for the next start of the service, with the operator's other settings.
+        self.assertEqual(p.saved_overrides()["visitor_limits"], {"per_10m": 2, "welcomes_per_hour": 0})
+        for bad in ({"operation": "limit", "name": "per_10m", "value": 7},
+                    {"operation": "limit", "name": "per_10m", "value": 0},
+                    {"operation": "limit", "name": "per_minute", "value": 1},
+                    {"operation": "limit", "name": "per_10m", "value": "2"},
+                    {"operation": "limit", "name": "per_10m"}, {"operation": "status", "more": 1},
+                    {"operation": "open"}, {}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                p.admin("visitors", bad)
+        self.assertEqual(p.config.visitor_limits, {"per_10m": 2, "welcomes_per_hour": 0})
+        # The stage itself is commissioning. No setting of the service changes it.
+        for change in ({"visitors": "off"}, {"visitors": "open"}, {"visitor_keys": [VISITOR]},
+                       {"visitor_review": "Another review."}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                p.admin("configure", change)
+        self.assertEqual(p.config.visitors, "open")
+        # An operating mode without live replies has no visitors, whatever was commissioned.
+        for mode in ("OFF", "PASSIVE", "SHADOW"):
+            view = p.operating_config(p.base, mode)
+            self.assertEqual((view.visitors, view.visitor_keys, view.visitor_review), ("off", (), ""))
+        self.assertEqual(p.base.visitors, "open")
+        # A limit an operator set stays valid when the stage is switched off later.
+        self.assertEqual(config(visitors="off", visitor_review="", visitor_limits={"per_10m": 2}).visitors, "off")
+
+    def test_a_station_without_a_stage_keeps_nothing_about_visitors(self):
+        now = 1_800_000_000
+        p = self.platform()
+        db, desk = p.db, p.pilot.visitors
+        ref = desk._ref(VISITOR)
+        with db:
+            desk.ledger.see(ref, now)
+            desk.ledger.welcome(ref, now)
+            desk.ledger.mark("new", now)
+            desk.ledger.record("token", ref, "request", now, "ACKNOWLEDGED", 460, 7, "reply")
+        desk.count({"seen": 3, "passed": 3, "limited": 0})
+        desk.pause(True)
+        # The same database, started again after the stage was switched off.
+        off = self.platform(db, visitors="off", visitor_review="")
+        self.assertIsNone(off.pilot.visitors)
+        for table in ("visitor_replies", "visitor_known", "visitor_welcomes", "visitor_marks"):
+            self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0, table)
+        self.assertIsNone(db.execute("SELECT 1 FROM settings WHERE key='visitor_ref_key'").fetchone())
+        # The day's numbers name nobody and stay for the operator.
+        self.assertEqual(dict(db.execute("SELECT name,n FROM visitor_counts").fetchall()), {"seen": 3, "passed": 3})
+        # Commissioned again later, the same person is somebody new, and the operator's pause still holds.
+        again = self.platform(db).pilot.visitors
+        self.assertNotEqual(again._ref(VISITOR), ref)
+        self.assertTrue(again.paused)
+        # A stage that answers nobody keeps nothing about anybody either.
+        with db:
+            again.ledger.see(again._ref(VISITOR), now)
+        for stage in ("count", "shadow"):
+            self.platform(db, visitors=stage, visitor_review="")
+            self.assertEqual(db.execute("SELECT count(*) FROM visitor_known").fetchone()[0], 0, stage)
+        # A station that never had a stage has no such tables.
+        never = self.platform(visitors="off", visitor_review="")
+        self.assertEqual(never.db.execute(
+            "SELECT count(*) FROM sqlite_master WHERE name LIKE 'visitor%'").fetchone()[0], 0)
+
+    def test_a_passive_mode_keeps_the_records_the_limits_are_counted_from_and_goes_on_expiring_them(self):
+        now = [1_800_000_000]
+        p = self.platform()
+        p.clock = p.governor.clock = lambda: now[0]
+        db, desk = p.db, p.pilot.visitors
+        ref, other = desk._ref(VISITOR), desk._ref(SECOND)
+        with db:
+            for who in (ref, other):
+                desk.ledger.see(who, now[0])
+                desk.ledger.welcome(who, now[0])
+            desk.ledger.mark("welcome", now[0])
+            desk.ledger.record("token", ref, "request", now[0], "ACKNOWLEDGED", 460, 7, "reply")
+        # The operator switches to a passive mode and back. Nobody is answered meanwhile, and
+        # the day's replies, the welcome marks and the hashes are as they were.
+        self.assertTrue(p.set_mode("PASSIVE"))
+        self.assertIsNone(p.pilot)
+        self.assertEqual(db.execute("SELECT count(*) FROM visitor_replies").fetchone()[0], 1)
+        # The operator's deletion of a person reaches a visitor's records without a desk.
+        p.admin("delete_user", {"public_key": SECOND})
+        self.assertEqual([row[0] for row in db.execute("SELECT ref FROM visitor_known")], [ref])
+        self.assertEqual([row[0] for row in db.execute("SELECT ref FROM visitor_welcomes")], [ref])
+        # Expiry goes on while no desk runs: a day for the replies, thirty for the welcome.
+        now[0] += 86401
+        p.tick()
+        self.assertEqual(db.execute("SELECT count(*) FROM visitor_replies").fetchone()[0], 0)
+        self.assertEqual(db.execute("SELECT count(*) FROM visitor_known").fetchone()[0], 0)
+        self.assertEqual(db.execute("SELECT count(*) FROM visitor_welcomes").fetchone()[0], 1)
+        self.assertTrue(p.set_mode("PILOT"))
+        back = p.pilot.visitors
+        self.addCleanup(back.shadow.db.close)
+        self.addCleanup(p.pilot.close)
+        self.assertEqual(back._ref(VISITOR), ref)
+        self.assertIsNotNone(back.ledger.welcomed(ref))
+        # With a desk, the same deletion goes through it.
+        p.admin("delete_user", {"public_key": VISITOR})
+        self.assertIsNone(back.ledger.welcomed(ref))
+
+    def test_the_command_line_reaches_the_same_switches(self):
+        from mesh_edge import cli
+
+        calls = []
+
+        def control(socket, operation, args=None):
+            calls.append((operation, args))
+            return {"ok": True}
+
+        with patch("mesh_edge.pilot.control", control), patch("builtins.print"):
+            for argv in (["visitors", "status"], ["visitors", "pause"], ["visitors", "resume"],
+                         ["visitors", "limit", "per_10m", "2"]):
+                cli.main(argv)
+            for argv in (["visitors", "limit"], ["visitors", "limit", "per_10m"], ["visitors", "status", "per_10m"],
+                         ["visitors", "pause", "per_10m", "2"], ["visitors", "open"], ["visitors"]):
+                with self.subTest(argv=argv), self.assertRaises(SystemExit), patch("sys.stderr"):
+                    cli.main(argv)
+        self.assertEqual(calls, [("visitors", {"operation": "status"}), ("visitors", {"operation": "pause"}),
+                                 ("visitors", {"operation": "resume"}),
+                                 ("visitors", {"operation": "limit", "name": "per_10m", "value": 2})])
+
+
+class Client(unittest.TestCase):
+    """The worker's connection: what it asks of the station and what it accepts from it."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.credential = Path(temporary.name) / "token"
+        self.credential.write_text("ba" * 32)
+        os.chmod(self.credential, 0o600)
+        self.connection = self.enterContext(patch.object(client.http.client, "HTTPConnection"))
+        self.conn = self.connection.return_value
+        self.hello = {"type": "connected", "public_key": HANDSET, "recipient_key": CONSOLE, "verified_channels": [],
+                      "linktest_live": "dm"}
+
+    def make(self, stage, keys=()):
+        return client.OpenHopPilot(self.credential, "Demo-Relay", CONSOLE, HANDSET, live_commands=True,
+                                   linktest_live="dm", visitors=stage, visitor_keys=keys)
+
+    def stream(self, pilot, *events):
+        wire = b"".join(("data: " + json.dumps(e)).encode() + b"\n\n" for e in events)
+        response = io.BytesIO(wire)
+        response.status = 200
+        response.getheader = lambda *args: "text/event-stream"
+        self.conn.getresponse.return_value = response
+        gen = pilot.events()
+        self.addCleanup(gen.close)
+        return gen
+
+    def frame(self, key=VISITOR, text="LLM PING", **changes):
+        request, reception = "9a" * 32, "9b" * 16
+        return dict(type="visitor", verified=True, recipient_key=CONSOLE, public_key=key, request_id=request,
+                    packet_id=request, reception_id=reception, text=text, received_at=time.time(),
+                    observation=dict(verified=True, source="sx1262_rx", request_id=request, packet_id=request,
+                                     reception_id=reception, public_key=key, route="relayed", hops=2,
+                                     path_hashes=["ab", "cd"], snr_db=-6.5, rssi_dbm=-101)) | changes
+
+    def test_the_stage_is_asked_for_and_must_be_the_one_answered(self):
+        for stage in ("count", "shadow", "named", "open"):
+            pilot = self.make(stage, (VISITOR,) if stage == "named" else ())
+            self.assertEqual(next(self.stream(pilot, self.hello | {"visitors": stage}))["visitors"], stage)
+            asked = self.conn.request.call_args.kwargs["headers"]["X-Edge-Visitors"]
+            # The named stage is asked for with a digest of its keys, so two ends with different lists agree on nothing.
+            self.assertEqual(asked, visitors.scope(stage, pilot.visitor_keys))
+            self.assertEqual(asked == stage, stage != "named")
+            self.assertEqual(pilot.visitors_negotiated, stage)
+        # A station that has not been given the stage says nothing, and then nobody new is answered.
+        pilot = self.make("open")
+        self.assertNotIn("visitors", next(self.stream(pilot, self.hello)))
+        self.assertIsNone(pilot.visitors_negotiated)
+        self.assertFalse(pilot.answers_visitor(VISITOR))
+        # A stage that was not asked for, or another one, ends the connection.
+        for stage, answer in (("off", "count"), ("shadow", "open"), ("count", "shadow"), ("open", True)):
+            pilot = self.make(stage)
+            with self.subTest(stage=stage, answer=answer), self.assertRaises(ValueError):
+                next(self.stream(pilot, self.hello | {"visitors": answer}))
+        self.assertNotIn("X-Edge-Visitors", self.conn.request.call_args_list[-4].kwargs["headers"])
+        for arguments in (dict(visitors="everyone"), dict(visitors="named"), dict(visitors="open", visitor_keys=[VISITOR]),
+                          dict(visitors="named", visitor_keys=[HANDSET]), dict(visitors="named", visitor_keys=[CONSOLE]),
+                          dict(visitors="named", visitor_keys=[VISITOR[:10]])):
+            with self.subTest(**arguments), self.assertRaises(ValueError):
+                client.OpenHopPilot(self.credential, "Demo-Relay", CONSOLE, HANDSET, live_commands=True,
+                                    linktest_live="dm", **arguments)
+        with self.assertRaises(ValueError):
+            client.OpenHopPilot(self.credential, "Demo-Relay", CONSOLE, HANDSET, visitors="count")
+
+    def test_an_acknowledgement_the_station_marks_as_a_visitors_is_kept_apart(self):
+        marked, plain = {"type": "ack", "tag": 77, "visitor": True}, {"type": "ack", "tag": 78}
+        for stage, keys in (("open", ()), ("named", (VISITOR,))):
+            gen = self.stream(self.make(stage, keys), self.hello | {"visitors": stage}, marked, plain,
+                              marked | {"visitor": "yes"}, marked | {"tag": -1}, {"type": "heartbeat"})
+            next(gen)
+            self.assertEqual([next(gen) for _ in range(3)],
+                             [{"type": "visitor_ack", "tag": 77}, {"type": "ack", "tag": 78}, {"type": "ack", "tag": 77}])
+        # Where nobody is answered there is no such acknowledgement, and the mark means nothing.
+        for stage in ("off", "count", "shadow"):
+            hello = self.hello | ({"visitors": stage} if stage != "off" else {})
+            gen = self.stream(self.make(stage), hello, marked)
+            next(gen)
+            self.assertEqual(next(gen), {"type": "ack", "tag": 77})
+        # The two ends name the same thing at connect, and their two copies of it agree.
+        for stage, keys in (("count", []), ("open", []), ("named", [VISITOR]), ("named", [SECOND, VISITOR])):
+            self.assertEqual(visitors.scope(stage, keys), visitor_events.scope(stage, keys))
+            self.assertEqual(visitors.scope(stage, keys), visitors.scope(stage, list(reversed(keys))))
+        self.assertNotEqual(visitors.scope("named", [VISITOR]), visitors.scope("named", [SECOND]))
+
+    def test_a_visitors_message_keeps_only_checked_fields(self):
+        pilot = self.make("open")
+        gen = self.stream(pilot, self.hello | {"visitors": "open"}, self.frame(extra="x", follow_ups=2),
+                          self.frame(text="LLM ASK", question="can you hear me?"), self.frame(text="REG"),
+                          self.frame(text="HELP", observation=None, reception_id=None),
+                          self.frame(observation=None), {"type": "visitors", "seen": 2, "passed": 1, "limited": 0})
+        next(gen)
+        event = next(gen)
+        self.assertEqual(event["public_key"], VISITOR)
+        self.assertEqual(event["follow_ups"], 2)
+        self.assertEqual(event["observation"]["path_hashes"], ["ab", "cd"])
+        self.assertNotIn("extra", event)
+        self.assertNotIn("shadow", event)
+        self.assertEqual(next(gen)["question"], "can you hear me?")
+        self.assertEqual(next(gen)["text"], "REG")
+        self.assertNotIn("observation", next(gen))
+        # A link test without its reception cannot be answered and is not passed on.
+        self.assertEqual(next(gen), {"type": "heartbeat"})
+        self.assertEqual(next(gen), {"type": "visitors", "seen": 2, "passed": 1, "limited": 0})
+
+    def test_frames_that_do_not_fit_the_stage_end_the_connection(self):
+        bad = [
+            ("open", (), self.frame(HANDSET)), ("open", (), self.frame(CONSOLE)),
+            ("open", (), self.frame(VISITOR[:20])), ("open", (), self.frame(verified=False)),
+            ("open", (), self.frame(recipient_key=OTHER)), ("open", (), self.frame(request_id="9a")),
+            ("open", (), self.frame(text="ANYTHING")), ("open", (), self.frame(text="hello there")),
+            ("open", (), self.frame(received_at="now")),
+            ("open", (), self.frame(text="LLM ASK")), ("open", (), self.frame(text="LLM ASK", question="x" * 81)),
+            ("open", (), self.frame(question="can you hear me?")),
+            # Whether a message may be answered follows from the stage, never from the frame.
+            ("open", (), self.frame(shadow=True)), ("shadow", (), self.frame()),
+            ("shadow", (), self.frame(shadow=True, follow_ups=2)),
+            ("named", (VISITOR,), self.frame(SECOND)), ("named", (VISITOR,), self.frame(shadow=True)),
+            ("open", (), self.frame(follow_ups=3)), ("open", (), self.frame(follow_ups=True)),
+            ("count", (), self.frame()), ("count", (), self.frame(shadow=True)),
+            ("open", (), {"type": "visitors", "seen": -1}), ("open", (), {"type": "visitors", "seen": 1.5}),
+            ("open", (), {"type": "visitors", "seen": 1, "key": VISITOR}),
+        ]
+        for stage, keys, frame in bad:
+            pilot = self.make(stage, keys)
+            gen = self.stream(pilot, self.hello | {"visitors": stage}, frame)
+            next(gen)
+            with self.subTest(stage=stage, frame=frame), self.assertRaises(ValueError):
+                next(gen)
+        # Before the stage was agreed, and without it, such frames are foreign.
+        for frame in (self.frame(), {"type": "visitors", "seen": 1}):
+            gen = self.stream(self.make("open"), self.hello, frame)
+            next(gen)
+            with self.assertRaises(ValueError):
+                next(gen)
+        # In the named stage a listed key may be answered and any other is shadow only.
+        pilot = self.make("named", (VISITOR,))
+        gen = self.stream(pilot, self.hello | {"visitors": "named"}, self.frame(), self.frame(SECOND, shadow=True))
+        next(gen)
+        self.assertNotIn("shadow", next(gen))
+        self.assertIs(next(gen)["shadow"], True)
+        self.assertTrue(pilot.answers_visitor(VISITOR))
+        self.assertFalse(pilot.answers_visitor(SECOND))
+
+    def test_a_reply_is_addressed_to_the_visitors_own_key_and_marked(self):
+        pilot = self.make("open")
+        next(self.stream(pilot, self.hello | {"visitors": "open"}))
+        self.enterContext(patch.object(client, "_resources_ok", return_value=True))
+        request = "9a" * 32
+
+        def quoted(key):
+            return dict(sent=False, quote_token="abc", is_flood=False, sender_public_key=CONSOLE,
+                        recipient_public_key=key, expected_ack=321, queue_clear=True, estimated_ms=460,
+                        local_tx_pct=2.5, observed_at=time.time())
+
+        with patch.object(pilot, "_post", side_effect=[quoted(VISITOR), quoted(VISITOR) | {"sent": True}]) as post:
+            quote = pilot.quote(VISITOR, "x" * 150, 12, request_id=request, visitor=True)
+            self.assertEqual(pilot.send_directed(VISITOR, "x" * 150, 12, quote, request_id=request, visitor=True),
+                             {"sent": True, "is_flood": False, "expected_ack": 321})
+        body = post.call_args_list[0].args[0]
+        self.assertEqual((body["visitor"], body["pub_key"], body["request_id"], body["operation"]),
+                         (True, VISITOR, request, "quote"))
+        self.assertNotIn("linktest", body)
+        # The approved handset's replies carry no such mark, before and after.
+        with patch.object(pilot, "_post", return_value=quoted(HANDSET)) as post:
+            pilot.quote(HANDSET, "hello", 12, request_id=request)
+        self.assertNotIn("visitor", post.call_args.args[0])
+        with patch.object(pilot, "_post") as post:
+            for arguments in ((HANDSET, "hello"), (CONSOLE, "hello"), (VISITOR, "x" * 151), (VISITOR, "two\nlines")):
+                with self.subTest(arguments=arguments), self.assertRaises(ValueError):
+                    pilot.quote(*arguments, 12, request_id=request, visitor=True)
+            # Without the mark a visitor's key is refused, as any key but the approved one always was.
+            with self.assertRaises(ValueError):
+                pilot.quote(VISITOR, "hello", 12, request_id=request)
+            with self.assertRaises(ValueError):
+                pilot.quote(VISITOR, "hello", 12, request_id=request, visitor=True, linktest=True)
+            post.assert_not_called()
+        # A quote the station addressed to somebody else is not used.
+        with patch.object(pilot, "_post", return_value=quoted(SECOND)), self.assertRaises(ValueError):
+            pilot.quote(VISITOR, "hello", 12, request_id=request, visitor=True)
+        # In the stages that answer nobody new, no reply to a visitor leaves the worker.
+        for stage, keys in (("count", ()), ("shadow", ()), ("named", (SECOND,))):
+            other = self.make(stage, keys)
+            next(self.stream(other, self.hello | {"visitors": stage}))
+            with patch.object(other, "_post") as post, self.assertRaises(ValueError):
+                other.quote(VISITOR, "hello", 12, request_id=request, visitor=True)
+            post.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,36 @@
+--- a/sx1262_wrapper.py
++++ b/sx1262_wrapper.py
+@@ -34,6 +34,15 @@
+ 
+ def _trace(message: str) -> None:
+     logger.trace(message)
++
++
++class _ReceivedFrame(bytes):
++    """Keep readings from this exact hardware receive interrupt with the frame."""
++
++    def __new__(cls, data, rssi=None, snr=None):
++        frame = super().__new__(cls, data)
++        frame.edge_rx_metrics = (rssi, snr)
++        return frame
+ 
+ 
+ class SX1262Radio(LoRaRadio):
+@@ -554,7 +563,7 @@
+                     payloadLengthRx, rxStartBufferPointer = self.lora.getRxBufferStatus()
+                     if payloadLengthRx > 0:
+                         buffer = self.lora.readBuffer(rxStartBufferPointer, payloadLengthRx)
+-                        callback_packet_data = bytes(buffer)
++                        callback_packet_data = _ReceivedFrame(buffer)
+                         _trace(
+                             f"[RX] Drained pending RX packet before TX/CAD: "
+                             f"{callback_packet_data.hex()[:32]}... "
+@@ -718,7 +727,7 @@
+                                         buffer = self.lora.readBuffer(
+                                             rxStartBufferPointer, payloadLengthRx
+                                         )
+-                                        callback_packet_data = bytes(buffer)
++                                        callback_packet_data = _ReceivedFrame(buffer, packet_rssi_dbm, snr_db)
+                                         if logger.isEnabledFor(TRACE_LEVEL):
+                                             _trace(
+                                                 f"[RX] Packet data: "

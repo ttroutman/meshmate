@@ -1,0 +1,32 @@
+[Unit]
+Description=Read-only openHop RF metadata exporter for MeshDiag
+
+[Service]
+User=g3radio
+Group=radxa
+WorkingDirectory=/opt/mesh-edge
+EnvironmentFile=-/etc/mesh-edge/archive-environment
+ExecStart=/usr/bin/python3 -m mesh_edge.archive_export
+RuntimeDirectory=mesh-edge-archive
+RuntimeDirectoryMode=0750
+UMask=0027
+Nice=15
+CPUWeight=15
+IOWeight=15
+MemoryMax=48M
+TasksMax=4
+PrivateNetwork=true
+PrivateDevices=true
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+InaccessiblePaths=-/etc/openhop_repeater
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

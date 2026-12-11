@@ -1,0 +1,37 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Run offline tests
+        run: python -m unittest discover -s tests -q
+      - name: Check deployment scripts
+        run: |
+          for script in deploy/live/*.sh; do bash -n "$script"; done
+      - name: Install package and exercise both entry points outside the checkout
+        run: |
+          python -m pip install .
+          cd "$RUNNER_TEMP"
+          meshmate replay "$GITHUB_WORKSPACE/fixtures/station.jsonl" --skill wywo
+          mesh-edge linktest-replay "$GITHUB_WORKSPACE/fixtures/linktest.jsonl" --config "$GITHUB_WORKSPACE/deploy/linktest.json"
+          python -c 'from mesh_edge.topic_shadow import _load; assert _load()["labels"]'

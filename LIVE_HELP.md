@@ -1,0 +1,55 @@
+# Using MeshMate by DM
+
+In the MeshCore app, open the companion contact named by the operator. The repeater and the companion can have different names and keys on the same board. Send `HELP` in a direct message to the companion to see what you can use. Commands ignore case. Send one line at a time and wait for a reply.
+
+## Sign up for community WYWO
+
+While You Were Out (WYWO) stores new public mentions the station hears while you are away. The operator must enable this service for your contact.
+
+1. Give your handset a unique display name. Advertise your contact so the station can recognize your key and learn a route back.
+2. DM `REG`. Check the proposed channels, collection rule and expiry. The station needs an acknowledgement from your handset for this prompt.
+3. If you agree, send `YES` within ten minutes. Wait for confirmation before expecting new mentions. If there is no active offer, send `REG` again.
+4. DM `?` to read the first saved item. Send `M` for the next page of a long post or the next item. An unacknowledged page can appear again.
+
+A public message must start with a single explicit mention. For a handset called Avery, a qualifying post on a watched public channel might read `@[Avery] Meet at the north gate.` If your terms require a marker, the sender should use `@[Avery] !hold Meet at the north gate.` A sender can add `!nohold` to exclude a post.
+
+Ordinary conversation, ambiguous names and posts from before registration are excluded. If you rename the handset, advertise again and repeat registration with the same key. A different key cannot take over an existing inbox. The station may miss packets, and anyone who can post to a public channel can type a display name. Treat sender labels as unverified.
+
+## Manage an inbox
+
+| Send | Effect |
+| --- | --- |
+| `HELP WYWO` | Get the short inbox guide. |
+| `WYWO CHANNELS` | List your watches. Use a page number if the reply offers more. |
+| `WYWO ADD #trail` | Add a public channel installed on the station. Include the hashtag. |
+| `WYWO DEL #trail` | Stop watching that channel. Previously saved items remain readable. |
+| `PAUSE` and `RESUME` | Stop and restart collection. Posts from the gap are skipped. |
+| `CLEAR` | Remove held posts while keeping your registration and watches. |
+| `LEAVE` | Delete your registration, subscriptions and inbox. See [other data affected](PRIVACY.md). |
+
+Every inbox has room for 20 posts. When full, it skips additional posts until space opens. Expiry is set by the station, with a 72-hour maximum. Community access supports up to 64 subscribers. Your registration stays active after the messages expire.
+
+## Other visitor services
+
+- `TOUR` asks for an introduction. A new message cancels remaining tour pages.
+- `PING` or `can you hear me?` checks the signal of your incoming message.
+- `PATH` asks which route information reached the station.
+- `MESH` asks how much activity the station has heard locally.
+
+The default limits are three replies per visitor per ten minutes and ten per day. All visitors share six replies per ten minutes and 60 per day. Welcome pages count against the shared pool. The station can stay silent if it lacks a route, has no airtime left, is busy or has reached a limit. Wait before retrying, including if you did not receive confirmation of `LEAVE`.
+
+## Approved handset
+
+The approved handset has a separate set of permissions and reply limits. Some functions require additional station configuration or personal consent.
+
+| Send | Effect |
+| --- | --- |
+| `WYWO MENTIONS` | Switch to mentions immediately. Use `CLEAR` separately to erase previously saved posts. |
+| `WYWO ALL`, then `YES` after the terms | Opt into saving ordinary public posts on your own watches. This mode is unavailable to community subscribers. |
+| `WYWO TEST`, then `?` | Try a local practice mention when enabled and the inbox is empty. |
+| `LINK`, `LINK PATH`, `LINK ADVICE` | Check how the request arrived and get advice based on available evidence. |
+| `LINK ON`, then `YES` after the terms | Opt into LinkIQ history. `LINK HIST` reads it. `LINK OFF` stops and deletes it. |
+| `MULTI`, `HEALTH` | Inspect repeated receptions or station health. |
+| `CHAT ON`, `CHAT`, `CHAT OFF` | Start, check or end a private conversation with the local model. |
+
+For more detail, see [signal interpretation and chat](LINKTEST.md), [retention and deletion](PRIVACY.md) and [operator controls](DEPLOYMENT.md).

@@ -1,0 +1,730 @@
+"""RF-silent integration checks against the patched, staged openHop packages."""
+
+import asyncio
+import hmac
+import time
+from functools import partial
+from importlib.util import find_spec
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+if __name__ != "__main__" and (
+        not find_spec("repeater") or not find_spec("repeater.directed_reply")):
+    raise unittest.SkipTest("requires staged openHop repeater with directed-reply patch")
+
+from openhop_core.companion.models import Contact
+from openhop_core.node.dispatcher import Dispatcher
+from openhop_core.protocol import LocalIdentity, Packet, PacketBuilder
+from openhop_core.protocol.constants import ROUTE_TYPE_DIRECT
+
+from repeater.companion.bridge import RepeaterCompanionBridge
+from repeater.directed_reply import DirectedReplies
+from repeater.web.pilot_requests import RequestGrants
+from repeater.engine import RepeaterHandler
+from repeater.identity_manager import IdentityManager
+from repeater.packet_router import PacketRouter
+
+
+class MemoryRadio:
+    def __init__(self):
+        self.wires = []
+        self.reply = {}
+        self._initialized = True
+        self._tx_lock = asyncio.Lock()
+        self.spreading_factor, self.bandwidth, self.coding_rate, self.preamble_length = (
+            7, 125000, 5, 8)
+
+    async def send(self, data):
+        self.wires.append(data)
+        return self.reply
+
+    def set_rx_callback(self, callback):
+        pass
+
+
+class DirectedTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.radio = MemoryRadio()
+        dispatcher = Dispatcher(self.radio)
+        self.config = {"radio": {"spreading_factor": 7, "bandwidth": 125000,
+                                 "coding_rate": 5, "preamble_length": 8},
+                       "delays": {"direct_tx_delay_factor": 0}}
+        with patch.object(RepeaterHandler, "_start_background_tasks"), patch(
+                "repeater.engine.StorageCollector", return_value=None):
+            self.engine = RepeaterHandler(self.config, dispatcher, 9)
+        self.daemon = SimpleNamespace(repeater_handler=self.engine, dispatcher=dispatcher,
+                                      config=self.config, local_hash=9, text_helper=None, identity_manager=IdentityManager(self.config),
+                                      _stop_requested=False, _shutdown_started=False)
+        self.daemon.router = PacketRouter(self.daemon)
+        identity = LocalIdentity(bytes(range(32)))
+        self.sender = identity.get_public_key()
+        self.peer = LocalIdentity(bytes(range(32, 64))).get_public_key()
+        self.bridge = RepeaterCompanionBridge(
+            identity, partial(self.daemon.router.inject_packet, origin_hash=f"0x{self.sender[0]:02x}"))
+        self.daemon.companion_bridges = {self.sender[0]: self.bridge}
+        self.daemon.identity_manager.register_identity("console", identity, {}, "companion")
+        await self.daemon.router.start()
+        self.addAsyncCleanup(self.daemon.router.stop)
+        self.dispatcher_task = asyncio.create_task(dispatcher.run_forever())
+        await asyncio.sleep(0)
+        self.addAsyncCleanup(dispatcher.stop)
+        self.assertFalse(self.bridge.is_running)
+        self.bridge.contacts.add(Contact(public_key=self.peer, out_path_len=0))
+        self.worker = DirectedReplies()
+
+    async def request(self, operation, *, request_bound=False, **kwargs):
+        body = dict(operation=operation, timestamp=1900000000, text="help reply", companion_name="console")
+        body.update(kwargs)
+        return await self.worker.process(self.daemon, self.bridge, body, self.sender, self.peer, request_bound=request_bound)
+
+    async def settled(self):
+        """The repeater has finished with the last transmission: nothing queued or in flight."""
+        router = self.daemon.router
+        for _ in range(600):
+            if (router.queue.empty() and not router._in_flight and not router._inject_lock.locked()
+                    and not self.engine._tx_lock.locked()):
+                return
+            await asyncio.sleep(0.005)
+        self.fail("the router did not finish the last transmission")
+
+    def set_route(self, length, path):
+        self.bridge.contacts.update(Contact(public_key=self.peer, out_path_len=length, out_path=path))
+
+    async def test_bot_channel_grant_send_one_decryptable_addressed_datagram(self):
+        from repeater.web.bot_reply import BotReplies
+        from repeater.web.bot_events import BOT_KEY, BotIngress
+        from openhop_core.protocol.crypto import CryptoUtils
+        from repeater.web.pilot_events import _sessions
+
+        sub = SimpleNamespace(name="console", bridge=self.bridge, overflow=asyncio.Event())
+        sub.bot = BotIngress(sub, "#bot", [])
+        worker = BotReplies()
+        req = "ac"*32
+        key = id(self.bridge), self.peer.hex()
+        body = dict(companion_name="console", request_id=req, operation="quote",
+                    text="@[Joe] Online.", timestamp=1900000000)
+        async def call(**changes):
+            return await worker.process(self.daemon, self.bridge, body | changes, self.sender, self.peer)
+        def offer():
+            sub.bot.grants[req] = ("@[Joe] ", time.monotonic()+30)
+
+        with patch.dict(_sessions,{key:sub}):
+            self.assertFalse((await call())["sent"])
+            offer()
+            self.assertNotIn("quote_token", await call(text="@[Other] Online."))
+            offer()
+            self.assertNotIn("quote_token", await call(channel="#other"))
+            q = await call()
+            self.assertEqual((q["sent"],q["is_flood"],q["channel"]), (False,True,"#bot"))
+            self.assertFalse(self.radio.wires)
+            sent = await call(operation="send",quote_token=q["quote_token"])
+            self.assertTrue(sent["sent"],sent)
+            self.assertFalse((await call(operation="send",quote_token=q["quote_token"]))["sent"])
+            self.assertNotIn("quote_token",await call())
+        self.assertEqual(len(self.radio.wires),1)
+        pkt = Packet()
+        pkt.read_from(self.radio.wires[0])
+        self.assertEqual(pkt.get_route_type(),1)
+        self.assertEqual(pkt.get_payload_type(),5)
+        self.assertEqual(pkt.get_path_hash_count(),0)
+        text = CryptoUtils.mac_then_decrypt(BOT_KEY, BOT_KEY.ljust(32,b"\0"),bytes(pkt.payload[1:]))
+        self.assertEqual(text[5:].rstrip(b"\0"),b"console: @[Joe] Online.")
+
+    async def test_bot_channel_unconfirmed_send_has_no_retry_or_flood_to_other_slots(self):
+        from repeater.web.bot_reply import BotReplies
+        worker = BotReplies()
+        req = "ff"*32
+        args = dict(operation="quote", companion_name="console", timestamp=1800000000,
+                    request_id=req, text="@[Sam] Online.")
+        grants = SimpleNamespace(claim_channel=lambda rid, text: time.monotonic()+20)
+        with patch("repeater.web.bot_reply.bot_channel_grants", return_value=grants):
+            q = await worker.process(self.daemon,self.bridge,args,self.sender,self.peer)
+            self.radio.reply = None
+            result = await worker.process(self.daemon,self.bridge,args | {
+                "operation":"send","quote_token":q["quote_token"]},self.sender,self.peer)
+            self.assertFalse(result["sent"], result)
+            self.assertEqual(len(self.radio.wires),1)
+
+    async def test_manual_discovery_one_signed_zero_hop_and_no_retry(self):
+        from repeater.web.manual_advert import ManualAdvert
+        from openhop_core.protocol.constants import ADVERT_FLAG_HAS_LOCATION, PAYLOAD_TYPE_ADVERT
+        self.daemon.advert_helper = None
+        worker = ManualAdvert()
+        args = self.daemon, self.bridge, "console", self.sender
+        key = "a5" * 32
+        self.assertNotIn("quote_token", await worker.process(*args, "quote"))
+        quote = await worker.process(*args, "quote", signing_key=key)
+        self.assertFalse(quote["sent"])
+        self.assertFalse(self.radio.wires)
+        self.assertGreater(quote["estimated_ms"], 0)
+        token = quote["quote_token"]
+        now = int(time.time() * 1000)
+        def signed(station=self.sender.hex(), q=token, reservation="25"*16, deadline=now+4500, secret=key):
+            statement = f"mesh-edge/advert/v1|{station}|{q}|{reservation}|{deadline}"
+            return {"statement": statement,
+                    "signature": hmac.digest(bytes.fromhex(secret), statement.encode(), "sha256").hex()}
+
+        for invalid in (None, {}, signed(secret="0b"*32), signed(station=self.peer.hex()), signed(q="a1"*16),
+                        signed(reservation=token), signed(deadline=now-10), signed(deadline=now+60000)):
+            self.assertFalse((await worker.process(*args, "send", token, signing_key=key, proof=invalid))["sent"])
+        self.assertFalse(self.radio.wires)
+        valid = signed()
+        self.assertTrue((await worker.process(*args, "send", token, signing_key=key, proof=valid))["sent"])
+        self.assertFalse((await worker.process(*args, "send", token, signing_key=key, proof=valid))["sent"])
+        self.assertEqual(len(self.radio.wires), 1)
+        pkt = Packet()
+        pkt.read_from(self.radio.wires[0])
+        self.assertEqual(pkt.get_payload_type(), PAYLOAD_TYPE_ADVERT)
+        self.assertEqual(pkt.get_route_type(), ROUTE_TYPE_DIRECT)
+        self.assertEqual(pkt.get_path_hash_count(), 0)
+        payload = bytes(pkt.payload)
+        self.assertEqual(payload[:32], self.sender)
+        self.assertFalse(payload[100] & ADVERT_FLAG_HAS_LOCATION)
+        self.assertTrue(self.bridge._identity.verify(payload[:36] + payload[100:], payload[36:100]))
+        self.radio._initialized = False
+        self.assertNotIn("quote_token", await worker.process(*args, "quote", signing_key=key))
+        self.assertEqual(len(self.radio.wires), 1)
+
+    async def test_precomputed_ack_already_registered_at_single_direct_send(self):
+        quote = await self.request("quote")
+        self.assertFalse(quote["sent"])
+        self.assertEqual(self.radio.wires, [])
+        self.assertEqual(quote["route_hops"], 0)
+        observed = []
+        async def send_with_fast_ack(data):
+            self.radio.wires.append(data)
+            observed.append(await self.bridge._try_confirm_send(quote["expected_ack"]))
+            return {}
+        self.radio.send = send_with_fast_ack
+        answer = await self.request("send", quote_token=quote["quote_token"])
+        self.assertTrue(answer["sent"], answer)
+        self.assertEqual(observed, [True])
+        self.assertEqual(len(self.radio.wires), 1)
+        pkt = Packet()
+        pkt.read_from(self.radio.wires[0])
+        self.assertEqual(pkt.get_route_type(), ROUTE_TYPE_DIRECT)
+        self.assertEqual(quote["encoded_bytes"], len(self.radio.wires[0]))
+        self.assertEqual(quote["estimated_ms"], self.engine.airtime_mgr.calculate_airtime(
+            len(self.radio.wires[0])))
+        self.assertFalse((await self.request("send", quote_token=quote["quote_token"]))["sent"])
+        self.assertEqual(len(self.radio.wires), 1)
+
+    async def test_unregistered_or_replaced_bridge_is_refused(self):
+        self.daemon.companion_bridges.clear()
+        self.assertNotIn("quote_token", await self.request("quote"))
+        self.daemon.companion_bridges[self.sender[0]] = self.bridge
+        quote = await self.request("quote")
+        replacement = RepeaterCompanionBridge(self.bridge._identity, self.bridge._packet_injector)
+        replacement.contacts.add(Contact(public_key=self.peer, out_path_len=0))
+        self.daemon.companion_bridges[self.sender[0]] = replacement
+        original = self.bridge
+        self.bridge = replacement
+        self.assertEqual((await self.request("send", quote_token=quote["quote_token"]))["reason"], "quote changed")
+        self.bridge = original
+        self.assertNotIn("quote_token", await self.request("quote"))
+        self.assertFalse(self.radio.wires)
+
+    async def test_wrong_bound_injector_and_full_name_are_refused(self):
+        self.assertNotIn("quote_token", await self.request("quote", companion_name="other"))
+        self.bridge._packet_injector = partial(self.daemon.router.inject_packet, origin_hash="0xFF")
+        self.assertNotIn("quote_token", await self.request("quote"))
+        self.assertFalse(self.radio.wires)
+
+    async def test_detached_before_dispatch_and_dispatcher_shutdown(self):
+        quote = await self.request("quote")
+        schedule = self.engine.schedule_retransmit
+        async def detach(*args, **kwargs):
+            self.daemon.companion_bridges.clear()
+            return await schedule(*args, **kwargs)
+        with patch.object(self.engine, "schedule_retransmit", detach):
+            self.assertFalse((await self.request("send", quote_token=quote["quote_token"]))["sent"])
+        self.daemon.companion_bridges[self.sender[0]] = self.bridge
+        await self.daemon.dispatcher.stop()
+        self.assertNotIn("quote_token", await self.request("quote"))
+        self.assertFalse(self.radio.wires)
+
+    async def test_unknown_route_never_constructs_packet(self):
+        self.set_route(-1, b"")
+        with patch.object(PacketBuilder, "create_text_message", side_effect=AssertionError):
+            quote = await self.request("quote")
+        self.assertEqual(quote["reason"], "unknown route")
+        self.assertFalse(self.radio.wires)
+
+    async def test_missing_or_inconsistent_route_suppressed(self):
+        self.set_route(2, b"\x10")
+        self.assertIn("route", (await self.request("quote"))["reason"])
+        self.assertFalse(self.radio.wires)
+
+    async def test_route_changed_before_send(self):
+        self.set_route(0x41, b"\x10\x20")
+        quote = await self.request("quote")
+        self.assertEqual(quote["route_hops"], 1)
+        self.set_route(0x41, b"\x30\x40")
+        answer = await self.request("send", quote_token=quote["quote_token"])
+        self.assertEqual(answer["reason"], "quote changed")
+        self.assertFalse(self.radio.wires)
+
+    async def test_route_lost_during_tx_jitter(self):
+        quote = await self.request("quote")
+        schedule = self.engine.schedule_retransmit
+        async def invalidate(*args, **kwargs):
+            self.set_route(-1, b"")
+            return await schedule(*args, **kwargs)
+        with patch.object(self.engine, "schedule_retransmit", invalidate):
+            self.assertFalse((await self.request("send", quote_token=quote["quote_token"]))["sent"])
+        self.assertFalse(self.radio.wires)
+
+    async def test_no_local_tx_retry_after_driver_failure(self):
+        self.radio.reply = None
+        quote = await self.request("quote")
+        self.assertFalse((await self.request("send", quote_token=quote["quote_token"]))["sent"])
+        self.assertEqual(len(self.radio.wires), 1)
+
+    async def test_flood_builder_output_suppressed(self):
+        original = PacketBuilder.create_text_message
+        def corrupt(**kwargs):
+            kwargs["message_type"] = "flood"
+            return original(**kwargs)
+        with patch.object(PacketBuilder, "create_text_message", side_effect=corrupt):
+            self.assertFalse((await self.request("quote"))["sent"])
+            self.assertIsNone(self.worker.quote)
+        self.assertFalse(self.radio.wires)
+
+    async def test_changed_send_content_and_expired_quote(self):
+        quote = await self.request("quote")
+        self.assertFalse((await self.request("send", text="other", quote_token=quote["quote_token"]))["sent"])
+        quote = await self.request("quote")
+        self.worker.quote.deadline = 0
+        self.assertFalse((await self.request("send", quote_token=quote["quote_token"]))["sent"])
+        self.assertFalse(self.radio.wires)
+
+    async def test_single_variable_reply_per_authenticated_request(self):
+        request_id = "cd"*32
+        grants = RequestGrants()
+        kwargs = dict(request_id=request_id, request_bound=True, text="Passive local RX sample.")
+        with patch("repeater.web.pilot_events.request_grants", return_value=grants):
+            missing = await self.request("quote", **kwargs)
+            self.assertNotIn("quote_token", missing)
+            self.assertTrue(grants.offer(request_id))
+            quote = await self.request("quote", **kwargs)
+            self.assertIn("quote_token", quote)
+            self.assertNotIn("quote_token", await self.request("quote", **kwargs))
+            self.assertTrue((await self.request("send", quote_token=quote["quote_token"], **kwargs))["sent"])
+            self.assertFalse((await self.request("send", quote_token=quote["quote_token"], **kwargs))["sent"])
+            self.assertNotIn("quote_token", await self.request("quote", **kwargs))
+        self.assertEqual(len(self.radio.wires), 1)
+
+    async def test_follow_up_replies_exist_only_for_an_accepted_message_and_each_is_sent_once(self):
+        from repeater.web.pilot_requests import FOLLOW_UPS, follow_up_id
+        origin, grants = "c1"*32, RequestGrants()
+        ids = [follow_up_id(origin, n) for n in range(1, FOLLOW_UPS + 2)]
+        with patch("repeater.web.pilot_events.request_grants", return_value=grants):
+            # Nothing was received, so nothing may follow it.
+            self.assertEqual(grants.offer_follow_ups(origin), 0)
+            self.assertNotIn("quote_token", await self.request("quote", request_id=ids[0], request_bound=True))
+            self.assertTrue(grants.offer(origin))
+            self.assertEqual(grants.offer_follow_ups(origin), FOLLOW_UPS)
+            for number, request_id in enumerate((origin, *ids[:FOLLOW_UPS])):
+                # Each message has its own text, as the pages of a tour have.
+                kwargs = dict(request_id=request_id, request_bound=True, text=f"message {number}")
+                quote = await self.request("quote", **kwargs)
+                self.assertIn("quote_token", quote, request_id)
+                self.assertTrue((await self.request("send", quote_token=quote["quote_token"], **kwargs))["sent"])
+                await self.settled()
+                self.assertEqual((await self.request("quote", **kwargs))["reason"],
+                                 "authenticated command consumed or expired")
+            # One message, five transmissions, and no sixth.
+            self.assertNotIn("quote_token", await self.request("quote", request_id=ids[FOLLOW_UPS], request_bound=True))
+        self.assertEqual(len(self.radio.wires), 1 + FOLLOW_UPS)
+
+    async def test_follow_up_reply_needs_half_the_transmit_budget_free_and_an_ordinary_reply_does_not(self):
+        from repeater import directed_reply
+        from repeater.web.pilot_requests import follow_up_id
+        origin, other, grants = "c2"*32, "c3"*32, RequestGrants()
+        manager = self.engine.airtime_mgr
+        limit = manager.get_stats()["max_airtime_ms"]
+        self.assertEqual(directed_reply.FOLLOW_UP_SHARE, 0.5)
+        self.assertTrue(grants.offer(origin) and grants.offer_follow_ups(origin) == 4)
+        # Two texts of one length, so both cost the same time on air.
+        first, second = (dict(request_id=follow_up_id(origin, n), request_bound=True, text=f"follow-up {n}")
+                         for n in (1, 2))
+        with patch("repeater.web.pilot_events.request_grants", return_value=grants):
+            quote = await self.request("quote", **first)
+            cost = quote["estimated_ms"]
+            self.assertTrue((await self.request("send", quote_token=quote["quote_token"], **first))["sent"])
+            await self.settled()
+            # The repeater has now used all but one message's worth of half its minute, less 1 ms.
+            used = manager.get_stats()["current_airtime_ms"]
+            manager.record_tx(limit * 0.5 - used - cost + 1)
+            refused = await self.request("quote", **second)
+            self.assertEqual((refused.get("reason"), "quote_token" in refused), ("airtime budget", False))
+            # It was refused before it was taken: the same follow-up can be asked for again.
+            self.assertTrue(grants.available(second["request_id"]))
+            self.assertEqual(len(self.radio.wires), 1)
+            # A reply to a person's own message may still use the rest of the minute.
+            self.assertTrue(grants.offer(other))
+            ordinary = dict(request_id=other, request_bound=True, text="an ordinary reply")
+            quote = await self.request("quote", **ordinary)
+            self.assertIn("quote_token", quote)
+            self.assertTrue((await self.request("send", quote_token=quote["quote_token"], **ordinary))["sent"])
+            await self.settled()
+            self.assertEqual((await self.request("quote", **second))["reason"], "airtime budget")
+            # The minute moves on. With 1 ms to spare under half the budget, the follow-up goes out.
+            manager.tx_history.clear()
+            manager.record_tx(limit * 0.5 - cost - 1)
+            quote = await self.request("quote", **second)
+            self.assertIn("quote_token", quote)
+            self.assertTrue((await self.request("send", quote_token=quote["quote_token"], **second))["sent"])
+        self.assertEqual(len(self.radio.wires), 3)
+
+    async def test_a_new_message_withdraws_follow_ups_and_keeps_its_own_reply(self):
+        from repeater.web.pilot_requests import follow_up_id
+        origin, newer, grants = "c4"*32, "c5"*32, RequestGrants()
+        self.assertTrue(grants.offer(origin) and grants.offer_follow_ups(origin) == 4)
+        self.assertTrue(grants.offer(newer))
+        grants.drop_follow_ups()                      # what the plugin does on every message from the person
+        with patch("repeater.web.pilot_events.request_grants", return_value=grants):
+            for n in (1, 2, 3, 4):
+                self.assertNotIn("quote_token", await self.request(
+                    "quote", request_id=follow_up_id(origin, n), request_bound=True))
+            for request_id in (origin, newer):
+                self.assertIn("quote_token", await self.request("quote", request_id=request_id, request_bound=True))
+        self.assertFalse(self.radio.wires)
+
+    # ------------------------------------------------------------------ people the station has not approved
+
+    def visitors(self, *numbers):
+        """Other people the companion holds as contacts, each with a table of reply opportunities."""
+        keys = [LocalIdentity(bytes([number]) + bytes(range(31))).get_public_key() for number in numbers]
+        for key in keys:
+            self.bridge.contacts.add(Contact(public_key=key, out_path_len=0))
+        table = {key.hex(): RequestGrants() for key in keys}
+        approved = RequestGrants()
+        # As the plugin answers: a visitor's opportunities by the key a reply is addressed to,
+        # and the approved handset's for the approved key alone.
+        for name, fn in (("visitor_grants", lambda bridge, key: table.get(key)),
+                         ("request_grants", lambda bridge, key, linktest=False:
+                             approved if key == self.peer.hex() and not linktest else None)):
+            patcher = patch("repeater.web.pilot_events." + name, side_effect=fn)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return keys, table, approved
+
+    async def visitor_request(self, operation, key, **kwargs):
+        body = dict(operation=operation, timestamp=1900000000, text="reply to a visitor", companion_name="console",
+                    visitor=True)
+        body.update(kwargs)
+        return await self.worker.process(self.daemon, self.bridge, body, self.sender, key, request_bound=True)
+
+    async def test_a_visitors_reply_goes_once_to_the_key_whose_message_opened_it_and_to_nobody_else(self):
+        (a, b), table, approved = self.visitors(64, 128)
+        request_id, other = "d1"*32, "d2"*32
+        self.assertTrue(table[a.hex()].offer(request_id))
+        self.assertTrue(approved.offer(other))
+        # The same request addressed to another visitor, to the approved handset, or to
+        # somebody the station never heard from: no quote, and nothing is spent.
+        for key, reason in ((b, "authenticated command consumed or expired"),
+                            (self.peer, "authenticated command unavailable"),
+                            (LocalIdentity(bytes(range(200, 232))).get_public_key(), "authenticated command unavailable")):
+            self.assertEqual((await self.visitor_request("quote", key, request_id=request_id))["reason"], reason)
+        # Without the mark it is an approved handset's reply, and that table holds nothing of it.
+        for key in (a, self.peer):
+            unmarked = await self.worker.process(self.daemon, self.bridge, dict(
+                operation="quote", timestamp=1900000000, text="reply", companion_name="console",
+                request_id=request_id), self.sender, key, request_bound=True)
+            self.assertNotIn("quote_token", unmarked)
+        # The approved handset's opportunity cannot be spent on a visitor, marked or as a link test.
+        for extra in ({}, {"linktest": True}):
+            self.assertNotIn("quote_token", await self.visitor_request("quote", a, request_id=other, **extra))
+        self.assertIsNotNone(approved.available(other))
+        self.assertIsNotNone(table[a.hex()].available(request_id))
+        # A visitor's reply may be as long as a link test's, and no longer.
+        self.assertEqual((await self.visitor_request("quote", a, request_id=request_id, text="x" * 151))["reason"],
+                         "invalid request")
+        kwargs = dict(request_id=request_id, text="x" * 150)
+        quote = await self.visitor_request("quote", a, **kwargs)
+        self.assertIn("quote_token", quote)
+        self.assertEqual((quote["recipient_public_key"], quote["is_flood"], quote["route_hops"]), (a.hex(), False, 0))
+        self.assertFalse(self.radio.wires)
+        sent = await self.visitor_request("send", a, quote_token=quote["quote_token"], **kwargs)
+        self.assertTrue(sent["sent"], sent)
+        await self.settled()
+        self.assertFalse((await self.visitor_request("send", a, quote_token=quote["quote_token"], **kwargs))["sent"])
+        self.assertEqual((await self.visitor_request("quote", a, **kwargs))["reason"],
+                         "authenticated command consumed or expired")
+        self.assertEqual(len(self.radio.wires), 1)
+        packet = Packet()
+        packet.read_from(self.radio.wires[0])
+        # One direct text message, from the station's companion to that visitor.
+        self.assertEqual((packet.get_route_type(), packet.get_payload_type()), (ROUTE_TYPE_DIRECT, 2))
+        self.assertEqual(bytes(packet.get_payload()[:2]), bytes([a[0], self.sender[0]]))
+        # The approved handset's own opportunity is untouched and still works.
+        mine = dict(request_id=other, request_bound=True)
+        quote = await self.request("quote", **mine)
+        self.assertTrue((await self.request("send", quote_token=quote["quote_token"], **mine))["sent"])
+        await self.settled()
+        self.assertEqual(len(self.radio.wires), 2)
+        # A quote is for one person. Sent to another it transmits nothing.
+        third = "da"*32
+        self.assertTrue(table[a.hex()].offer(third))
+        quote = await self.visitor_request("quote", a, request_id=third)
+        self.assertFalse((await self.visitor_request("send", b, request_id=third,
+                                                     quote_token=quote["quote_token"]))["sent"])
+        self.assertEqual(len(self.radio.wires), 2)
+
+    async def test_a_visitor_without_a_stored_route_is_never_flooded_and_the_request_stays_open(self):
+        (a,), table, _ = self.visitors(64)
+        request_id = "d3"*32
+        self.assertTrue(table[a.hex()].offer(request_id))
+        self.bridge.contacts.update(Contact(public_key=a, out_path_len=-1, out_path=b""))
+        with patch.object(PacketBuilder, "create_text_message", side_effect=AssertionError):
+            refused = await self.visitor_request("quote", a, request_id=request_id)
+        self.assertEqual(refused["reason"], "unknown route")
+        self.assertFalse(self.radio.wires)
+        # The route arrives a moment later, with the path the two radios exchange. The same
+        # request is then answered along it.
+        self.assertIsNotNone(table[a.hex()].available(request_id))
+        self.bridge.contacts.update(Contact(public_key=a, out_path_len=1, out_path=b"\x21"))
+        quote = await self.visitor_request("quote", a, request_id=request_id)
+        self.assertEqual((quote["is_flood"], quote["route_hops"]), (False, 1))
+        self.assertTrue((await self.visitor_request("send", a, request_id=request_id,
+                                                    quote_token=quote["quote_token"]))["sent"])
+        packet = Packet()
+        packet.read_from(self.radio.wires[0])
+        self.assertEqual((packet.get_route_type(), bytes(packet.path)), (ROUTE_TYPE_DIRECT, b"\x21"))
+
+    async def test_every_reply_to_a_visitor_needs_half_the_transmit_budget_free(self):
+        from repeater import directed_reply
+        (a,), table, approved = self.visitors(64)
+        grants = table[a.hex()]
+        first, second, mine = "d4"*32, "d5"*32, "d6"*32
+        manager = self.engine.airtime_mgr
+        limit = manager.get_stats()["max_airtime_ms"]
+        self.assertEqual(directed_reply.FOLLOW_UP_SHARE, 0.5)
+        self.assertTrue(grants.offer(first) and grants.offer(second) and approved.offer(mine))
+        # Neither is a follow-up: each is the one reply to a visitor's own message.
+        self.assertFalse(grants.is_follow_up(first) or grants.is_follow_up(second))
+        # Three texts of one length, so each costs the same time on air.
+        first, second, mine = (dict(request_id=value, text=f"visitor reply {n}")
+                               for n, value in enumerate((first, second, mine)))
+        quote = await self.visitor_request("quote", a, **first)
+        cost = quote["estimated_ms"]
+        self.assertTrue((await self.visitor_request("send", a, quote_token=quote["quote_token"], **first))["sent"])
+        await self.settled()
+        # The repeater has now used all but one message's worth of half its minute, less 1 ms.
+        used = manager.get_stats()["current_airtime_ms"]
+        manager.record_tx(limit * 0.5 - used - cost + 1)
+        refused = await self.visitor_request("quote", a, **second)
+        self.assertEqual((refused.get("reason"), "quote_token" in refused), ("airtime budget", False))
+        # Refused before it was taken, so it can be asked for again when the minute has moved on.
+        self.assertIsNotNone(grants.available(second["request_id"]))
+        self.assertEqual(len(self.radio.wires), 1)
+        # The approved handset's reply may still use the rest of the minute.
+        quote = await self.request("quote", request_bound=True, **mine)
+        self.assertIn("quote_token", quote)
+        self.assertEqual(quote["estimated_ms"], cost)
+        self.assertTrue((await self.request("send", request_bound=True, quote_token=quote["quote_token"], **mine))["sent"])
+        await self.settled()
+        self.assertEqual((await self.visitor_request("quote", a, **second))["reason"], "airtime budget")
+        # With 1 ms to spare under half the budget, the visitor's reply goes out.
+        manager.tx_history.clear()
+        manager.record_tx(limit * 0.5 - cost - 1)
+        quote = await self.visitor_request("quote", a, **second)
+        self.assertIn("quote_token", quote)
+        self.assertTrue((await self.visitor_request("send", a, quote_token=quote["quote_token"], **second))["sent"])
+        self.assertEqual(len(self.radio.wires), 3)
+
+    async def test_a_visitors_welcome_is_sent_from_the_follow_ups_of_their_own_message(self):
+        from repeater.web.pilot_requests import VISITOR_FOLLOW_UPS, follow_up_id
+        (a, b), table, _ = self.visitors(64, 128)
+        origin = "d7"*32
+        grants = table[a.hex()]
+        self.assertTrue(grants.offer(origin))
+        self.assertEqual(grants.offer_follow_ups(origin, count=VISITOR_FOLLOW_UPS), VISITOR_FOLLOW_UPS)
+        ids = [origin] + [follow_up_id(origin, n) for n in range(1, VISITOR_FOLLOW_UPS + 2)]
+        for number, request_id in enumerate(ids[:-1]):
+            kwargs = dict(request_id=request_id, text=f"message {number}")
+            # Never under another person's key.
+            self.assertNotIn("quote_token", await self.visitor_request("quote", b, **kwargs))
+            quote = await self.visitor_request("quote", a, **kwargs)
+            self.assertIn("quote_token", quote, number)
+            self.assertTrue((await self.visitor_request("send", a, quote_token=quote["quote_token"], **kwargs))["sent"])
+            await self.settled()
+        # One message, three transmissions, and no fourth.
+        self.assertNotIn("quote_token", await self.visitor_request("quote", a, request_id=ids[-1]))
+        self.assertEqual(len(self.radio.wires), 1 + VISITOR_FOLLOW_UPS)
+        # A new message from the person withdraws what was left, between a quote and its send too.
+        newer = "d8"*32
+        self.assertTrue(grants.offer(newer))
+        self.assertEqual(grants.offer_follow_ups(newer, count=VISITOR_FOLLOW_UPS), VISITOR_FOLLOW_UPS)
+        kwargs = dict(request_id=follow_up_id(newer, 1))
+        quote = await self.visitor_request("quote", a, **kwargs)
+        grants.drop_follow_ups()
+        self.assertFalse((await self.visitor_request("send", a, quote_token=quote["quote_token"], **kwargs))["sent"])
+        self.assertEqual(len(self.radio.wires), 1 + VISITOR_FOLLOW_UPS)
+
+    async def test_a_visitors_reply_is_not_sent_when_their_opportunities_are_gone_before_the_radio(self):
+        (a,), table, _ = self.visitors(64)
+        request_id = "d9"*32
+        self.assertTrue(table[a.hex()].offer(request_id))
+        quote = await self.visitor_request("quote", a, request_id=request_id)
+        # The worker's connection ended, or the stage changed, between the quote and the send.
+        table.clear()
+        sent = await self.visitor_request("send", a, request_id=request_id, quote_token=quote["quote_token"])
+        self.assertFalse(sent["sent"])
+        self.assertFalse(self.radio.wires)
+
+    async def test_follow_up_withdrawn_between_its_quote_and_its_send_is_not_transmitted(self):
+        from repeater.web.pilot_requests import follow_up_id
+        origin, grants = "c6"*32, RequestGrants()
+        self.assertTrue(grants.offer(origin) and grants.offer_follow_ups(origin) == 4)
+        kwargs = dict(request_id=follow_up_id(origin, 1), request_bound=True)
+        with patch("repeater.web.pilot_events.request_grants", return_value=grants) as get_grants:
+            quote = await self.request("quote", **kwargs)
+            self.assertIn("quote_token", quote)
+            grants.drop_follow_ups()                  # the person's new message arrives here
+            answer = await self.request("send", quote_token=quote["quote_token"], **kwargs)
+            self.assertEqual((answer["sent"], answer["reason"]), (False, "command or subscription changed"))
+            # The same when the message arrives later still, while the repeater waits before it
+            # transmits. The guard the repeater calls at that moment looks the grants up again.
+            self.assertEqual(grants.offer_follow_ups(origin), 4)
+            quote = await self.request("quote", **kwargs)
+            self.assertIn("quote_token", quote)
+            lookups = []
+
+            def lookup(*args, **options):
+                lookups.append(args)
+                if len(lookups) == 2:                 # the first is the send request, the second the guard
+                    grants.drop_follow_ups()
+                return grants
+
+            get_grants.side_effect = lookup
+            answer = await self.request("send", quote_token=quote["quote_token"], **kwargs)
+            self.assertEqual((answer["sent"], answer["reason"], answer.get("untransmitted"), len(lookups)),
+                             (False, "declined before transmit", True, 2))
+        self.assertFalse(self.radio.wires)
+
+    async def test_mismatched_command_and_subscription_cannot_send(self):
+        request_id = "ab"*32
+        grants = RequestGrants()
+        kwargs = dict(request_id=request_id, request_bound=True)
+        self.assertTrue(grants.offer(request_id))
+        with patch("repeater.web.pilot_events.request_grants", return_value=grants):
+            quote = await self.request("quote", **kwargs)
+            answer = await self.request("send", quote_token=quote["quote_token"],
+                                        request_bound=True, request_id="aa"*32)
+            self.assertFalse(answer["sent"])
+            self.assertNotIn("quote_token", await self.request("quote", **kwargs))
+            new_id = "cd"*32
+            self.assertTrue(grants.offer(new_id))
+            kwargs["request_id"] = new_id
+            quote = await self.request("quote", **kwargs)
+        with patch("repeater.web.pilot_events.request_grants", return_value=RequestGrants()):
+            answer = await self.request("send", quote_token=quote["quote_token"], **kwargs)
+            self.assertFalse(answer["sent"])
+        self.assertFalse(self.radio.wires)
+
+    async def test_lost_request_session_during_jitter_refuses_physical_send(self):
+        kwargs = dict(request_id="ab"*32, request_bound=True)
+        grants = RequestGrants()
+        grants.offer(kwargs["request_id"])
+        with patch("repeater.web.pilot_events.request_grants", return_value=grants) as get_grants:
+            quote = await self.request("quote", **kwargs)
+            original = self.engine.schedule_retransmit
+            async def disconnect(*args, **kw):
+                get_grants.return_value = None
+                return await original(*args, **kw)
+            with patch.object(self.engine, "schedule_retransmit", disconnect):
+                result = await self.request("send", quote_token=quote["quote_token"], **kwargs)
+            self.assertFalse(result["sent"])
+        self.assertFalse(self.radio.wires)
+
+    async def test_busy_state_changes_after_authorization(self):
+        quote = await self.request("quote")
+        self.engine.airtime_mgr.record_tx(50)
+        answer = await self.request("send", quote_token=quote["quote_token"])
+        self.assertEqual(answer["reason"], "local airtime changed")
+        self.assertFalse(self.radio.wires)
+
+    async def test_busy_quote_leaves_the_request_open(self):
+        request_id = "ce"*32
+        grants = RequestGrants()
+        kwargs = dict(request_id=request_id, request_bound=True)
+        self.assertTrue(grants.offer(request_id))
+        with patch("repeater.web.pilot_events.request_grants", return_value=grants):
+            async with self.engine._tx_lock:
+                self.assertIn("busy", (await self.request("quote", **kwargs))["reason"])
+            quote = await self.request("quote", **kwargs)
+            self.assertIn("quote_token", quote)
+            self.assertNotIn("quote_token", await self.request("quote", **kwargs))
+            self.assertTrue((await self.request("send", quote_token=quote["quote_token"], **kwargs))["sent"])
+            self.assertNotIn("quote_token", await self.request("quote", **kwargs))
+        self.assertEqual(len(self.radio.wires), 1)
+
+    async def test_send_declined_before_transmit_reopens_the_request_for_one_transmission(self):
+        request_id = "cf"*32
+        grants = RequestGrants()
+        kwargs = dict(request_id=request_id, request_bound=True)
+        self.assertTrue(grants.offer(request_id))
+        with patch("repeater.web.pilot_events.request_grants", return_value=grants):
+            quote = await self.request("quote", **kwargs)
+            schedule = self.engine.schedule_retransmit
+            async def invalidate(*args, **kw):
+                self.set_route(-1, b"")
+                return await schedule(*args, **kw)
+            with patch.object(self.engine, "schedule_retransmit", invalidate):
+                declined = await self.request("send", quote_token=quote["quote_token"], **kwargs)
+            self.assertEqual((declined["sent"], declined["reason"], declined["untransmitted"]),
+                             (False, "declined before transmit", True))
+            self.assertFalse(self.radio.wires)
+            self.assertNotIn(quote["expected_ack"], self.bridge._pending_ack_crcs)
+            self.set_route(0, b"")
+            again = await self.request("quote", **kwargs)
+            self.assertEqual(again["expected_ack"], quote["expected_ack"])
+            self.assertTrue((await self.request("send", quote_token=again["quote_token"], **kwargs))["sent"])
+            self.assertNotIn("quote_token", await self.request("quote", **kwargs))
+        self.assertEqual(len(self.radio.wires), 1)
+
+    async def test_airtime_change_before_send_reopens_the_request(self):
+        request_id = "d0"*32
+        grants = RequestGrants()
+        kwargs = dict(request_id=request_id, request_bound=True)
+        self.assertTrue(grants.offer(request_id))
+        with patch("repeater.web.pilot_events.request_grants", return_value=grants):
+            quote = await self.request("quote", **kwargs)
+            self.engine.airtime_mgr.record_tx(50)
+            answer = await self.request("send", quote_token=quote["quote_token"], **kwargs)
+            self.assertEqual((answer["reason"], answer["untransmitted"]), ("local airtime changed", True))
+            again = await self.request("quote", **kwargs)
+            self.assertTrue((await self.request("send", quote_token=again["quote_token"], **kwargs))["sent"])
+        self.assertEqual(len(self.radio.wires), 1)
+
+    async def test_radio_failure_after_admission_keeps_the_request_spent(self):
+        request_id = "d1"*32
+        grants = RequestGrants()
+        kwargs = dict(request_id=request_id, request_bound=True)
+        self.assertTrue(grants.offer(request_id))
+        self.radio.reply = None
+        with patch("repeater.web.pilot_events.request_grants", return_value=grants):
+            quote = await self.request("quote", **kwargs)
+            answer = await self.request("send", quote_token=quote["quote_token"], **kwargs)
+            self.assertEqual((answer["sent"], answer["reason"]), (False, "handoff unconfirmed"))
+            self.assertNotIn("untransmitted", answer)
+            self.assertNotIn("quote_token", await self.request("quote", **kwargs))
+        self.assertEqual(len(self.radio.wires), 1)
+
+    async def test_pressure_missing_radio_profile_and_mode(self):
+        async with self.engine._tx_lock:
+            self.assertIn("busy", (await self.request("quote"))["reason"])
+        self.radio.bandwidth *= 2
+        self.assertIn("profile", (await self.request("quote"))["reason"])
+        self.radio.bandwidth //= 2
+        self.config["repeater"] = {"mode": "no_tx"}
+        quote = await self.request("quote")
+        self.assertFalse((await self.request("send", quote_token=quote["quote_token"]))["sent"])
+        self.assertFalse(self.radio.wires)
+
+
+if __name__ == "__main__":
+    unittest.main()
