@@ -8,13 +8,13 @@ Our goal is **practical message storage that respects your privacy and uses mesh
 
 In Austin, we run MeshMate on a [Radxa Cubie A7Z](https://docs.radxa.com/en/cubie/a7z) with 2 GB of RAM inside a [BQ Voyage Station G3](https://pro.bqvoy.com/product/motherboard-for-station-g3/). The board runs Debian 13 and uses openHop to control the G3’s SX1262 LoRa radio.
 
-[Add G3-Console](#add-g3-console) · [Set up your inbox](#send-your-first-dm) · [Explore other features](#what-else-can-i-try) · [Run MeshMate yourself](#run-meshmate-yourself)
+[Add G3-Console](#add-g3-console) · [Set up your inbox](#send-your-first-dm) · [Pair a second radio](#pair-a-second-radio) · [Explore other features](#what-else-can-i-try) · [Run MeshMate yourself](#run-meshmate-yourself)
 
 **Before you send a DM**, know that the station operator can read it. G3’s dashboard can keep incoming messages for 30 days, even a `PING` sent without signing up. [See what the operator can learn, what goes online and how to delete your data](PRIVACY.md).
 
 ## While You Were Out
 
-**Register for While You Were Out (WYWO) before you go offline.** [DM `REG` to G3-Console](#send-your-first-dm), wait for the signup terms and reply `YES` within 10 minutes if you agree.
+**Set up While You Were Out (WYWO) before you go offline.** For a new community inbox, [send `REG` to G3-Console](#send-your-first-dm) and confirm with `YES`. If you own the station’s approved handset and want to use a second radio with the same name, [pair the radios](#pair-a-second-radio).
 
 Your inbox starts empty. G3-Console only saves new mentions it hears after you sign up. When you’re back, DM `?` to read the first saved mention and `M` for more.
 
@@ -36,13 +36,32 @@ meshcore://contact/add?name=G3-Console&public_key=7bddde84b727ae01a05c92b4ed3dbb
 
 ## Send your first DM
 
-**Have a second radio with the same name as your approved handset?** You can [pair it by DM](LIVE_HELP.md#pair-a-second-radio) without renaming either radio. Use that procedure instead of `REG` on the second radio.
+1. For a community inbox, choose a unique radio name. Check your location settings first. Coordinates in an advert can appear on [public maps](PRIVACY.md#what-leaves-the-station). Tap the **signal icon** and send one **Flood Routed Advert** so G3-Console can recognize you and reply.
+2. Tap **Contacts → G3-Console**, type `REG` and tap **Send**. This asks for the signup terms. Wait for G3-Console’s reply.
+3. Read the terms. If you agree, reply `YES` in the same DM within **10 minutes**.
 
-1. Choose a unique name for your radio. Check your location settings first. Coordinates in an advert can appear on [public maps](PRIVACY.md#what-leaves-the-station). If you’re new or just renamed your radio, tap the **signal icon** and send one **Flood Routed Advert**. This shares your contact on the mesh so G3-Console can recognize you and reply.
-2. Tap **Contacts → G3-Console**, type `REG` and tap **Send**. Wait for the signup terms.
-3. If you agree, reply `YES` in the same DM within **10 minutes**. Your inbox starts when you see **“Signed up for mentions only.”**
+**How do I know I’m registered?** After `YES`, G3-Console sends this confirmation for a new community inbox.
+
+> Signed up for mentions only. Watching Public. WYWO ADD #name adds a channel. WYWO CHANNELS lists watches. ? reads, M continues.
+
+If you missed the reply, send `WYWO CHANNELS` from the same radio. A list of your watches, such as **“Your watches include Public”**, confirms you have an inbox. If the reply tells you to send `REG` to sign up, registration hasn’t completed.
 
 Just want to [check your signal](LINKTEST.md#check-your-signal)? Send `PING` instead of `REG`. No signup needed.
+
+## Pair a second radio
+
+You can keep the same name on both radios. Only the station’s **approved handset** with an existing WYWO inbox can issue a pairing code. A community signup alone doesn’t grant that permission.
+
+1. **Second radio** — [Add G3-Console](#add-g3-console), check your location settings and send one **Flood Routed Advert**. Skip `REG` on this radio.
+2. **Approved handset** — DM `WYWO PAIR` to G3-Console. Keep the one-use code private.
+3. **Second radio** — Within **10 minutes**, DM `WYWO PAIR <code>` to G3-Console. Replace `<code>` with the 12 characters you received. Wait for the terms and check the name.
+4. **Second radio** — If you agree, reply `YES` within **10 minutes** of the offer. For a new inbox, look for **“Paired for future mentions. Watching Public only.”**
+
+**Missed the pairing confirmation?** Send `REG` from the second radio. If the link is active, G3-Console replies **“Already paired.”** The `WYWO CHANNELS` command checks the inbox but can’t tell you whether the radios are paired.
+
+Each radio has its own watches and saved posts. Ask a friend to [post a new mention](#what-gets-saved) on a channel both radios watch, then DM `?` from each radio. Reading one copy leaves the other unread.
+
+The second radio doesn’t inherit old messages or operator privileges. To stop future copies, send `WYWO UNPAIR` from the approved handset. [More about pairing and unpairing](LIVE_HELP.md#pair-a-second-radio) · [What the station stores](PRIVACY.md#paired-radios)
 
 ## Choose your channels
 
@@ -82,7 +101,8 @@ The 72-hour limit applies only to the inbox copy. The original post can remain o
 | `REG` | [Start WYWO signup](#send-your-first-dm). Read the terms, then send `YES` within 10 minutes if you agree. |
 | `?` | Read your first saved mention. |
 | `M` | Get the next page or post. |
-| `WYWO CHANNELS` | See [which channels you’re watching](LIVE_HELP.md#manage-an-inbox). |
+| `WYWO CHANNELS` | Check your registration and see [which channels you’re watching](LIVE_HELP.md#manage-an-inbox). |
+| `WYWO PAIR` or `WYWO UNPAIR` | From the approved handset, [invite a second radio or stop future copies](#pair-a-second-radio). |
 | `WYWO ADD #testing` or `WYWO DEL #testing` | Start or stop watching a public channel the station carries. |
 | `PAUSE` or `RESUME` | Stop or restart collection. |
 | `CLEAR` | Empty your inbox and keep your channel choices. |
@@ -91,7 +111,9 @@ The 72-hour limit applies only to the inbox copy. The original post can remain o
 
 **No reply?** Give it a minute. A new DM can replace a pending reply. Check that you picked G3-Console and advertised your radio.
 
-G3-Console allows up to **six replies per visitor every ten minutes** and ten per 24 hours. Everyone shares a separate airtime budget. [How the reply limits work](LIVE_HELP.md#other-visitor-services) explains why the bot may go quiet. If your signup offer expired, send `REG` again.
+G3-Console allows up to **six replies per visitor every ten minutes** and ten per 24 hours. All visitors together share ten replies every ten minutes and 60 per 24 hours. [How the reply limits work](LIVE_HELP.md#other-visitor-services) explains why the bot may go quiet.
+
+If a community signup offer expires, send `REG` again. If a pairing code or offer expires, request a fresh code with `WYWO PAIR` on the approved handset.
 
 ## What else can I try?
 
