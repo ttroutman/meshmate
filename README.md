@@ -14,9 +14,9 @@ In Austin, we run MeshMate on a [Radxa Cubie A7Z](https://docs.radxa.com/en/cubi
 
 ## While You Were Out
 
-Your radio was off all afternoon. Did anyone mention you on `Public`?
+**Register for While You Were Out (WYWO) before you go offline.** [DM `REG` to G3-Console](#send-your-first-dm), wait for the signup terms and reply `YES` within 10 minutes if you agree.
 
-Once you’ve signed up for **While You Were Out** (WYWO), DM `?` to **G3-Console** to read the first public mention it saved for you. Send `M` for more.
+Your inbox starts empty. G3-Console only saves new mentions it hears after you sign up. When you’re back, DM `?` to read the first saved mention and `M` for more.
 
 If you see two G3 contacts on Austin’s MeshCore network, **G3-Rover** is the repeater. **G3-Console** is the bot that answers your DMs.
 
@@ -52,18 +52,20 @@ For example, send `WYWO ADD #sanantonio` to follow that channel too. Send `WYWO 
 
 On channels you watch, G3-Console saves new posts it hears that begin with a single mention of your radio’s name. Ordinary conversation and DMs stay out of your inbox.
 
-Say your radio is named **Avery**. While it’s off, Rae posts this in `Public`.
+**Try it after signup.** Ask a friend to mention your radio by name in the built-in `Public` channel. You can leave your radio on. For example, if your radio is named **Avery**, Rae could post this.
 
 ```text
 @[Avery] We moved to the north gate.
 ```
 
-When you turn your radio back on, open your DM with G3-Console.
+Once G3-Console hears the post, send `?` in your DM with the bot.
 
 ```text
 You         ?
 G3-Console  1 held. Public Rae? “@[Avery] We moved to the north gate.”
 ```
+
+**“You have no WYWO inbox”** means you need to [register first](#send-your-first-dm). **“No held replies”** means you’re signed up and your inbox is empty.
 
 The `?` after Rae’s name means the sender’s name is unverified. Once your radio acknowledges the last page, the post leaves your inbox. Senders can include `!nohold` to keep a post out.
 
@@ -75,6 +77,7 @@ The 72-hour limit applies only to the inbox copy. The original post can remain o
 
 | Send | What happens |
 | --- | --- |
+| `REG` | [Start WYWO signup](#send-your-first-dm). Read the terms, then send `YES` within 10 minutes if you agree. |
 | `?` | Read your first saved mention. |
 | `M` | Get the next page or post. |
 | `WYWO CHANNELS` | See [which channels you’re watching](LIVE_HELP.md#manage-an-inbox). |
