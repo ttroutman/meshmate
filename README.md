@@ -1,5 +1,7 @@
 # MeshMate
 
+MeshMate is a **proof-of-concept test system** for trying out new MeshCore features by direct message.
+
 Your radio was off all afternoon. Did anyone on `#austin` call for you?
 
 MeshMate gives you a **While You Were Out** (WYWO) inbox on Austin’s MeshCore network. Once you’ve signed up, DM `?` to **G3-Console** to read the first public mention it saved for you. Send `M` for more.
