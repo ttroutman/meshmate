@@ -82,11 +82,11 @@ Visitors normally get up to three replies in ten minutes and ten a day. [How the
 
 ## What else can I try?
 
-You can try these without an inbox. Send one DM at a time and wait for the reply. For a short introduction on your radio, send `TOUR`.
+Once you’ve [added G3-Console](#add-g3-console) and advertised your radio, open **Contacts → G3-Console**. Your first DM can be `PING` or even `Can you hear me directly?` Both work without `REG` or `CHAT ON`. Send one DM at a time and wait for the reply. For a short introduction, send `TOUR`.
 
-| Ask G3-Console | Send | Read the example |
+| What you want to know | Send | Read the example |
 | --- | --- | --- |
-| Can you hear me directly? | `PING` | [Whose signal did the station measure?](LINKTEST.md#check-your-signal) |
+| How strong was the signal? | `PING` | [Whose signal did the station measure?](LINKTEST.md#check-your-signal) |
 | Which repeaters carried my message? | `PATH` | [Follow a message through two repeaters](LINKTEST.md#follow-your-route) |
 | Is the mesh busy around here? | `MESH` | [Make sense of a ten-minute MeshDiag report](DIAGNOSTICS.md#read-a-traffic-report) |
 | What do the numbers mean? | `What is SNR?` | [Try a few questions in plain English](LINKTEST.md#plain-questions) |
