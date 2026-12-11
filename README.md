@@ -1,48 +1,88 @@
 # MeshMate
 
-**Catch up on missed mentions, check a radio link and see how busy your MeshCore network is, all by direct message.**
+Your radio was off all afternoon. Did anyone on `#austin` call for you?
 
-MeshMate runs beside an openHop repeater. A companion contact handles messages while the repeater continues forwarding packets. You can try the core services on a laptop with Python 3.11 or newer, using the included synthetic recordings. No radio, model, API key or third-party Python package is needed for replay.
+MeshMate gives you a **While You Were Out** (WYWO) inbox on Austin’s MeshCore network. Once you’ve signed up, DM `?` to **G3-Console** to read the first public mention it saved for you. Send `M` for more.
 
-## A missed reply, from channel to inbox
+Already have **G3-Console** in Contacts? [Send your first DM](#send-your-first-dm). If you see **G3-Rover** too, that’s the repeater. G3-Console is the bot that answers you.
 
-Avery wants to catch replies while their handheld is off. On a station offering community inboxes, they DM the companion `REG`, read the terms and reply `YES`. Later, the station hears a public post on a channel Avery watches.
+## Add G3-Console
+
+Connect the MeshCore app to your radio. You’ll need a route to the station over the mesh. [New to Austin Mesh? Start here.](https://www.austinmesh.org/join/meshcore-setup/)
+
+**On your phone**, copy the entire contact URL below. In MeshCore, tap **⋮ → Add Contact → Import from Clipboard Link** and save **G3-Console**.
 
 ```text
-#trail   Rae     @[Avery] We're meeting at the north gate.
-DM       Avery   ?
-DM       Bot     1 held. #trail Rae? “@[Avery] We're meeting at the north gate.”
+meshcore://contact/add?name=G3-Console&public_key=7bddde84b727ae01a05c92b4ed3dbb9e9d2738e086d7cc72fa5378aee29cd5d7&type=1
 ```
 
-The question mark after Rae's name flags an unverified display name. Only Avery's registered handset key can retrieve that inbox. Once the handset acknowledges the final page, MeshMate removes the saved post. Senders can add `!nohold` to exclude a post.
+**Reading this on a computer?** In MeshCore on your phone, tap **⋮ → Add Contact → Scan QR Code** and scan the code below.
 
-## Try it offline
+<img src="docs/g3-console.png" alt="MeshCore contact QR code for G3-Console" width="244" height="244">
 
-Run these commands from a checkout. The first replays the inbox workflow. The second shows how a station answers signal and route questions.
+## Send your first DM
+
+1. Choose a unique name for your radio. If you’re new or just renamed it, tap the **signal icon** and send one **Flood Routed Advert**. This shares your contact on the mesh so G3-Console can recognize you and reply.
+2. Tap **Contacts → G3-Console**, type `REG` and tap **Send**. Wait for the signup terms.
+3. If you agree, reply `YES` in the same DM within **10 minutes**. Your inbox starts when you see **“Signed up for mentions only.”**
+
+Just want to check your signal? Send `PING` instead of `REG`. No signup needed.
+
+## What gets saved?
+
+G3-Console starts by watching `#austin`, `#sanantonio` and the built-in `Public` channel for you. It saves new posts it hears that begin with a single mention of your radio’s name. Ordinary conversation and DMs stay out of your inbox.
+
+Say your radio is named **Avery**. While it’s off, Rae posts this in `#austin`.
+
+```text
+@[Avery] We moved to the north gate.
+```
+
+When you turn your radio back on, open your DM with G3-Console.
+
+```text
+You         ?
+G3-Console  1 held. #austin Rae? “@[Avery] We moved to the north gate.”
+```
+
+The `?` after Rae’s name means the sender’s name is unverified. Once your radio acknowledges the last page, the post leaves your inbox. Senders can include `!nohold` to keep a post out.
+
+Your inbox holds **20 posts for up to 72 hours**. When it’s full, new mentions are skipped. WYWO keeps your name and public key until you [delete your registration](PRIVACY.md) with `LEAVE`.
+
+## Useful DMs
+
+| Send | What happens |
+| --- | --- |
+| `?` | Read your first saved mention. |
+| `M` | Get the next page or post. |
+| `WYWO CHANNELS` | See which channels you’re watching. |
+| `WYWO ADD #testing` or `WYWO DEL #testing` | Start or stop watching a public channel the station carries. |
+| `PAUSE` or `RESUME` | Stop or restart collection. |
+| `CLEAR` | Empty your inbox and keep your channel choices. |
+| `LEAVE` | Delete your inbox, watches and registration. |
+| `PATH` | See what G3-Console knows about your DM’s route. |
+| `MESH` | Find out how busy the mesh sounds at the station. |
+| `HELP` | See what else you can use. |
+
+**No reply?** Give it a minute. A new DM can replace a pending reply. Check that you picked G3-Console and advertised your radio.
+
+Visitors normally get up to three replies in ten minutes and ten a day. If you’ve hit that limit, wait before trying again. If your signup offer expired, send `REG` again.
+
+The [full DM guide](LIVE_HELP.md) also covers link history and local AI chat, available to the operator’s approved handset.
+
+## Run MeshMate yourself
+
+From the project directory, use Python 3.11 or newer to replay [sample traffic](EVALUATION.md) without a radio.
 
 ```sh
 python3 -m mesh_edge replay fixtures/station.jsonl --skill wywo
 python3 -m mesh_edge linktest-replay fixtures/linktest.jsonl --config deploy/linktest.json
 ```
 
-Each line of output is a JSON record. Look for `held`, `duplicate reception` and the reply quoting the original post. Both replays report zero radio transmissions. The inbox fixture uses a station that requires an explicit `!hold` marker. [Explore the test cases](EVALUATION.md).
+The first example uses a station that requires `!hold`. On G3-Console, the mention alone is enough.
 
-## What you can ask
-
-| Feature | DM the companion | What you get |
-| --- | --- | --- |
-| While You Were Out (WYWO) | `REG`, then `YES` after the prompt | A personal inbox for future public mentions |
-| Inbox controls | `?`, `M`, `WYWO CHANNELS`, `LEAVE` | Read, continue, see watched channels or delete your registration |
-| Link tests | `PING`, `PATH`, `can you hear me?` | Signal and route information from the incoming message |
-| MeshDiag | `MESH` | A local activity report based on traffic the station heard |
-| LinkIQ | `LINK`, `LINK ON`, `LINK HIST` | A current signal report and opt-in history |
-| Local AI | `CHAT ON`, `CHAT OFF` | Short conversations with a model running on the station |
-
-Send `HELP` to see what's enabled for you. The operator chooses who can use each service. Community WYWO is opt-in, with up to 64 registrations and 20 items per inbox for at most 72 hours. Visitors get mentions only. All-post collection, personal link history and AI chat remain restricted to the approved handset. [Read the DM guide](LIVE_HELP.md).
-
-## Install the CLI
-
-In a virtual environment, install from the checkout and try the command.
+<details>
+<summary>Install the command line tools and run the tests</summary>
 
 ```sh
 python3 -m venv .venv
@@ -50,24 +90,14 @@ python3 -m venv .venv
 python -m pip install .
 meshmate --help
 meshmate replay fixtures/station.jsonl --skill linkiq
+python -m unittest discover -s tests -q
 ```
 
-The `mesh-edge` command and `mesh_edge` Python package remain available for station integrations.
+The `mesh-edge` command and `mesh_edge` Python package remain available for existing integrations.
 
-## Operate a station
+</details>
 
-The reference deployment targets a Linux Station G3 running openHop Repeater 1.1.5 and Core 1.1.4. The live integration checks specific upstream files before applying compatibility patches. Installing the Python package alone leaves your radio untouched. Use the full source tree and review the station account, paths and service versions before deploying.
+For a live station, start with [deployment and rollback](DEPLOYMENT.md). The reference setup uses a Linux Station G3 with openHop Repeater 1.1.5 and Core 1.1.4. Installing the Python package alone leaves your radio untouched.
 
-- [Deployment and rollback](DEPLOYMENT.md) covers passive monitoring, live replies, visitor access and startup policy.
-- [Link tests and local chat](LINKTEST.md) explains what the station can measure and what the model can see.
-- [Operator dashboard](GUI.md) covers optional MeshCore GUI integration.
-- [Diagnostics](DIAGNOSTICS.md) and [RF measurement semantics](RF_MEASUREMENT_SEMANTICS.md) explain how to read results.
-- [Privacy](PRIVACY.md) covers consent, retention, deletion and separate archives.
-
-## Development
-
-```sh
-python3 -m unittest discover -s tests -q
-```
-
-See [architecture](ARCHITECTURE.md), [contributing](CONTRIBUTING.md), [security reporting](SECURITY.md) and [third-party notices](THIRD_PARTY_NOTICES.md).
+- [Operator dashboard](GUI.md) · [Link tests and chat](LINKTEST.md) · [Diagnostics](DIAGNOSTICS.md) · [Radio measurements](RF_MEASUREMENT_SEMANTICS.md)
+- [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Third-party notices](THIRD_PARTY_NOTICES.md)
