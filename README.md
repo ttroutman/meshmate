@@ -36,6 +36,8 @@ meshcore://contact/add?name=G3-Console&public_key=7bddde84b727ae01a05c92b4ed3dbb
 
 ## Send your first DM
 
+**Have a second radio with the same name as your approved handset?** You can [pair it by DM](LIVE_HELP.md#pair-a-second-radio) without renaming either radio. Use that procedure instead of `REG` on the second radio.
+
 1. Choose a unique name for your radio. Check your location settings first. Coordinates in an advert can appear on [public maps](PRIVACY.md#what-leaves-the-station). If you’re new or just renamed your radio, tap the **signal icon** and send one **Flood Routed Advert**. This shares your contact on the mesh so G3-Console can recognize you and reply.
 2. Tap **Contacts → G3-Console**, type `REG` and tap **Send**. Wait for the signup terms.
 3. If you agree, reply `YES` in the same DM within **10 minutes**. Your inbox starts when you see **“Signed up for mentions only.”**
@@ -89,7 +91,7 @@ The 72-hour limit applies only to the inbox copy. The original post can remain o
 
 **No reply?** Give it a minute. A new DM can replace a pending reply. Check that you picked G3-Console and advertised your radio.
 
-Visitors normally get up to three replies in ten minutes and ten a day. [How the reply limits work](LIVE_HELP.md#other-visitor-services) explains why the bot may go quiet. If your signup offer expired, send `REG` again.
+G3-Console allows up to **six replies per visitor every ten minutes** and ten per 24 hours. Everyone shares a separate airtime budget. [How the reply limits work](LIVE_HELP.md#other-visitor-services) explains why the bot may go quiet. If your signup offer expired, send `REG` again.
 
 ## What else can I try?
 

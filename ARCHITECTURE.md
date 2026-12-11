@@ -53,6 +53,10 @@ The worker synchronizes active watches with the station for each connection. The
 
 `community_wywo.py` manages membership and consent. `wywo.py` supplies shared, recipient-scoped storage and pagination. A page advances only after the matching acknowledgement. The final page removes the held item. See [Privacy and consent](PRIVACY.md) for retention and deletion.
 
+For [two explicitly paired keys](LIVE_HELP.md#pair-a-second-radio), the worker recognizes pairing commands in verified plain DMs before chat. The approved radio issues a one-use invitation. The other key must redeem it, acknowledge the terms and confirm. The database links two registrations. Each still owns its own watches and inbox.
+
+The repeater already sends mentions of the approved name. The worker requests the union of both radios’ mention channels, keeping all-post collection limited to the approved handset’s choices. The second copy has to pass the single-mention, sender opt-out, watch, start time, pause and retention checks independently. Removing either registration removes the pairing.
+
 ## Diagnostics and local AI
 
 MeshDiag combines Linux metrics, station counters and optional archive metadata. Its time buckets preserve measurement source and distinguish missing readings from zero. A separate archive helper can project selected data under the archive owner's account. LinkIQ keeps consenting users' signal statistics apart from station diagnostics.

@@ -15,7 +15,20 @@ While You Were Out (WYWO) stores new public mentions the station hears while you
 
 A public message must start with a single explicit mention. For a handset called Avery, a qualifying post on a watched public channel might read `@[Avery] Meet at the north gate.` If your terms require a marker, the sender should use `@[Avery] !hold Meet at the north gate.` A sender can add `!nohold` to exclude a post.
 
-Ordinary conversation, ambiguous names and posts from before registration are excluded. If you rename the handset, advertise again and repeat registration with the same key. A different key cannot take over an existing inbox. The station may miss packets, and anyone who can post to a public channel can type a display name. Treat sender labels as unverified.
+Ordinary conversation and posts from before registration are excluded. A duplicate name alone can’t claim an inbox. If you rename the handset, advertise again and repeat registration with the same key. The station may miss packets, and anyone who can post to a public channel can type a display name. Treat sender labels as unverified.
+
+## Pair a second radio
+
+If you own the station’s **approved handset** and a second radio, both can collect new mentions of the approved handset’s name. You can keep the same name on both radios. The first radio must already have a WYWO inbox. Regular community inboxes can’t issue invitations.
+
+1. On the **second radio**, add G3-Console and send a Flood Routed Advert so G3 can reply. Check your location settings before advertising.
+2. On the **approved handset**, DM `WYWO PAIR` to G3-Console. It replies with a one-use code. Keep it private. Anyone eligible who gets the code could claim the invitation.
+3. On the **second radio**, DM the full `WYWO PAIR` command with the code to G3-Console within **10 minutes**. Skip `REG` on this radio. Wait for the terms, check the name and reply `YES` within **10 minutes** if you agree.
+4. Wait for **“Paired for future mentions.”** A new inbox watches only `Public`. Add channels on each radio separately. Ask a friend to post a new mention on a channel both watch, then DM `?` from each.
+
+The radios get separate copies. Reading, clearing or pausing one inbox leaves the other alone. Pairing never copies old posts, all-post watches, chat access or operator privileges.
+
+Only one second radio can be paired at a time. Sending `WYWO PAIR` again replaces an outstanding invitation. On the approved handset, `WYWO UNPAIR` cancels a pending invitation or stops future copies. Either radio can send `LEAVE` to delete its own inbox and end the pairing. The other inbox keeps any existing posts until read, cleared or expired. [What the station stores](PRIVACY.md#paired-radios).
 
 ## Manage an inbox
 
@@ -42,7 +55,14 @@ Every inbox has room for 20 posts. When full, it skips additional posts until sp
 - `PATH` asks which route information reached the station.
 - `MESH` asks how much activity the station has heard locally.
 
-The default limits are three replies per visitor per ten minutes and ten per day. All visitors share six replies per ten minutes and 60 per day. Welcome pages count against the shared pool. The station can stay silent if it lacks a route, has no airtime left, is busy or has reached a limit. Wait before retrying, including if you did not receive confirmation of `LEAVE`.
+The station counts replies on a rolling basis. `REG` and `YES` each use one reply. Extra welcome pages count only against the shared pool. If you’re signing up, finish that exchange before trying other commands.
+
+| G3-Console reply limits | Per visitor | All visitors combined |
+| --- | ---: | ---: |
+| Last ten minutes | 6 | 10 |
+| Last 24 hours | 10 | 60 |
+
+Other stations can [adjust these limits](DEPLOYMENT.md#visitor-reply-limits). The software defaults to three replies per visitor and six shared every ten minutes. The station can stay silent if it lacks a route, has no airtime left, is busy or has reached a limit. Wait before retrying, including if you did not receive confirmation of `LEAVE`.
 
 ## Approved handset
 

@@ -118,6 +118,7 @@ class Platform:
                                                   answers=self.question_answers(),
                                                   reference=lambda: self.config.snr_reference,
                                                   chat=self.chat,
+                                                  pair_command=self.pair_command,
                                                   topic_shadow=TopicShadow(self.chat.available),
                                                   welcome=lambda: (self.commands.tour_intro()
                                                                    if self.governor.welcome_owed() else None),
@@ -142,6 +143,10 @@ class Platform:
     def forget_user(self, key):
         """Called inside the transaction that deletes a person's data."""
         self.governor.forget(key)
+        if key in self.config.users and self.pilot and self.pilot.visitors is not None:
+            # LEAVE cascades to saved pairs. Also cancel invitations and unconfirmed
+            # offers so registering again cannot bring back the old permission.
+            self.pilot.visitors.revoke_wywo(key)
         if self.chat is not None:
             self.chat.forget(key)
         if self.live_linktest is not None:
@@ -195,6 +200,20 @@ class Platform:
                                   mesh_summary=lambda: mesh_report(self.diag.summary(now=self.clock())),
                                   **extra)
         return None
+
+    def pair_command(self, event):
+        """Use the current pilot after a mode change or a new connection."""
+        from .linktest_live import PAIR_UNAVAILABLE
+
+        pilot = self.pilot
+        if (not self.config.live_commands or not self.config.visitor_wywo
+                or pilot is None or pilot.visitors is None):
+            return PAIR_UNAVAILABLE
+        if not pilot.responder.armed() or not pilot.transport.accepts_linktest(event):
+            return None
+        if not pilot.visitors.wywo_ready():
+            return PAIR_UNAVAILABLE
+        return pilot._visitors(pilot.visitors.pair_command, event)
 
     def question_answers(self):
         """What the other services say when a plain-word DM question is about their subject.

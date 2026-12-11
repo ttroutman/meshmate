@@ -20,7 +20,9 @@ PROMPT_SECONDS = 600
 COMMANDS = frozenset(("REG", "YES", "?", "M", "PAUSE", "RESUME", "CLEAR", "HELP WYWO",
                       "HELP WYWO MORE", "HELP WYWO MODE", "HELP WYWO CHANNELS"))
 UNREGISTERED = "You have no WYWO inbox. Send REG to sign up for public mentions."
-UNAVAILABLE = "WYWO needs a unique contact name. Check your name, send your advert and try REG again."
+UNAVAILABLE = ("WYWO needs a unique name. Advertise and retry REG. Own the approved radio too? "
+               "Send WYWO PAIR from that radio.")
+PAIR_INVALID = "Pairing unavailable or expired. Ask your approved radio for a new WYWO PAIR code."
 FULL = "WYWO sign-up is full. Please try again later."
 NO_PUBLIC = "The built-in Public channel is unavailable. Please ask the operator before signing up."
 HELP = ("WYWO saves public mentions of you. REG asks first. ? reads, M continues. "
@@ -28,6 +30,18 @@ HELP = ("WYWO saves public mentions of you. REG asks first. ? reads, M continues
 HELP_MORE = ("PAUSE stops saving, RESUME starts again. CLEAR erases held mentions. "
              "LEAVE deletes your registration and inbox.")
 HELP_CHANNELS = "WYWO CHANNELS lists your watches. WYWO ADD #name adds one, WYWO DEL #name removes one."
+
+
+def pairing_text(text):
+    """Only the exact pairing verbs are actionable. Keep typos out of chat too."""
+    if not isinstance(text, str):
+        return None
+    command = " ".join(text.upper().split())
+    if not command.startswith(("WYWO PAIR", "WYWO UNPAIR")):
+        return None
+    if text.isascii() and re.fullmatch(r"WYWO (?:UNPAIR|PAIR(?: [0-9A-F]{12})?)", command):
+        return command
+    return "INVALID"
 
 
 def _eligible(config, key):
@@ -61,15 +75,23 @@ class Question:
     created: float
     consent: tuple
     delivered: float | None = None
+    owner: str | None = None
 
 
 class CommunityWYWO:
     def __init__(self, wywo):
         self.wywo, self.db = wywo, wywo.db
         self.pending = {}
+        self.invite = None
         self.db.execute("""CREATE TABLE IF NOT EXISTS community_wywo(
             public_key TEXT PRIMARY KEY REFERENCES registrations(public_key) ON DELETE CASCADE,
             station TEXT NOT NULL) WITHOUT ROWID""")
+        # Both keys must remain registered. Removing either link never moves
+        # or deletes the other radio's held messages or channel choices.
+        self.db.execute("""CREATE TABLE IF NOT EXISTS wywo_pairs(
+            owner TEXT PRIMARY KEY REFERENCES registrations(public_key) ON DELETE CASCADE,
+            partner TEXT NOT NULL UNIQUE REFERENCES community_wywo(public_key) ON DELETE CASCADE,
+            CHECK(owner<>partner)) WITHOUT ROWID""")
 
     @property
     def config(self):
@@ -90,7 +112,8 @@ class CommunityWYWO:
     @staticmethod
     def handles(command):
         """Pure routing check. LEAVE always goes through the desk's general deletion path."""
-        return isinstance(command, str) and (command in COMMANDS or channel_command(command) == command)
+        return isinstance(command, str) and (
+            command in COMMANDS or command == "WYWO PAIR" or channel_command(command) == command)
 
     def _member(self, key):
         return self.db.execute(
@@ -99,14 +122,75 @@ class CommunityWYWO:
 
     def leave(self, key):
         self.pending.pop(key, None)
+        self._cancel_invites(key)
         if key not in self.config.users and self._member(key):
             with self._atomic():
                 self.wywo.leave(key)
 
     def prune(self, now):
+        if self.invite and not 0 <= now - self.invite[0] < PROMPT_SECONDS:
+            self.invite = None
         for key, question in list(self.pending.items()):
             if not 0 <= now - question.created < PROMPT_SECONDS:
                 del self.pending[key]
+
+    def _cancel_invites(self, owner):
+        if self.invite and self.invite[1] == owner:
+            self.invite = None
+        for key, question in list(self.pending.items()):
+            if question.owner == owner:
+                del self.pending[key]
+
+    def _owner_alias(self, owner):
+        """Only the current approved radio may share its mention address."""
+        alias = self.config.users.get(owner)
+        if not valid_alias(alias) or len(self.config.users) != 1:
+            return None
+        row = self.db.execute("SELECT alias FROM registrations WHERE public_key=?", (owner,)).fetchone()
+        return alias if row and row[0] == alias else None
+
+    def pair_command(self, owner, command, now):
+        self._cancel_invites(owner)
+        if command == "WYWO UNPAIR":
+            with self._atomic():
+                self.db.execute("DELETE FROM wywo_pairs WHERE owner=?", (owner,))
+            return "Pairing stopped. Existing posts stay in each inbox until read, cleared or expired."
+        alias = self._owner_alias(owner)
+        if not alias:
+            return "Register this radio with REG before inviting a second radio."
+        if self.db.execute("SELECT 1 FROM wywo_pairs WHERE owner=?", (owner,)).fetchone():
+            return "Already paired. WYWO UNPAIR stops future copies before you invite another radio."
+        code = secrets.token_hex(6).upper()
+        self.invite = (now, owner, alias, self.config.pilot_companion_key, code)
+        return (f"On your second radio DM me WYWO PAIR {code} within 10 min. "
+                "Keep it private. Future mentions only.")
+
+    def _claim(self, key, event, now):
+        """Possession of the code binds the offer to one key. It isn't consent."""
+        invite = self.invite
+        if not invite or not secrets.compare_digest(event.get("pair_code", ""), invite[4]):
+            return Reply(PAIR_INVALID)
+        issued, owner, alias, station, _ = invite
+        received = event.get("received_at")
+        if (station != self.config.pilot_companion_key or type(received) not in (int, float)
+                or not issued <= received <= now or self._owner_alias(owner) != alias):
+            return Reply(PAIR_INVALID)
+        blocked = self._blocked(key, alias, owner)
+        if blocked:
+            return Reply(blocked)
+        if key not in self.pending and len(self.pending) >= MAX_MEMBERS:
+            return Reply(FULL)
+        terms = self._terms(key, alias)
+        where = "Public" if terms[-1] is None else "your channels"
+        rule = "!hold " if self.config.hold_policy == "EXPLICIT_HOLD" else ""
+        prompt = (f"Pair @[{alias}]? Keys until LEAVE. 20 {rule}mentions on {where}, "
+                  f"{terms[3]}h. Names unverified. YES in 10m.")
+        if not printable(prompt, 150):
+            return Reply("Pairing terms too long. Contact the operator.")
+        self.invite = None
+        question = Question(terms, now, ("visitor_wywo", secrets.token_hex(16)), owner=owner)
+        self.pending[key] = question
+        return Reply(prompt, consent=question.consent)
 
     def _signup_channels(self):
         # Regional channels are opt-in, even when the approved handset watches them.
@@ -119,17 +203,24 @@ class CommunityWYWO:
         return (alias, config.pilot_companion_key, config.hold_policy, config.retention_hours,
                 self._signup_channels(), self.wywo.saved_channels(key))
 
-    def _blocked(self, key, alias):
+    def _blocked(self, key, alias, owner=None):
         config = self.config
-        if not _usable(config, alias):
+        if owner is not None:
+            if (not alias or alias != self._owner_alias(owner)
+                    or self.db.execute("SELECT 1 FROM wywo_pairs WHERE owner=? OR partner=?", (owner, key)).fetchone()):
+                return PAIR_INVALID
+            if self.db.execute("SELECT 1 FROM registrations WHERE public_key=? AND alias<>?", (key, alias)).fetchone():
+                return "You already have an inbox. LEAVE deletes it before pairing."
+        elif not _usable(config, alias):
             return UNAVAILABLE
         if not config.wywo or config.hold_policy == "DISABLED":
             return "WYWO saving is switched off."
         # The companion also checks all its current contacts. A stale registration,
         # even one whose contact was evicted, cannot be claimed by a different key.
-        names = self.db.execute("SELECT alias FROM registrations WHERE public_key<>?", (key,))
-        if any(name.casefold() == alias.casefold() for (name,) in names):
-            return UNAVAILABLE
+        if owner is None:
+            names = self.db.execute("SELECT alias FROM registrations WHERE public_key<>?", (key,))
+            if any(name.casefold() == alias.casefold() for (name,) in names):
+                return UNAVAILABLE
         if not self._member(key):
             if (self.wywo.saved_channels(key) is not None or self.db.execute(
                     "SELECT 1 FROM held_messages WHERE public_key=?", (key,)).fetchone()):
@@ -141,6 +232,8 @@ class CommunityWYWO:
         return None
 
     def _ask(self, key, alias, now):
+        if self.db.execute("SELECT 1 FROM wywo_pairs WHERE partner=?", (key,)).fetchone():
+            return Reply("Already paired. Send ? to read mentions. LEAVE deletes this radio's own inbox.")
         blocked = self._blocked(key, alias)
         if blocked:
             self.pending.pop(key, None)
@@ -166,16 +259,23 @@ class CommunityWYWO:
 
     def _confirm(self, key, alias, received, now):
         question = self.pending.pop(key, None)
+        owner = question.owner if question else None
+        if owner:
+            alias = self._owner_alias(owner)
         if (not question or question.delivered is None or type(received) not in (float, int)
                 or not max(question.created, question.delivered) <= received <= now
                 or question.terms != self._terms(key, alias)):
             return Reply("No confirmed WYWO question is open. Send REG, wait for the terms, then reply YES within 10 min.")
-        blocked = self._blocked(key, alias)
+        blocked = self._blocked(key, alias, owner)
         if blocked:
             return Reply(blocked)
         _, _, _, _, defaults, selected = question.terms
         self.wywo.register_mentions(key, alias, now, initial_channels=defaults)
         self.db.execute("INSERT OR IGNORE INTO community_wywo VALUES(?,?)", (key, self.config.pilot_companion_key))
+        if owner:
+            self.db.execute("INSERT INTO wywo_pairs VALUES(?,?)", (owner, key))
+            scope = "Watching Public only." if selected is None else "Kept your watches."
+            return Reply(f"Paired for future mentions. {scope} WYWO ADD #name adds a channel. ? reads, M continues.")
         if selected is None:
             return Reply("Signed up for mentions only. Watching Public. WYWO ADD #name adds a channel. "
                          "WYWO CHANNELS lists watches. ? reads, M continues.")
@@ -190,6 +290,8 @@ class CommunityWYWO:
             return None
         self.prune(now)
         with self._atomic():
+            if command == "WYWO PAIR":
+                return self._claim(key, event, now)
             if command == "REG":
                 return self._ask(key, event.get("alias"), now)
             if command == "YES":
@@ -242,6 +344,7 @@ class CommunityWYWO:
         if reply.consent is not None:
             question = self.pending.get(key)
             return (question is not None and question.consent == reply.consent
+                    and (not question.owner or self._owner_alias(question.owner) == question.terms[0])
                     and 0 <= now - question.created < PROMPT_SECONDS
                     and self.config.wywo and question.terms == self._terms(key, question.terms[0]))
         if reply.held_id is None:
@@ -286,6 +389,35 @@ class CommunityWYWO:
             if channel in catalog and _eligible(config, key) and _usable(config, alias):
                 watches.setdefault(key, []).append(channel)
         return watches
+
+    def paired(self):
+        """The approved address is captured once. The partner has independent watches."""
+        config = self.config
+        if not config.wywo or config.hold_policy == "DISABLED" or len(config.users) != 1:
+            return None
+        owner, alias = next(iter(config.users.items()))
+        row = self.db.execute("""
+            SELECT p.partner FROM wywo_pairs p
+            JOIN registrations a ON a.public_key=p.owner
+            JOIN registrations b ON b.public_key=p.partner
+            JOIN community_wywo c ON c.public_key=p.partner
+            WHERE p.owner=? AND a.alias=? AND b.alias=a.alias AND c.station=? AND b.paused=0
+        """, (owner, alias, config.pilot_companion_key)).fetchone()
+        if row and _eligible(config, row[0]):
+            return owner, alias, row[0]
+
+    def collect_paired(self, event, now, pair):
+        owner, alias, partner = pair
+        if (event.get("type") != "channel" or event.get("shadow")
+                or any(k in event for k in ("trial_token", "visitor_key", "visitor_alias"))):
+            return "invalid paired scope"
+        if "all_posts" in event or "watch_owner" in event:
+            if event.get("all_posts") is not True or event.get("watch_owner") != owner:
+                return "invalid paired scope"
+            # A packet from the approved radio's all-post feed still needs
+            # to pass every ordinary single-mention check for the partner.
+            event = {k: v for k, v in event.items() if k not in ("all_posts", "watch_owner")}
+        return self.wywo.collect(event, now, visitor=(partner, alias))
 
     def collect(self, event, now):
         key, alias = event.get("visitor_key"), event.get("visitor_alias")

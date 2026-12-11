@@ -1,14 +1,34 @@
 """Compose a single solicited reply. Only the pilot governor can hand it to openHop."""
 
+import re
+
 import meshdiag_prompt as prompt
 
+from .community_wywo import pairing_text
 from .linkiq import correlate, observation_fields
 from .linktest import LinkTest
+from .wywo import printable
+
+
+PAIR_HELP = "Send WYWO PAIR or WYWO UNPAIR here. Use the pairing code only on the second radio."
+PAIR_UNAVAILABLE = "WYWO pairing is unavailable on this station."
+
+
+def _pairing(event):
+    """The native companion delivers pairing commands as plain DM questions."""
+    question = event.get("question")
+    if event.get("text") != "LLM ASK" or not isinstance(question, str):
+        return None
+    # Someone might paste just the code on the wrong radio. Keep it out of chat, too.
+    if re.fullmatch(r"[0-9a-fA-F]{12}", question.strip()):
+        return "INVALID"
+    return pairing_text(question)
 
 
 class LiveLinkTest:
     def __init__(self, shadow, config, settings, model, headroom, answers=None, reference=None, chat=None,
-                 welcome=None, describe=None, topic_shadow=None):
+                 welcome=None, describe=None, topic_shadow=None, pair_command=None):
+        self.pair_command = pair_command
         self.topic_shadow = topic_shadow
         # describe(question, services the last such answer was about, topic) gives (services,
         # text): the station's own answer to a question about what it offers
@@ -79,6 +99,23 @@ class LiveLinkTest:
             return None
         if obs is None:
             return None
+        pairing = _pairing(event)
+        if pairing is not None:
+            # The pilot checks follow_ups again after handing off a reply. A consent
+            # exchange never starts a tour or contributes text to chat or diagnostics.
+            event.pop("follow_ups", None)
+            if (via != "dm" or event.get("channel") is not None or event.get("public_channel")
+                    or event.get("shadow") or event["observation"].get("source") != "sx1262_rx"
+                    or event["request_id"] != event["packet_id"]
+                    or not re.fullmatch(r"[0-9a-f]{64}", event["request_id"])
+                    or not re.fullmatch(r"[0-9a-f]{32}", event["reception_id"])):
+                return None
+            if pairing not in ("WYWO PAIR", "WYWO UNPAIR"):
+                return PAIR_HELP
+            if self.pair_command is None:
+                return PAIR_UNAVAILABLE
+            reply = self.pair_command(event)
+            return reply if printable(reply, 150) else None
         ctx = self.shadow.context(ts, key)
         if key:
             # A grade is given only to a verified sender, in a DM, for their own signal.
@@ -254,6 +291,8 @@ class LiveLinkTest:
 
     def admitted(self, event, reply):
         """Charge local reply rules only when the governor attempted the handoff."""
+        if _pairing(event) is not None:
+            return
         via, verb = event["via"], event["text"]
         if via == "dm":
             identity = "dm:" + event["public_key"]

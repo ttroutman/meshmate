@@ -48,6 +48,16 @@ Community inboxes only collect mentions. An approved handset can separately cons
 | `CLEAR` | Delete your held posts and duplicate fingerprints. Keep your registration and watches. |
 | `LEAVE` | Delete your registration, watches, pending consent and inbox. Remove personal reply links and welcome records. For the approved handset this also clears chat and personal link histories. The operator's access list stays in place. |
 
+### Paired radios
+
+An approved handset can [invite one other radio](LIVE_HELP.md#pair-a-second-radio) to receive **future public mentions** of the same name. The first eligible key to redeem the code gets a consent prompt. That radio must acknowledge the prompt and confirm. A matching name alone grants no access. Keep the code private, even if both radios advertise the same name.
+
+The worker keeps the invitation in memory for up to ten minutes. It becomes unusable on redemption, replacement, cancellation or disconnect. The separate GUI can archive a DM containing the code under its normal message policy. MeshMate keeps pairing commands out of AI chat.
+
+After confirmation the database links both public keys, so the operator can associate the radios. Each inbox has independent watches, posts, expiry and reading progress. Pairing grants no access to the other radio's past messages, DMs, measurements or privileges.
+
+The approved radio can send `WYWO UNPAIR` to remove the link and stop future copies. Each registration still holds the shared mention name, so the operator may still infer the association. `LEAVE` on either radio ends pairing and deletes only that radio's registration and inbox. Send it from both radios if you want to remove both registrations.
+
 ## What else does the station keep?
 
 Each row has its own clock. **`CLEAR` and `LEAVE` cannot erase the GUI, radio or outside copies.** Even the deletion command can appear in the GUI archive.

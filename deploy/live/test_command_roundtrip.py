@@ -3,6 +3,7 @@
 import asyncio
 import json
 import queue
+import re
 import time
 import unittest
 from importlib.util import find_spec
@@ -1166,6 +1167,51 @@ class VisitorInboxRoundTrip(VisitorHarness):
 
     dynamic_watches = True
     visitor_wywo = True
+
+    def test_same_name_radios_pair_over_dm_and_read_independent_mentions(self):
+        for key in (self.native.peer, self.visitor_key):
+            self.native.bridge.contacts.update(Contact(public_key=key, name="Tester", out_path_len=0))
+        self.exchange(self.request("REG"))
+        self.assertIn("signed up", self.exchange(self.request("YES")))
+        feature = LiveLinkTestRoundTrip.live_feature(self)
+        feature.pair_command = self.desk.pair_command
+        self.session.linktest_live = feature.answer
+        self.session.linktest_admitted = feature.admitted
+
+        self.assertEqual(self.says("WYWO PAIR", self.phone), ["linktest_live"])
+        self.run_async(asyncio.sleep(REQUEST_GRACE_SECONDS + 0.01))
+        (invitation,) = self.after(2)
+        self.received_ack.clear()
+        self.run_async(self.phone.process_received_packet(invitation))
+        self.run_async(asyncio.wait_for(self.received_ack.wait(), 3))
+        self.assertEqual(self.pump(), ["ack"])
+        self.session.drain()
+        self.assertEqual(self.session.status()["last_delivery_state"], "ACKNOWLEDGED")
+        code = re.search(r"\bWYWO PAIR [0-9A-F]{12}\b", invitation.decrypted["text"])
+        self.assertIsNotNone(code)
+
+        def ask(command):
+            self.assertEqual(self.says(command), ["visitors", "visitor"])
+            (reply,) = self.after(2)
+            return self.reads(reply)
+
+        self.assertIn("YES", ask(code.group()))
+        self.assertFalse(self.desk.paired_channels())
+        self.assertIn("Paired", ask("YES"))
+        self.assertEqual(self.desk.paired_channels(), ("Public",))
+        self.now += 1
+        body = "@[Tester] meet at seven"
+        packet = PacketBuilder.create_group_datagram(
+            "Public", self.phone._identity, body, "Neighbor",
+            [{"name": "Public", "secret": pilot_events._public_key("Public").hex()}], self.now)
+        self.receive(packet)
+        self.assertEqual(self.pump(), ["channel"])
+        self.session.drain()
+        self.assertEqual(self.commands.aggregates()["held"], 2)
+        self.assertIn(body, ask("?"))
+        self.assertEqual(self.commands.aggregates()["held"], 1)
+        self.assertIn(body, self.exchange(self.request("?")))
+        self.assertEqual(self.commands.aggregates()["held"], 0)
 
     def test_visitor_only_receives_matching_mentions_and_consumes_them_on_ack(self):
         self.native.bridge.contacts.update(Contact(public_key=self.visitor_key, name="Lake", out_path_len=0))

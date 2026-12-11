@@ -63,7 +63,7 @@ import meshdiag_prompt as prompt
 from . import features
 from .chat import CONTROLS
 from .commands import is_privacy_command
-from .community_wywo import CommunityWYWO
+from .community_wywo import CommunityWYWO, pairing_text
 from .linkiq import correlate
 from .live_help import ACK_WINDOW, BUSY, STRAINED, ack_wait, fresh, quote_reason, send_reason
 from .storage import immediate
@@ -320,6 +320,44 @@ class VisitorDesk:
             return {}
         return self.community.watches()
 
+    def pair_command(self, event):
+        """Only a verified DM from the approved key can issue or cancel an invite."""
+        owner = event.get("public_key")
+        command = pairing_text(event.get("question"))
+        now = self.clock()
+        if (not self.wywo_ready() or not self.config.visitor_wywo or event.get("verified") is not True
+                or event.get("type") != "linktest_live" or event.get("via") != "dm" or event.get("shadow")
+                or event.get("text") != "LLM ASK" or command not in ("WYWO PAIR", "WYWO UNPAIR")
+                or owner not in self.config.users or event.get("recipient_key") != self.companion_key
+                or not fresh(event.get("received_at"), now, 30)
+                or self._repeat_inbox_request(dict(event, text="WYWO PAIR"))):
+            return None
+        if command == "WYWO PAIR" and (self.paused or not self.config.wywo or self.config.hold_policy == "DISABLED"):
+            return "WYWO pairing is unavailable."
+        self.watch_revision += 1
+        return self.community.pair_command(owner, command, now)
+
+    def _paired(self):
+        if self.paused or not self.wywo_ready():
+            return None
+        pair = self.community.paired()
+        if pair and self.transport.answers_visitor(pair[2]):
+            return pair
+
+    def paired_channels(self):
+        pair = self._paired()
+        return self.community.wywo.active_watches(pair[2]) if pair else ()
+
+    def collect_paired(self, event):
+        pair = self._paired()
+        if not pair:
+            return "collection disabled"
+        with immediate(self.db):
+            result = self.community.collect_paired(event, self.clock(), pair)
+        if result == "held":
+            self._count("mentions_held")
+        return result
+
     def collect(self, event):
         if (self.paused or not self.wywo_ready() or not self.config.wywo
                 or not self.transport.answers_visitor(event.get("visitor_key"))):
@@ -419,6 +457,13 @@ class VisitorDesk:
     def offer(self, event):
         """Decide what a visitor's message gets. The transport has checked the frame."""
         try:
+            if event.get("text") == "LLM ASK" and not event.get("shadow") and self.wywo_ready():
+                pairing = pairing_text(event.get("question"))
+                if pairing is not None:
+                    # Invitation claims never start an automatic welcome sequence.
+                    event = dict(event, text="WYWO PAIR", pair_code=pairing.removeprefix("WYWO PAIR "))
+                    event.pop("question", None)
+                    event.pop("follow_ups", None)
             if self._repeat_inbox_request(event):
                 return self._refused("duplicate request")
             return self._offer(event)
@@ -962,6 +1007,7 @@ class VisitorDesk:
         self.receipts.clear()
         if self.community is not None:
             self.community.pending.clear()
+            self.community.invite = None
         self.flush()
 
     def pause(self, paused):
@@ -975,6 +1021,7 @@ class VisitorDesk:
         if self.paused:
             if self.community is not None:
                 self.community.pending.clear()
+                self.community.invite = None
             if self.jobs:
                 self._count("refused:paused", len(self.jobs))
                 self.jobs.clear()

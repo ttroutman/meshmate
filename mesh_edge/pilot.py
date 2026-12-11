@@ -48,6 +48,7 @@ class PilotSession:
         self.watch_state = None
         self.visitor_watch_state = None
         self.visitor_watches = {}
+        self.paired_channels = ()
         self.watch_refresh = 0
         self.available_channels = []
         self.collect = collect
@@ -332,7 +333,7 @@ class PilotSession:
             self.last_visitor_error = type(exc).__name__
             return None
 
-    def _drain_visitors(self, generation):
+    def _drain_visitors(self, generation, paired=()):
         desk = self.visitors
         with self.lock:
             counts, self.visitor_counts = self.visitor_counts, {}
@@ -345,11 +346,19 @@ class PilotSession:
                 break
             if epoch == generation:
                 self._visitors(desk.acknowledge, tag)
+        # An approved-name mention and the paired radio's PAUSE or DEL can arrive
+        # on separate queues in one pass. Keep their arrival order without using
+        # any of the queue slots reserved for visitor DMs.
+        pending = []
         for _ in range(self.visitor_events.maxsize):
             try:
-                epoch, arrived, event = self.visitor_events.get_nowait()
+                pending.append(self.visitor_events.get_nowait())
             except queue.Empty:
                 break
+        if paired:
+            pending.extend(paired)
+            pending.sort(key=lambda item: item[1])
+        for epoch, arrived, event in pending:
             with self.lock:
                 valid = self.connected and epoch == self.generation == generation
             if not valid:
@@ -358,7 +367,8 @@ class PilotSession:
                 continue
             if event["type"] == "channel":
                 if time.monotonic() - arrived <= 5:
-                    self._visitors(desk.collect, event)
+                    collect = desk.collect if "visitor_key" in event else desk.collect_paired
+                    self._visitors(collect, event)
                 continue
             if time.monotonic() - arrived > 5:
                 self._visitors(desk.stale, event)
@@ -378,6 +388,7 @@ class PilotSession:
             self._visitors(desk.step)
 
     def _sync_wywo(self):
+        self.paired_channels = ()
         if self.wywo is None:
             return
         with self.lock:
@@ -395,12 +406,17 @@ class PilotSession:
             return
         self.wywo.all_posts_available = self.transport.wywo_all_posts_negotiated is True
         self.wywo.available_channels = self.transport.wywo_available
-        wanted = tuple(sorted(self.wywo.active_watches(self.transport.peer)))
+        wanted = self.wywo.active_watches(self.transport.peer)
         all_posts = tuple(sorted(self.wywo.active_all_post_watches(self.transport.peer)))
         # Rebuild the larger per-contact map only after a change or a refresh.
         desk = self.visitors
         community = desk is not None and desk.wywo_ready()
         if community:
+            # openHop routes this alias only on the approved stream. A paired
+            # inbox can watch other channels even when the primary is paused.
+            # Only the primary's own watches can ever request all posts.
+            if not desk.paused and self.wywo.config.wywo:
+                self.paired_channels = self._visitors(desk.paired_channels) or ()
             current = (epoch, session, self.wywo.available_channels, self.wywo.config.wywo,
                        desk.paused, desk.watch_revision)
             if current != self.visitor_watch_state or time.monotonic() >= self.watch_refresh:
@@ -408,6 +424,7 @@ class PilotSession:
                 self.visitor_watch_state = current
         else:
             self.visitor_watch_state, self.visitor_watches = None, {}
+        wanted = tuple(sorted(set(wanted).union(self.paired_channels)))
         state = (epoch, session, wanted, all_posts, self.visitor_watches)
         if state == self.watch_state and time.monotonic() < self.watch_refresh:
             return
@@ -417,6 +434,7 @@ class PilotSession:
         except (OSError, ValueError):
             self.wywo.all_posts_available = False
             self.wywo.available_channels = frozenset()
+            self.paired_channels = ()
             self.watch_state = None
             return
         self.wywo.available_channels = self.transport.wywo_available
@@ -440,6 +458,7 @@ class PilotSession:
                 if self.visitors is not None:
                     self._visitors(self.visitors.disconnected)
             self.active_generation = generation
+        paired = []
         for _ in range(self.events.maxsize):
             try:
                 epoch, arrived, event = self.events.get_nowait()
@@ -490,6 +509,13 @@ class PilotSession:
                 if event["type"] == "channel":
                     if self.collect:
                         self.collect(event)
+                    # Even an approved all-post frame must independently match
+                    # a single mention. The desk rechecks both keys and consent.
+                    if (event.get("channel") in self.paired_channels and event.get("public_channel") is True
+                            and "trial_token" not in event and "visitor_key" not in event
+                            and isinstance(event.get("text"), str)
+                            and self.wywo._address(event["text"])[0] == self.transport.peer):
+                        paired.append((epoch, arrived, event))
                 # Evaluate YES at reception. A later ACK for its prompt cannot
                 # retroactively authorize an early confirmation.
                 elif is_privacy_command(parse_command(event.get("text"))) or parse_command(event.get("text")) == "YES":
@@ -511,7 +537,7 @@ class PilotSession:
             if follow is not None and not self.retrying:
                 follow.step()
         if self.visitors is not None:
-            self._drain_visitors(generation)
+            self._drain_visitors(generation, paired)
             if self.visitors.wywo_ready():
                 self._sync_wywo()
 

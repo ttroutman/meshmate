@@ -74,11 +74,23 @@ Visitor access is off by default. For a limited trial use `--visitor-wywo on --v
 sudo bash deploy/live/update_commands.sh --visitor-wywo on --visitors open /root/visitor-review.txt
 ```
 
-Visitors also get basic help, tours, link tests and mesh reports. Registration requires a unique contact name and an acknowledged prompt. The community service holds up to 20 public mentions for each of 64 subscribers for up to the configured retention, capped at 72 hours. The station's `!hold` policy still applies. See the [DM guide](LIVE_HELP.md) and [privacy rules](PRIVACY.md).
+Visitors also get basic help, tours, link tests and mesh reports. Ordinary registration requires a unique contact name and an acknowledged prompt. The approved handset can [pair a second radio by DM](LIVE_HELP.md#pair-a-second-radio) when live DM link tests and community WYWO are available. The second key must be eligible for visitor replies. The community service holds up to 20 public mentions for each of 64 subscribers for up to the configured retention, capped at 72 hours. The station's `!hold` policy still applies. See the [DM guide](LIVE_HELP.md) and [privacy rules](PRIVACY.md).
 
 Verify `visitors.negotiated` matches the selected audience, `visitors.wywo_negotiated` is true and `wywo_watches.synced` is true. After arming, test with a second handset using `REG`, wait for the terms, reply `YES`, then check `WYWO CHANNELS`. After a matching public mention, send `?` by DM. Use `M` for more.
 
 For a temporary stop use `python3 -m mesh_edge visitors pause` from the active release as the service user. Use `visitors resume` to continue and `visitors status` for counts. **Decommissioning deletes affected inboxes.** This includes `--visitor-wywo off`, changing to visitor stage `off`, `count` or `shadow`, and removing keys from the permitted audience.
+
+## Visitor reply limits
+
+For a station where people try `PING` and `HELP` before signing up, six replies per radio and ten shared per rolling ten minutes leave room for `REG`, `YES`, a channel change and a first read. Run these commands from the active release as the service user to apply that profile.
+
+```sh
+python3 -m mesh_edge visitors limit all_per_10m 10
+python3 -m mesh_edge visitors limit per_10m 6
+python3 -m mesh_edge visitors status
+```
+
+These settings persist across restarts and leave daily and airtime limits unchanged. The software defaults are three per radio and six shared. Check the actual limits and refusal counts in `visitors status` before adjusting them.
 
 ## Validate and control replies
 
