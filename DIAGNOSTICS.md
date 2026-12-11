@@ -24,9 +24,21 @@ The archive reader opens SQLite read-only. When the worker lacks access to the d
 
 ## Read a traffic report
 
+DM [G3-Console](README.md#add-g3-console) `MESH` or ask `How busy is the mesh?` You can do this without registering for an inbox. Here’s a sample reply.
+
+> Mesh here, last 10 min: 3.2 packets/min heard, this station transmitting 2.4% of the time. Normal for this site.
+
+- **3.2 packets a minute** works out to about 32 packets in ten minutes. A packet could carry a message, an advert or a repeat of something the station already heard.
+- **2.4% transmitting** means the station spent about 14 seconds sending during those ten minutes. That includes forwarding other people’s traffic.
+- **Normal for this site** means the activity fits this station’s recent history. Another receiver across town might hear a very different mix.
+
+If the reply says **last minute**, the station only has enough recent data to give you a shorter view. A missing reading leaves a gap. It doesn’t mean the mesh went quiet.
+
+### How the operator can check the numbers
+
 `MESH` prefers the statistics RX rate and falls back to archive RX counts. It can report local TX airtime separately. A figure must have a sample within two minutes. For a ten-minute summary, each reported metric needs at least three measured minutes and matching coverage counts. Nine or ten measured minutes display as the full window. With less coverage, the reply gives the count or uses the latest minute for all figures. A normal activity assessment requires a recent traffic baseline.
 
-For example, a station receiving 30 packets per minute while transmitting 2% of the time spent an estimated 1.2 seconds of each minute sending. The RX observations include only what reached the receiver's meter. Interference, collisions and undecodable traffic can go unseen. These figures cannot establish total channel occupancy.
+Interference, collisions and undecodable traffic can go unseen. These figures cannot establish total channel occupancy.
 
 - **Hourly totals** cover the previous 60 completed minutes. Counter intervals count in the minute in which they ended. The first interval can straddle the hour boundary. Coverage is the measured interval duration divided by one hour, capped at 100%.
 - **Archive totals** count completed minutes with evidence. Keep these separate from the statistics totals to avoid counting the same traffic twice. Missing identifiers or flags leave the corresponding detailed counts unavailable.

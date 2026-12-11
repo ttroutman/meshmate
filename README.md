@@ -2,11 +2,17 @@
 
 MeshMate is a **proof-of-concept test system** for trying out new MeshCore features by direct message.
 
+In Austin, we run MeshMate on a [Radxa Cubie A7Z](https://docs.radxa.com/en/cubie/a7z) with 2 GB of RAM inside a [BQ Voyage Station G3](https://pro.bqvoy.com/product/motherboard-for-station-g3/). The board runs Debian 13 and uses openHop to control the G3’s SX1262 LoRa radio.
+
+[Add G3-Console](#add-g3-console) · [Set up your inbox](#send-your-first-dm) · [Explore other features](#what-else-can-i-try) · [Run MeshMate yourself](#run-meshmate-yourself)
+
+## While You Were Out
+
 Your radio was off all afternoon. Did anyone on `#austin` call for you?
 
-MeshMate gives you a **While You Were Out** (WYWO) inbox on Austin’s MeshCore network. Once you’ve signed up, DM `?` to **G3-Console** to read the first public mention it saved for you. Send `M` for more.
+Once you’ve signed up for **While You Were Out** (WYWO), DM `?` to **G3-Console** to read the first public mention it saved for you. Send `M` for more.
 
-Already have **G3-Console** in Contacts? [Send your first DM](#send-your-first-dm). If you see **G3-Rover** too, that’s the repeater. G3-Console is the bot that answers you.
+If you see two G3 contacts on Austin’s MeshCore network, **G3-Rover** is the repeater. **G3-Console** is the bot that answers your DMs.
 
 ## Add G3-Console
 
@@ -28,7 +34,7 @@ meshcore://contact/add?name=G3-Console&public_key=7bddde84b727ae01a05c92b4ed3dbb
 2. Tap **Contacts → G3-Console**, type `REG` and tap **Send**. Wait for the signup terms.
 3. If you agree, reply `YES` in the same DM within **10 minutes**. Your inbox starts when you see **“Signed up for mentions only.”**
 
-Just want to check your signal? Send `PING` instead of `REG`. No signup needed.
+Just want to [check your signal](LINKTEST.md#check-your-signal)? Send `PING` instead of `REG`. No signup needed.
 
 ## What gets saved?
 
@@ -49,7 +55,7 @@ G3-Console  1 held. #austin Rae? “@[Avery] We moved to the north gate.”
 
 The `?` after Rae’s name means the sender’s name is unverified. Once your radio acknowledges the last page, the post leaves your inbox. Senders can include `!nohold` to keep a post out.
 
-Your inbox holds **20 posts for up to 72 hours**. When it’s full, new mentions are skipped. WYWO keeps your name and public key until you [delete your registration](PRIVACY.md) with `LEAVE`.
+Your inbox holds **20 posts for up to 72 hours**. When it’s full, new mentions are skipped. WYWO keeps your name and public key until you [delete your registration](PRIVACY.md#while-you-were-out) with `LEAVE`.
 
 ## Useful DMs
 
@@ -57,20 +63,29 @@ Your inbox holds **20 posts for up to 72 hours**. When it’s full, new mentions
 | --- | --- |
 | `?` | Read your first saved mention. |
 | `M` | Get the next page or post. |
-| `WYWO CHANNELS` | See which channels you’re watching. |
+| `WYWO CHANNELS` | See [which channels you’re watching](LIVE_HELP.md#manage-an-inbox). |
 | `WYWO ADD #testing` or `WYWO DEL #testing` | Start or stop watching a public channel the station carries. |
 | `PAUSE` or `RESUME` | Stop or restart collection. |
 | `CLEAR` | Empty your inbox and keep your channel choices. |
 | `LEAVE` | Delete your inbox, watches and registration. |
-| `PATH` | See what G3-Console knows about your DM’s route. |
-| `MESH` | Find out how busy the mesh sounds at the station. |
-| `HELP` | See what else you can use. |
+| `HELP` | See what’s available to your radio. |
 
 **No reply?** Give it a minute. A new DM can replace a pending reply. Check that you picked G3-Console and advertised your radio.
 
-Visitors normally get up to three replies in ten minutes and ten a day. If you’ve hit that limit, wait before trying again. If your signup offer expired, send `REG` again.
+Visitors normally get up to three replies in ten minutes and ten a day. [How the reply limits work](LIVE_HELP.md#other-visitor-services) explains why the bot may go quiet. If your signup offer expired, send `REG` again.
 
-The [full DM guide](LIVE_HELP.md) also covers link history and local AI chat, available to the operator’s approved handset.
+## What else can I try?
+
+You can try these without an inbox. Send one DM at a time and wait for the reply. For a short introduction on your radio, send `TOUR`.
+
+| Ask G3-Console | Send | Read the example |
+| --- | --- | --- |
+| Can you hear me directly? | `PING` | [Whose signal did the station measure?](LINKTEST.md#check-your-signal) |
+| Which repeaters carried my message? | `PATH` | [Follow a message through two repeaters](LINKTEST.md#follow-your-route) |
+| Is the mesh busy around here? | `MESH` | [Make sense of a ten-minute MeshDiag report](DIAGNOSTICS.md#read-a-traffic-report) |
+| What do the numbers mean? | `What is SNR?` | [Try a few questions in plain English](LINKTEST.md#plain-questions) |
+
+The **operator’s approved handset** can also [compare signal readings over time with LinkIQ](LINKTEST.md#compare-signals-with-linkiq), [check for multiple routes](LINKTEST.md#more-tests-for-the-approved-handset) and [play a text adventure with the local AI](LINKTEST.md#chat-with-the-on-board-model). See the [full DM guide](LIVE_HELP.md#approved-handset) for commands and permissions.
 
 ## Run MeshMate yourself
 
@@ -99,7 +114,8 @@ The `mesh-edge` command and `mesh_edge` Python package remain available for exis
 
 </details>
 
-For a live station, start with [deployment and rollback](DEPLOYMENT.md). The reference setup uses a Linux Station G3 with openHop Repeater 1.1.5 and Core 1.1.4. Installing the Python package alone leaves your radio untouched.
+For a live station, [choose an installation path](DEPLOYMENT.md#choose-an-installation-path). Our G3 uses openHop Repeater 1.1.5 and Core 1.1.4. Installing the Python package alone leaves your radio untouched.
 
-- [Operator dashboard](GUI.md) · [Link tests and chat](LINKTEST.md) · [Diagnostics](DIAGNOSTICS.md) · [Radio measurements](RF_MEASUREMENT_SEMANTICS.md)
+- **Station operators** can [open the dashboard](GUI.md#open-the-panels), [offer community inboxes](DEPLOYMENT.md#community-wywo) and [restore DM replies after a reboot](DEPLOYMENT.md#restore-on-boot).
+- **Curious how it works?** [Follow a DM from arrival to reply](ARCHITECTURE.md#from-a-direct-message-to-a-reply) or [see how MeshMate interprets signal readings](RF_MEASUREMENT_SEMANTICS.md#identify-the-hop-first).
 - [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Third-party notices](THIRD_PARTY_NOTICES.md)

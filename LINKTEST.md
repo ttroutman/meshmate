@@ -2,29 +2,66 @@
 
 ## Interpret a link test
 
-Send a direct message to the companion. The reply describes what that station received. The return path may be different.
+Open a DM with [G3-Console](README.md#add-g3-console) and try either test below. Both work without a WYWO inbox. Each test describes the message you just sent. The reply can take a different route home.
 
-| Request | Evidence |
+### Check your signal
+
+Send `PING` or ask `Can you hear me?` A reply might start like this.
+
+> Pong, direct. I hear you at SNR -3.5 dB.
+
+**Direct** means G3-Console heard your radio itself. The signal-to-noise ratio (SNR) compares your signal with the noise at the receiver. Here the signal was 3.5 dB below the noise, yet the LoRa radio still decoded it.
+
+If a repeater passed your message along, the reading belongs to the last repeater in the chain. Before [comparing signal readings](RF_MEASUREMENT_SEMANTICS.md#read-a-signal-margin) from different spots, check that both say **direct**.
+
+### Follow your route
+
+Send `PATH`. Here’s an example from a message that went through two repeaters.
+
+> `you>2a>b6>me: 2 repeaters, each shown by the start of its ID`
+
+Read it left to right. Your radio reached `2a`. That repeater passed the message to `b6`, which sent it on to G3-Console. Any signal reading for this packet describes the trip from `b6` to G3-Console. Two repeaters can share the same short ID.
+
+**No route shown?** A saved route can leave the station without a list of [earlier hops](RF_MEASUREMENT_SEMANTICS.md#identify-the-hop-first). The DM still got through. You just can’t tell from that reply whether it went direct.
+
+### More tests for the approved handset
+
+If you’re wondering whether multiple repeaters can reach the station from your location, try `MULTI`. It waits six seconds for other copies of the same request. Seeing only one route means that’s all the station heard during that window.
+
+| Send | What you learn |
 | --- | --- |
-| `PING` | Available signal-to-noise ratio (SNR) and how the packet arrived |
-| `PATH` | Incoming route, hop count and any available short repeater identifiers |
-| `MULTI` | Distinct routes observed on copies of this request over six seconds |
-| `HEALTH` | Current station observations such as noise and transmit activity, when available |
-| `TRACE` | An availability notice when the station has no verified round-trip trace source |
+| `HEALTH` | What the station can currently measure, such as noise or time spent transmitting. |
+| `TRACE` | Whether a verified round-trip trace is available. A `PATH` reply alone only tells you about the trip in. |
 
-**Direct** means the receiver can attribute the observed transmission to your radio. **Relayed** means the signal reading belongs to the final hop into the station. A directed packet can arrive without the earlier path attached. Missing route information cannot establish a direct link. Short path identifiers can also refer to more than one repeater.
+## Compare signals with LinkIQ
 
-Visitors can use PING and PATH when offered. The other tests require the approved handset. See the [DM guide](LIVE_HELP.md) for permissions and [measurement details](RF_MEASUREMENT_SEMANTICS.md) for interpretation.
+Does your radio usually reach the station directly from home? On the approved handset, send `LINK` for a single reading or `LINK PATH` to see the route. To build a history as you use the radio, follow these steps.
+
+1. Send `LINK ON`. Read what the station will keep and for how long. If you agree, reply `YES` within ten minutes and wait for confirmation.
+2. Use your radio as usual. Later, send `LINK HIST`. Here’s a sample report.
+
+   > 24h: 8 msgs from you (8 direct, 0 via repeaters). Typical direct SNR -6 dB (8 readings).
+
+   All eight messages reached the station directly. LinkIQ needs at least three direct readings to report a typical value. Relayed messages still count toward the total.
+3. Send `LINK ADVICE` for help interpreting a reading. With five direct SNR samples, the station can compare it with your usual range.
+
+**To stop**, send `LINK OFF`. This deletes your LinkIQ history and any separately enabled detailed ping history. Your WYWO inbox stays in place. Read [what the station stores](PRIVACY.md#link-measurements-and-chat) or [how it compares readings](RF_MEASUREMENT_SEMANTICS.md#compare-observations-over-time).
 
 ## Plain questions
 
-Try `how many hops was that?`, `is the mesh busy?` or `what is SNR?` The service chooses from measurements, fixed explanations and enabled station features. Only explicit inbox commands such as `?` and `M` retrieve stored text.
+You don’t have to memorize the commands. Try one of these in a DM.
 
-With chat off, the station can ask a local model to classify a question the rules could not place. The response still comes from code. A separate TF-IDF classifier compares topic choices in memory. Its counters are diagnostic only and cannot change replies or enable services.
+- `What is SNR?` asks for an explanation of the signal reading.
+- `How busy is the mesh?` asks for a [local traffic report](DIAGNOSTICS.md#read-a-traffic-report).
+- `What can you do?` asks which services are available to you.
+
+Visitor questions use measured data and prepared explanations. For inbox contents, use `?` and `M` explicitly.
+
+On the approved handset, even with chat off, a local model can help identify the topic of an unfamiliar question. MeshMate still writes the reply from its own rules. A separate TF-IDF classifier compares topic choices in memory for diagnostics. Its results never change the reply.
 
 ## Chat with the on-board model
 
-When enabled for the approved handset, send `CHAT ON` and try a short exchange. Send each line separately.
+The approved handset can play a short game with the model running on the Radxa. Send `CHAT ON` and wait for confirmation. Then send the first line below. Once the model offers two choices, send the second line.
 
 ```text
 Let's play a text adventure. I'm in an abandoned moon base. Give me 2 choices.
