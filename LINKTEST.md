@@ -68,7 +68,9 @@ Let's play a text adventure. I'm in an abandoned moon base. Give me 2 choices.
 I pick the second option. What happens next?
 ```
 
-Model replies start with `AI:`. Each reply fits a single radio message. The context holds up to eight exchanges, fewer when messages are long, and expires after ten idle minutes. Restarting the worker or sending `CHAT OFF` clears that context. Use `CHAT` to check the setting.
+Model replies start with `AI:`. Each reply fits a single radio message. The worker uses up to eight exchanges, fewer when messages are long, and stops using them after ten idle minutes. Restarting the worker or sending `CHAT OFF` clears that context. Use `CHAT` to check the setting.
+
+The station operator can read your questions. G3’s dashboard can archive incoming chat DMs for 30 days, and the model server can cache prompts separately. [See what turning chat off does](PRIVACY.md#link-measurements-and-chat).
 
 The reference integration calls a local model server on `127.0.0.1:8080` with model identifier `qwen3-0.6b`. Weights and a server are optional and installed separately. The model has no web search, forwarding permission or access to held messages. It can make mistakes. Use `PING` and `PATH` for measured answers even during chat.
 

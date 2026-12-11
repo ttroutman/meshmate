@@ -6,6 +6,8 @@ In Austin, we run MeshMate on a [Radxa Cubie A7Z](https://docs.radxa.com/en/cubi
 
 [Add G3-Console](#add-g3-console) · [Set up your inbox](#send-your-first-dm) · [Explore other features](#what-else-can-i-try) · [Run MeshMate yourself](#run-meshmate-yourself)
 
+**Before you send a DM**, know that the station operator can read it. G3’s dashboard can keep incoming messages for 30 days, even a `PING` sent without signing up. [See what the operator can learn, what goes online and how to delete your data](PRIVACY.md).
+
 ## While You Were Out
 
 Your radio was off all afternoon. Did anyone mention you on `Public`?
@@ -30,7 +32,7 @@ meshcore://contact/add?name=G3-Console&public_key=7bddde84b727ae01a05c92b4ed3dbb
 
 ## Send your first DM
 
-1. Choose a unique name for your radio. If you’re new or just renamed it, tap the **signal icon** and send one **Flood Routed Advert**. This shares your contact on the mesh so G3-Console can recognize you and reply.
+1. Choose a unique name for your radio. Check your location settings first. Coordinates in an advert can appear on [public maps](PRIVACY.md#what-leaves-the-station). If you’re new or just renamed your radio, tap the **signal icon** and send one **Flood Routed Advert**. This shares your contact on the mesh so G3-Console can recognize you and reply.
 2. Tap **Contacts → G3-Console**, type `REG` and tap **Send**. Wait for the signup terms.
 3. If you agree, reply `YES` in the same DM within **10 minutes**. Your inbox starts when you see **“Signed up for mentions only.”**
 
@@ -63,6 +65,8 @@ The `?` after Rae’s name means the sender’s name is unverified. Once your ra
 
 Your inbox holds **20 posts for up to 72 hours**. When it’s full, new mentions are skipped. WYWO keeps your name and public key until you [delete your registration](PRIVACY.md#while-you-were-out) with `LEAVE`.
 
+The 72-hour limit applies only to the inbox copy. The original post can remain on other radios, in [station archives](PRIVACY.md#what-else-does-the-station-keep) and on public sites.
+
 ## Useful DMs
 
 | Send | What happens |
@@ -73,7 +77,7 @@ Your inbox holds **20 posts for up to 72 hours**. When it’s full, new mentions
 | `WYWO ADD #testing` or `WYWO DEL #testing` | Start or stop watching a public channel the station carries. |
 | `PAUSE` or `RESUME` | Stop or restart collection. |
 | `CLEAR` | Empty your inbox and keep your channel choices. |
-| `LEAVE` | Delete your inbox, watches and registration. |
+| `LEAVE` | Delete your MeshMate inbox, watches and registration. [What remains?](PRIVACY.md#reply-records) |
 | `HELP` | See what’s available to your radio. |
 
 **No reply?** Give it a minute. A new DM can replace a pending reply. Check that you picked G3-Console and advertised your radio.

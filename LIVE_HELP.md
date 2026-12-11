@@ -1,5 +1,7 @@
 # Using MeshMate by DM
 
+**Before you message the bot**, check your radio’s location settings. An advert can share your coordinates. The operator can read DMs to the bot, and G3’s separate dashboard can archive them for 30 days even without signup. [Read the privacy guide](PRIVACY.md).
+
 In the MeshCore app, open the companion contact named by the operator. The repeater and the companion can have different names and keys on the same board. Send `HELP` in a direct message to the companion to see what you can use. Commands ignore case. Send one line at a time and wait for a reply.
 
 ## Sign up for community WYWO
@@ -29,7 +31,7 @@ Registering again keeps your choices, even if you’ve removed every channel. If
 | `WYWO DEL #trail` | Stop watching that channel. Previously saved items remain readable. |
 | `PAUSE` and `RESUME` | Stop and restart collection. Posts from the gap are skipped. |
 | `CLEAR` | Remove held posts while keeping your registration and watches. |
-| `LEAVE` | Delete your registration, subscriptions and inbox. See [other data affected](PRIVACY.md). |
+| `LEAVE` | Delete your registration, subscriptions and inbox. [Separate archives and public copies remain](PRIVACY.md#what-else-does-the-station-keep). |
 
 Every inbox has room for 20 posts. When full, it skips additional posts until space opens. Expiry is set by the station, with a 72-hour maximum. Community access supports up to 64 subscribers. Your registration stays active after the messages expire.
 

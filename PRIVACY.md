@@ -1,63 +1,102 @@
-# Privacy and consent
+# Privacy on G3-Console
 
-MeshMate runs on the station computer. The passive profile collects station diagnostics. An operator can separately enable direct messages, public channel watches, link history and local AI. Send `HELP` by direct message to see which services your handset can use.
+**Assume the station operator can read anything you DM to G3-Console.** MeshCore encrypts the message on its way to the contact you chose. G3-Console is that contact. The station decrypts it, and its separate MeshCore GUI can save the readable text for **30 days**. This can happen before you sign up, even if the bot never replies.
 
-**A private inbox means the station limits retrieval to your handset key.** The original mention is public. The station operator can read the local database. When the operator enables the public `#bot` link test, everyone on that channel can also read the requests and replies. Use direct messages for personal commands.
+**The 72-hour limit covers a saved mention in your While You Were Out inbox.** The original public post, the DM you send to retrieve it and other people's copies can last longer.
+
+We checked the Austin G3's settings and software on **December 11, 2026**. The times below are cleanup settings. A stopped service, a restart, a bad clock or a failed cleanup can leave older records. Other stations can choose different settings. See [how we checked](docs/privacy-audit.md) for the evidence and limits of this review.
+
+[Who can see what](#who-can-see-what) · [Inbox controls](#while-you-were-out) · [Station archives](#what-else-does-the-station-keep) · [Internet reports](#what-leaves-the-station) · [Deletion requests](#how-to-ask-for-deletion)
+
+## What if I only send PING?
+
+1. **You advertise your radio.** Anyone who hears the advert can learn your radio name and public key. Check your location settings first. If you include coordinates, they can appear on public maps.
+2. **You DM `PING`.** The station can match your key to a contact, read the word `PING` and see when it arrived. A direct reception measures your signal at G3. On a relayed message, G3 measures the last transmitter.
+3. **The bot answers.** You have no WYWO registration. MeshMate can still record a reply against a code linked to your key for 24 hours. The GUI can archive the incoming DM. The repeater can keep and report the encrypted radio packet independently.
+
+No signup, chat session or successful reply is needed for the station to receive traffic. Avoid sending passwords, private keys, exact locations or anything you would be uncomfortable sharing with the operator.
+
+## Who can see what?
+
+| Who | What they can learn |
+| --- | --- |
+| Someone else on the mesh | They can hear public posts and adverts. Another handset cannot open your inbox by copying your display name. Access follows the authenticated handset key. Anyone who obtains your private key could impersonate that radio. |
+| A repeater or radio listener | They may see timing, packet type, length, short address identifiers, signal, acknowledgements and route information. Forwarding an encrypted DM between two other radios does **not** give G3 the text or their private keys. This assumes the endpoints and their keys are secure. |
+| The G3 operator | The station can read DMs addressed to it, its own replies, posts on channels it can decode and saved inbox items. It can associate an authenticated contact's full public key with names, times, routes, watches and any location advertised. |
+| Someone with access to the computer | The MeshMate panels show summaries such as inbox counts and ages. A person with sufficient host access can also read the underlying database, archives, configuration, logs and available backups, inspect live traffic or change future collection. |
+
+A public key identifies a radio identity. By itself it doesn't establish a real name, phone number or home address. Reusing it across name changes can link activity. Repeated observations can suggest a routine or approximate location. Short route identifiers can collide, signal strength alone cannot pinpoint you, and a delivery acknowledgement doesn't prove anyone read the message. A DM doesn't grant access to your phone, contact list, other conversations or unsent location history.
+
+Treat `Public` and hashtag channels as public. Anyone who knows a hashtag can derive its channel key. A private group is readable by every key holder, including a station given that key. See the MeshCore [packet format](https://docs.meshcore.io/packet_format/) and [message and advert fields](https://docs.meshcore.io/payloads/).
 
 ## While You Were Out
 
-Send `REG` by direct message and read the offer before sending `YES`. The station must receive a delivery acknowledgement for the matching offer before your confirmation arrives. The offer expires after ten minutes. A different reply or a change in the terms cannot authorize collection.
+**Signing up.** DM `REG`, read the offer and send `YES` within ten minutes if you agree. The station must first receive your radio's acknowledgement of the offer. It saves your full public key, display name, consent terms, start time, watches and pause setting. Community registrations also identify the station. These records survive restarts and have no automatic inactivity expiry. The signup offer covers WYWO. The station's other archives and reporting operate independently.
 
-On registration MeshMate stores the handset's full public key, display name, consent settings, start time and watched channels. Community registrations also record the station key. These records persist across restarts. Message expiry does not cancel registration.
+**What qualifies.** New community inboxes start on the built-in `Public` channel alone. G3 saves new posts it hears on your watched channels that begin with a single mention such as `@[Avery]`. There is no backfill. Channel sender names are unverified. An ambiguous name can prevent collection. After a rename, advertise a unique name and register again with the same key.
 
-- Only new posts the station hears on eligible public channels can qualify. In mentions mode a post must begin with one `@[Name]` address. Some stations also require `!hold`. Channel sender names are unverified.
-- A sender can include the standalone marker `!nohold` to exclude a post from WYWO. This applies even to an approved handset that has separately confirmed `WYWO ALL`. Community inboxes always use mentions only.
-- Each inbox holds up to 20 posts. When full, it skips new posts. A saved item includes the original text, channel, displayed sender, recipient key, receipt and expiry times, and reading position. A per-recipient digest prevents duplicate collection.
-- The default retention is 24 hours and the maximum is 72 hours. A shorter station limit also shortens existing entries. A later increase cannot extend them.
-- The station answers `?` and `M` by direct message to the requesting key. An acknowledged page advances the reading position. The final acknowledgement deletes the post. A duplicate digest can remain until expiry. If delivery is uncertain, ask again before expiry.
+Community inboxes only collect mentions. An approved handset can separately consent to collect **all posts** on a watched public channel. Some stations require senders to include `!hold` for mentions. G3 accepts the mention alone. A standalone **`!nohold`** in a post excludes it from both WYWO modes. Everyone listening can still receive, archive or share the original.
 
-| Send by DM | Effect |
+**What stays.** Each inbox holds up to **20 posts** and skips new ones while full. Each item includes the text, sender label, channel, recipient key, receipt and expiry times and reading position. On G3 it expires within **72 hours of receipt**. The software default is 24 hours. Reducing the limit shortens existing holds. Raising it doesn't extend them.
+
+| DM | What changes in MeshMate |
 | --- | --- |
-| `WYWO CHANNELS` | See your watches. Before community signup, the only starting channel is the built-in `Public`. |
-| `WYWO ADD #name` or `WYWO DEL #name` | Change future collection. Removing a watch leaves earlier posts readable. |
-| `WYWO MENTIONS` | Keep future collection to mentions. Existing saved posts remain. |
-| `PAUSE` or `RESUME` | Stop or restart future collection while keeping your settings. |
-| `CLEAR` | Erase held posts and duplicate records. Your subscription stays active. |
-| `LEAVE` | Remove your registrations, held posts, pending consent, watches, chat preference and personal histories. |
+| `?` then `M` | Read a page at a time. Acknowledging the last page removes the saved post. A duplicate-detection fingerprint can remain until expiry. An unacknowledged page can return. |
+| `WYWO CHANNELS`, `WYWO ADD #austin`, `WYWO DEL #austin` | List or change your watches. Removing a channel stops future saves and leaves earlier posts readable. |
+| `WYWO MENTIONS` | Switch future saves to mentions. Earlier posts remain. |
+| `PAUSE` or `RESUME` | Stop or restart collection. Existing posts continue to age. |
+| `CLEAR` | Delete your held posts and duplicate fingerprints. Keep your registration and watches. |
+| `LEAVE` | Delete your registration, watches, pending consent and inbox. Remove personal reply links and welcome records. For the approved handset this also clears chat and personal link histories. The operator's access list stays in place. |
 
-A deletion command has to reach the worker. It can take effect even if the radio cannot send confirmation. If you hear nothing, retry after the ten-minute rate window or ask the operator to delete your data by full public key. A changed handset key cannot retrieve an old inbox.
+## What else does the station keep?
 
-## People the station has not approved
+Each row has its own clock. **`CLEAR` and `LEAVE` cannot erase the GUI, radio or outside copies.** Even the deletion command can appear in the GUI archive.
 
-MeshMate calls other contacts visitors. The companion needs a contact key to authenticate their messages. The operator chooses the visitor stage independently of community WYWO.
+| Where on G3 | What can be stored | Cleanup setting or limit |
+| --- | --- | --- |
+| MeshCore GUI | Readable incoming DMs and channel messages, sender name or key prefix, time, direction, channel, signal and available path details | **30 days** for messages, **14 days** for reception logs. Cleanup runs after each 24 hours of worker uptime. |
+| GUI contacts and repeater records | Cached contacts, repeater statistics and configuration readings when collected | **90 days** of inactivity for contacts, **90 days** for statistics, **365 days** for configuration readings |
+| openHop repeater | Raw radio packets, adverts, timestamps, paths and reception measurements. Encrypted DMs remain encrypted in the raw packet. | **31 days**, with a cleanup check about every six hours of uptime |
+| G3-Console companion | Contact keys, names, routes and advertised positions. A separate queue can hold decoded messages awaiting delivery to an app. | Up to **1,000 contacts** and **512 queued events**. Capacity limits give no fixed deletion date. Optional openHop decoded message history was off. The GUI archive was on. |
+| System logs, model caches, exports and backups | Depending on settings these may include identifiers, text or older copies of deleted data. | No verified maximum lifetime. |
 
-| Stage | Handling of visitor messages |
-| --- | --- |
-| `off` | The station plugin drops visitor DMs before they reach the worker. |
-| `count` | Only counts reach the worker. |
-| `shadow` | The worker evaluates replies in memory and keeps aggregate counts. It transmits nothing to visitors. |
-| `named` | Listed keys can receive replies. Other contacts stay in shadow. |
-| `open` | Any contact the companion can authenticate may request visitor services, subject to route and airtime limits. |
+The MeshMate login covers its own panels. G3's host GUI also has a read-only API that doesn't require a login. Anyone who can reach it may see public posts, routes, node names, key prefixes, advertised coordinates, statistics and even private channel **names**. Its message list selects channel slot zero and names beginning with `#`. It is designed to exclude DMs. Mislabeling a private channel can expose its posts. [How the GUI decides what's public](docs/privacy-audit.md#the-gui-and-its-api).
 
-Community WYWO requires a separate setting in `named` or `open`. It allows up to 64 registrations. The station looks up the current contact name using the authenticated key. Duplicate or ambiguous names block new collection. After a name change, advertise a unique name and repeat registration with your original key. A display name alone never grants access to an inbox.
+### Reply records
 
-Visitor reply records use a keyed hash of the public key. The station retains reply timing, airtime, delivery status and recent-contact records for 24 hours, welcome records for 30 days and aggregate daily counts for 14 days. A station administrator with the database and a candidate key can correlate the hash. Registered inboxes separately retain the full key as described above.
+If you're using the community service, MeshMate treats you as a visitor even after you register. It stores a keyed hash of your public key alongside reply timing, type, a request fingerprint, airtime and delivery state. This record omits the DM text. The station can match a known key to the hash using a secret in the same database. That lets the operator link replies to your radio.
 
-`LEAVE` removes the visitor's welcome and recent-contact records and unlinks reply records from that person. The station keeps timing and airtime for global rate accounting. In-memory duplicate and rate checks can last ten minutes. An operator pause preserves existing registrations and stops new visitor collection. Removing access through the installed community policy purges affected inboxes on worker startup. Switching to `off`, `count` or `shadow` also clears identifiable visitor ledger records.
+- Recent contacts and reply records last **24 hours**. A welcome marker can last **30 days**. Daily totals cover today and the previous **14 UTC dates**.
+- `LEAVE` removes recent and welcome records and detaches your identifier and request fingerprint from reply accounting. Timing and airtime remain for the rest of the daily window. Short-lived duplicate and rate checks can still apply for **ten minutes**.
+- Approved handset reply records can include the full key, request fingerprint and page progress for **one day**. The welcome setting can persist until removal. Some station-wide counters have no scheduled reset.
 
-## Link measurements and chat
+### Link measurements and chat
 
-- **Current signal** — `LINK` can report a current reception without history. After `LINK ON` and confirmed consent, LinkIQ stores hourly counts, direct signal statistics, hop counts, acknowledgement outcomes and duplicate digests under the approved key. The default is 24 hours and the maximum is seven days. Whole-hour expiry can remove a sample up to an hour early.
-- **Detailed ping history** — A separate operator action with participant consent can retain up to 1,024 recent pings per approved key for 30 days. Records can include time, signal, hops, path prefixes and packet, radio profile and route digests. `LINK OFF` revokes both histories and deletes their records.
-- **Chat** — `CHAT ON` saves the approved key and activation time. The worker keeps up to eight recent exchanges in memory and stops using them after ten idle minutes. `CHAT OFF` and `LEAVE` clear the preference and conversation. A worker restart clears the conversation. Chat text stays out of the MeshMate database.
-- **Model inputs** — The local model receives the question and, for chat, recent conversational context. With chat off, an unresolved plain question may still be sent to the local model for topic selection. The worker excludes account metadata, measured readings and inbox contents from chat prompts. Anything you type can itself contain personal information. The model server may cache its last prompt independently. The optional TF-IDF comparison retains aggregate counts and timing in memory. Visitor questions bypass the model.
+**LinkIQ.** The approved handset can request a current reading without enabling history. After `LINK ON` and confirmation, hourly counts, signal, hops, acknowledgement results and duplicate fingerprints can be tied to the key across requests. G3 keeps **24 hours**. Other stations can choose up to seven days. Whole-hour cleanup can drop a sample up to an hour early.
 
-## Station records and external copies
+Detailed ping history requires separate operator action and participant consent. It can hold the newest **1,024 pings per key for up to 30 days**, including time, signal, hops, path prefixes and packet, profile and route fingerprints. `LINK OFF` deletes both histories. Their consent settings otherwise persist until revoked.
 
-The approved handset's reply ledger keeps request digests, identifiers, timestamps, airtime and outcomes for a rolling day. `LEAVE` unlinks personal debits while preserving global limits. It also removes the welcome marker. The operator's access policy remains in effect.
+**Local chat.** Visitor questions bypass the model. `CHAT ON` saves the approved key and activation time. The worker keeps up to eight exchanges in memory and stops using them after ten idle minutes. A restart loses the conversation but keeps the preference. `CHAT OFF` clears both. Neither a timeout nor a restart guarantees erasure from memory, the model server's cache or the GUI.
 
-MeshDiag keeps minute aggregates for one day, quarter-hour aggregates for seven days and hourly aggregates and findings for 30 days. Topology summaries expire after a day. The optional repeater catalogue can retain advertised infrastructure keys, names and coordinates for a day after the last sighting. Operator markers default to 365 days. Keep personal details out of marker descriptions.
+The local model receives the question and relevant conversation. MeshMate doesn't automatically include contacts, link history or inbox contents in chat prompts. It can still send an unfamiliar approved-handset question to the local model for topic selection with chat off. The separate TF-IDF comparison keeps aggregate timing and counts in memory. [More on the model](LINKTEST.md#chat-with-the-on-board-model).
 
-The worker uses an owner-private SQLite database with secure deletion enabled. Expiry routines run while the worker is running. Treat the database, configuration, operator credentials and backups as sensitive. Application deletion cannot erase flash remnants, snapshots, independently retained openHop or GUI archives, companion contact lists, other radios' copies or public posts already transmitted. Operators should review those systems separately.
+### Station diagnostics
 
-[Command guide](LIVE_HELP.md) · [Architecture](ARCHITECTURE.md) · [Security](SECURITY.md)
+MeshDiag keeps minute summaries for **one day**, 15-minute summaries for **seven days**, and hourly summaries and findings for **30 days**. Topology summaries and optional infrastructure records, including advertised keys, names and coordinates, generally age out after **one day**. Operator annotations default to **365 days**. A quiet period with only one active radio can make even an aggregate easy to associate with a person.
+
+## What leaves the station?
+
+G3's openHop repeater is configured to report packets and station status to **MeshTexas** and **Comchan** over the internet. Reports can include the raw packet, time, observer, path and signal. Encrypted DMs travel in these reports as ciphertext. Public posts and adverts may be decoded and displayed. This reporting runs independently of MeshMate registration and does not upload the WYWO database or the GUI's readable DM archive.
+
+- [MeshTexas's privacy policy](https://meshtexas.org/privacy/) lists seven days for packets and three days for backups. An inactive node's name, key and last location can remain listed. The policy explains how to request hiding. Hiding a listing doesn't stop radio reception.
+- [Comchan's retention policy](https://comchan.net/learn/security/) lists seven days for packets and up to three additional days in backups. A node moves to an inactive list after four days. [Other subscribers can receive the live feed](https://comchan.net/observers/).
+
+Those are the services' published policies. We didn't audit their storage. Other observers, subscribers and radios can keep their own copies.
+
+## How to ask for deletion
+
+Send `LEAVE` from the original key. It must reach the worker and can succeed even if confirmation doesn't reach you. If the station stays silent, try again after the ten-minute rate window. If you lost the key or need help with another archive, contact the operator privately. Identify the station, your **public** key, approximate time and which copies concern you. Never send your private key. Ask outside services about their copies directly.
+
+For a suspected disclosure, follow [private reporting instructions](SECURITY.md). Please keep names, keys, messages and screenshots out of public issues.
+
+[DM guide](LIVE_HELP.md) · [Technical review and operator checks](docs/privacy-audit.md) · [Architecture](ARCHITECTURE.md)

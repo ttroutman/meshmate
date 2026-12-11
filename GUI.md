@@ -43,7 +43,9 @@ Use **Refresh** to request a new summary. Review the exact key and scope before 
 
 Use **Lock** before stepping away. Each browser page requires its own login. Access expires after ten minutes of inactivity or on disconnect. Each request checks the credential again. The GUI expects a regular owner-only token file owned by its service account. Check the token file permissions and the worker's socket if access fails.
 
-The login covers these panels only. The host GUI may expose message archives, contacts, coordinates and channel names through its own pages or APIs. Check its access controls separately. Processes running as the worker account can reach the administration socket directly. See [privacy](PRIVACY.md) and [security](SECURITY.md).
+The login covers these panels only. Processes running as the worker account can reach the administration socket directly. The host GUI can store [readable incoming DMs in a separate archive](PRIVACY.md#what-else-does-the-station-keep). Locking MeshMate leaves that archive in place.
+
+Restrict access to the whole GUI and its API. In the version used on G3, the read-only API can expose posts from slot zero and channels named with a leading `#`, advertised coordinates and channel names without a MeshMate login. [Check the GUI and its API](docs/privacy-audit.md#the-gui-and-its-api) and review [operating precautions](SECURITY.md#operating-precautions).
 
 ## Test and remove
 
