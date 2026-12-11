@@ -2,6 +2,10 @@
 
 MeshMate is a **proof-of-concept test system** for trying out new MeshCore features by direct message.
 
+Our goal is **practical message storage that respects your privacy and uses mesh airtime efficiently**. You opt in and choose which channels to watch. MeshMate sends you saved mentions only when you ask for them.
+
+[ttroutman](https://github.com/ttroutman) welcomes feedback, ideas and bug reports. [Open a GitHub issue](https://github.com/ttroutman/meshmate/issues/new) to share what worked, what didn’t or what you’d change. Please [report sensitive issues privately](SECURITY.md).
+
 In Austin, we run MeshMate on a [Radxa Cubie A7Z](https://docs.radxa.com/en/cubie/a7z) with 2 GB of RAM inside a [BQ Voyage Station G3](https://pro.bqvoy.com/product/motherboard-for-station-g3/). The board runs Debian 13 and uses openHop to control the G3’s SX1262 LoRa radio.
 
 [Add G3-Console](#add-g3-console) · [Set up your inbox](#send-your-first-dm) · [Explore other features](#what-else-can-i-try) · [Run MeshMate yourself](#run-meshmate-yourself)
