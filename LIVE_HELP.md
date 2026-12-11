@@ -7,7 +7,7 @@ In the MeshCore app, open the companion contact named by the operator. The repea
 While You Were Out (WYWO) stores new public mentions the station hears while you are away. The operator must enable this service for your contact.
 
 1. Give your handset a unique display name. Advertise your contact so the station can recognize your key and learn a route back.
-2. DM `REG`. Check the proposed channels, collection rule and expiry. The station needs an acknowledgement from your handset for this prompt.
+2. DM `REG`. Your first inbox starts on the built-in `Public` channel only. Check the collection rule and expiry. The station needs an acknowledgement from your handset for this prompt.
 3. If you agree, send `YES` within ten minutes. Wait for confirmation before expecting new mentions. If there is no active offer, send `REG` again.
 4. DM `?` to read the first saved item. Send `M` for the next page of a long post or the next item. An unacknowledged page can appear again.
 
@@ -16,6 +16,10 @@ A public message must start with a single explicit mention. For a handset called
 Ordinary conversation, ambiguous names and posts from before registration are excluded. If you rename the handset, advertise again and repeat registration with the same key. A different key cannot take over an existing inbox. The station may miss packets, and anyone who can post to a public channel can type a display name. Treat sender labels as unverified.
 
 ## Manage an inbox
+
+To get mentions from another channel, DM `WYWO ADD #austin` or substitute a channel the station carries. Wait for confirmation before adding another. Only new posts count. The built-in `Public` channel and `#public` are separate channels.
+
+Registering again keeps your choices, even if you’ve removed every channel. If you send `LEAVE` and later sign up from scratch, you start with `Public` alone.
 
 | Send | Effect |
 | --- | --- |

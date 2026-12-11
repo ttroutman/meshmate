@@ -22,11 +22,14 @@ class VisitorMail(DeskCase):
 
     def enroll(self, key=VISITOR):
         self.assertIn("YES", self.answered("REG", key))
-        self.assertIn("mentions only", self.answered("YES", key))
-        self.assertIn(key, self.desk.watches())
+        confirmation = self.answered("YES", key)
+        self.assertIn("mentions only", confirmation)
+        self.assertIn("Public", confirmation)
+        self.assertIn("WYWO ADD", confirmation)
+        self.assertEqual(self.desk.watches()[key], ["Public"])
 
     def post(self, text="meet at seven"):
-        event = dict(type="channel", public_channel=True, channel="#austin", visitor_key=VISITOR,
+        event = dict(type="channel", public_channel=True, channel="Public", visitor_key=VISITOR,
                      visitor_alias="Lake", sender="Neighbor", timestamp=self.now, packet_id="ef" * 32,
                      text="@[Lake] " + text)
         return self.desk.collect(event)

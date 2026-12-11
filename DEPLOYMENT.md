@@ -66,7 +66,9 @@ Each of the following is a separate policy change. Apply only the options you in
 
 ## Community WYWO
 
-Start with a working command release, DM link tests, WYWO enabled and at least one default public channel. Visitor access is off by default. For a limited trial use `--visitor-wywo on --visitors named` followed by one to four full visitor public keys. For all known contacts, prepare a private dated review documenting who was consulted and the decision on visitor replies and inbox retention. Then run
+Start with a working command release, DM link tests and WYWO enabled. Include the built-in `Public` channel in the commissioned channel list and verify it in slot 0. New community inboxes start on `Public` alone. If it’s unavailable, signup waits until it’s restored. Other configured channels remain available for people to add individually. Existing subscriptions and the approved handset’s defaults are unchanged.
+
+Visitor access is off by default. For a limited trial use `--visitor-wywo on --visitors named` followed by one to four full visitor public keys. For all known contacts, prepare a private dated review documenting who was consulted and the decision on visitor replies and inbox retention. Then run
 
 ```sh
 sudo bash deploy/live/update_commands.sh --visitor-wywo on --visitors open /root/visitor-review.txt

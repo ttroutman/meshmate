@@ -22,6 +22,7 @@ COMMANDS = frozenset(("REG", "YES", "?", "M", "PAUSE", "RESUME", "CLEAR", "HELP 
 UNREGISTERED = "You have no WYWO inbox. Send REG to sign up for public mentions."
 UNAVAILABLE = "WYWO needs a unique contact name. Check your name, send your advert and try REG again."
 FULL = "WYWO sign-up is full. Please try again later."
+NO_PUBLIC = "The built-in Public channel is unavailable. Please ask the operator before signing up."
 HELP = ("WYWO saves public mentions of you. REG asks first. ? reads, M continues. "
         "Send HELP WYWO CHANNELS or HELP WYWO MORE.")
 HELP_MORE = ("PAUSE stops saving, RESUME starts again. CLEAR erases held mentions. "
@@ -107,10 +108,16 @@ class CommunityWYWO:
             if not 0 <= now - question.created < PROMPT_SECONDS:
                 del self.pending[key]
 
+    def _signup_channels(self):
+        # Regional channels are opt-in, even when the approved handset watches them.
+        if "Public" in self.config.channels and "Public" in self.wywo.catalog():
+            return ("Public",)
+        return ()
+
     def _terms(self, key, alias):
         config = self.config
         return (alias, config.pilot_companion_key, config.hold_policy, config.retention_hours,
-                tuple(sorted(config.channels)), self.wywo.saved_channels(key))
+                self._signup_channels(), self.wywo.saved_channels(key))
 
     def _blocked(self, key, alias):
         config = self.config
@@ -127,8 +134,8 @@ class CommunityWYWO:
             if (self.wywo.saved_channels(key) is not None or self.db.execute(
                     "SELECT 1 FROM held_messages WHERE public_key=?", (key,)).fetchone()):
                 return UNAVAILABLE  # Existing data for a different role never joins a new inbox.
-            if not config.channels:
-                return "WYWO has no default channels. Please ask the operator."
+            if not self._signup_channels():
+                return NO_PUBLIC
             if self.db.execute("SELECT count(*) FROM community_wywo").fetchone()[0] >= MAX_MEMBERS:
                 return FULL
         return None
@@ -144,12 +151,9 @@ class CommunityWYWO:
         what = "!hold mentions" if policy == "EXPLICIT_HOLD" else "@mentions"
         prompt = (f"Keep key/name until LEAVE. Save 20 public {what} on {where} up to {hours}h? "
                   "Names unverified. CLEAR deletes posts. YES in 10 min.")
-        if not printable(prompt, 150) and selected is None:
-            prompt = (f"Keep key/name until LEAVE. Save 20 public {what} up to {hours}h? "
-                      "WYWO CHANNELS lists defaults. Names unverified. CLEAR erases posts. YES in 10m.")
         if not printable(prompt, 150):
             self.pending.pop(key, None)
-            return Reply("The sign-up terms are too long. Ask the operator to shorten the default channel list.")
+            return Reply("The sign-up terms are too long. Please ask the operator.")
         if key not in self.pending and len(self.pending) >= MAX_MEMBERS:
             return Reply(FULL)
         question = self.pending.get(key)
@@ -169,8 +173,12 @@ class CommunityWYWO:
         blocked = self._blocked(key, alias)
         if blocked:
             return Reply(blocked)
-        self.wywo.register_mentions(key, alias, now)
+        _, _, _, _, defaults, selected = question.terms
+        self.wywo.register_mentions(key, alias, now, initial_channels=defaults)
         self.db.execute("INSERT OR IGNORE INTO community_wywo VALUES(?,?)", (key, self.config.pilot_companion_key))
+        if selected is None:
+            return Reply("Signed up for mentions only. Watching Public. WYWO ADD #name adds a channel. "
+                         "WYWO CHANNELS lists watches. ? reads, M continues.")
         return Reply("Signed up for mentions only. ? reads, M continues. WYWO CHANNELS lists watches. HELP WYWO MORE explains how to stop.")
 
     def handle(self, event, now):
@@ -198,10 +206,10 @@ class CommunityWYWO:
             if command in ("WYWO ALL", "WYWO MENTIONS", "HELP WYWO MODE"):
                 return Reply("Community WYWO saves only public mentions addressed to you. !nohold skips a post.")
             if not self._member(key):
-                if command in ("WYWO CHANNELS", "WYWO CHANNELS 1") and self.config.channels:
-                    listing = f"Default watches include {', '.join(sorted(self.config.channels))}. REG signs up."
-                    if printable(listing, 150):
-                        return Reply(listing)
+                if command in ("WYWO CHANNELS", "WYWO CHANNELS 1"):
+                    if not self._signup_channels():
+                        return Reply(NO_PUBLIC)
+                    return Reply("New inboxes start with Public only. Send REG to sign up, then WYWO ADD #name to watch another channel.")
                 return Reply(UNREGISTERED)
             if command == "CLEAR":
                 self.wywo.clear(key)

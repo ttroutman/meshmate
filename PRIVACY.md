@@ -18,7 +18,7 @@ On registration MeshMate stores the handset's full public key, display name, con
 
 | Send by DM | Effect |
 | --- | --- |
-| `WYWO CHANNELS` | See your watches or the community defaults before registering. |
+| `WYWO CHANNELS` | See your watches. Before community signup, the only starting channel is the built-in `Public`. |
 | `WYWO ADD #name` or `WYWO DEL #name` | Change future collection. Removing a watch leaves earlier posts readable. |
 | `WYWO MENTIONS` | Keep future collection to mentions. Existing saved posts remain. |
 | `PAUSE` or `RESUME` | Stop or restart future collection while keeping your settings. |

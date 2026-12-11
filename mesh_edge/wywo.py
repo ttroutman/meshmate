@@ -246,9 +246,9 @@ class WYWO:
         return Reply(message)
 
     def register(self, key, now):
-        self.register_mentions(key, self.config.users[key], now)
+        self.register_mentions(key, self.config.users[key], now, initial_channels=self.config.channels)
 
-    def register_mentions(self, key, alias, now):
+    def register_mentions(self, key, alias, now, *, initial_channels):
         """Install the terms accepted by one recipient, preserving any personal channel list."""
         first_signup = self.saved_channels(key) is None
         self.db.execute(
@@ -266,7 +266,7 @@ class WYWO:
         if first_signup:
             self.db.executemany(
                 "INSERT INTO subscriptions VALUES(?,?)",
-                [(key, name) for name in set(self.config.channels)],
+                [(key, name) for name in set(initial_channels)],
             )
 
     def _address(self, text, recipients=None):

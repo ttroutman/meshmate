@@ -8,7 +8,7 @@ In Austin, we run MeshMate on a [Radxa Cubie A7Z](https://docs.radxa.com/en/cubi
 
 ## While You Were Out
 
-Your radio was off all afternoon. Did anyone on `#austin` call for you?
+Your radio was off all afternoon. Did anyone mention you on `Public`?
 
 Once you’ve signed up for **While You Were Out** (WYWO), DM `?` to **G3-Console** to read the first public mention it saved for you. Send `M` for more.
 
@@ -36,11 +36,17 @@ meshcore://contact/add?name=G3-Console&public_key=7bddde84b727ae01a05c92b4ed3dbb
 
 Just want to [check your signal](LINKTEST.md#check-your-signal)? Send `PING` instead of `REG`. No signup needed.
 
+## Choose your channels
+
+**New inboxes start with the built-in `Public` channel only.** Want mentions from `#austin` too? DM `WYWO ADD #austin` to G3-Console. Wait for the confirmation, then add any other channels you want, one at a time.
+
+For example, send `WYWO ADD #sanantonio` to follow that channel too. Send `WYWO CHANNELS` to check your list or `WYWO DEL #austin` to stop watching Austin. Your existing choices stay in place if you register again.
+
 ## What gets saved?
 
-G3-Console starts by watching `#austin`, `#sanantonio` and the built-in `Public` channel for you. It saves new posts it hears that begin with a single mention of your radio’s name. Ordinary conversation and DMs stay out of your inbox.
+On channels you watch, G3-Console saves new posts it hears that begin with a single mention of your radio’s name. Ordinary conversation and DMs stay out of your inbox.
 
-Say your radio is named **Avery**. While it’s off, Rae posts this in `#austin`.
+Say your radio is named **Avery**. While it’s off, Rae posts this in `Public`.
 
 ```text
 @[Avery] We moved to the north gate.
@@ -50,7 +56,7 @@ When you turn your radio back on, open your DM with G3-Console.
 
 ```text
 You         ?
-G3-Console  1 held. #austin Rae? “@[Avery] We moved to the north gate.”
+G3-Console  1 held. Public Rae? “@[Avery] We moved to the north gate.”
 ```
 
 The `?` after Rae’s name means the sender’s name is unverified. Once your radio acknowledges the last page, the post leaves your inbox. Senders can include `!nohold` to keep a post out.

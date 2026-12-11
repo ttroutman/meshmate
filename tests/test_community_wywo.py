@@ -1,6 +1,7 @@
 """Self-service mention inboxes on the same worker and database as the approved handset."""
 
 import unittest
+from unittest.mock import patch
 
 from mesh_edge.commands import Commands
 from mesh_edge.community_wywo import FULL, MAX_MEMBERS, UNAVAILABLE, CommunityWYWO, purge_unlisted
@@ -40,7 +41,7 @@ class Inboxes(unittest.TestCase):
 
     def post(self, text="@[Alex] Hello", key=VISITOR, alias="Alex", **changes):
         self.serial += 1
-        event = dict(type="channel", sender="Sender", public_channel=True, channel="#austin",
+        event = dict(type="channel", sender="Sender", public_channel=True, channel="Public",
                      visitor_key=key, visitor_alias=alias, text=text,
                      timestamp=self.now, packet_id=f"{self.serial:064x}")
         return self.mail.collect(event | changes, self.now)
@@ -79,7 +80,7 @@ class Inboxes(unittest.TestCase):
         self.assertFalse(self.mail.ack(VISITOR, question, self.now))
         self.assertFalse(self.mail.watches())
         self.assertEqual(self.count("registrations"), 0)
-        for change in ("identity", "age", "policy", "retention", "channels", "stale_yes", "restart", "leave", "all"):
+        for change in ("identity", "age", "policy", "retention", "stale_yes", "restart", "leave", "all"):
             with self.subTest(change=change):
                 question = self.dm("REG")
                 self.assertTrue(self.mail.ack(VISITOR, question, self.now))
@@ -91,8 +92,6 @@ class Inboxes(unittest.TestCase):
                     self.cfg.hold_policy = "EXPLICIT_HOLD"
                 if change == "retention":
                     self.cfg.retention_hours = 24
-                if change == "channels":
-                    self.cfg.channels = ("Public",)
                 if change == "age":
                     self.now += 600
                 if change == "stale_yes":
@@ -149,22 +148,68 @@ class Inboxes(unittest.TestCase):
         self.assertNotEqual(self.post(packet_id="b1" * 32), "held")
         self.assertEqual(self.count("held_messages"), 1)
 
+    def test_community_starts_on_public_only_until_a_channel_is_added(self):
+        self.cfg.channels = ("#austin", "Public", "#sanantonio")
+        self.wywo.available_channels |= {"#sanantonio", "#public"}
+        for command in ("WYWO CHANNELS", "WYWO CHANNELS 1", "REG"):
+            reply = self.dm(command).text
+            self.assertIn("Public", reply)
+            self.assertNotIn("#austin", reply)
+            self.assertNotIn("#sanantonio", reply)
+        self.enroll()
+        self.assertEqual(self.wywo.saved_channels(VISITOR), ("Public",))
+        self.assertEqual(self.mail.watches(), {VISITOR: ["Public"]})
+        self.assertEqual(self.post(), "held")
+        for channel in ("#austin", "#sanantonio", "#public"):
+            self.assertNotEqual(self.post(channel=channel), "held")
+
+        self.now += 5
+        self.assertIn("Added #austin", self.dm("WYWO ADD #austin").text)
+        self.assertNotEqual(self.post(channel="#austin", timestamp=self.now - 1), "held")
+        self.assertEqual(self.post(channel="#austin"), "held")
+        self.assertNotEqual(self.post(channel="#sanantonio"), "held")
+        with self.db:
+            self.wywo.register(HANDSET, self.now)
+        self.assertEqual(set(self.wywo.saved_channels(HANDSET)), set(self.cfg.channels))
+
+    def test_missing_public_never_falls_back_to_another_channel(self):
+        for source, field in ((self.cfg, "channels"), (self.wywo, "available_channels")):
+            with self.subTest(field=field):
+                question = self.dm("REG")
+                self.assertTrue(self.mail.ack(VISITOR, question, self.now))
+                with patch.object(source, field, ("#austin", "#public")):
+                    self.dm("YES")
+                    self.assertIsNone(self.wywo.saved_channels(VISITOR))
+                    self.assertIsNone(self.dm("REG").consent)
+                    self.assertNotIn("#austin", self.dm("WYWO CHANNELS").text)
+
+    def test_empty_watch_list_survives_repeat_signup_but_leave_resets_it(self):
+        self.enroll()
+        self.dm("WYWO DEL Public")
+        self.enroll()
+        self.assertEqual(self.wywo.saved_channels(VISITOR), ())
+        self.assertFalse(self.mail.watches())
+        self.mail.leave(VISITOR)
+        self.enroll()
+        self.assertEqual(self.wywo.saved_channels(VISITOR), ("Public",))
+
     def test_individual_channels_pausing_and_reception_time(self):
         self.enroll()
         self.enroll(SECOND, "Robin")
+        self.dm("WYWO ADD #austin")
         self.dm("WYWO DEL Public")
         self.dm("WYWO ADD #extra")
         self.dm("WYWO ADD #missing")
         self.assertIn("#extra", self.dm("WYWO CHANNELS").text)
-        self.assertEqual(self.mail.watches(), {VISITOR: ["#austin", "#extra"], SECOND: ["#austin", "Public"]})
+        self.assertEqual(self.mail.watches(), {VISITOR: ["#austin", "#extra"], SECOND: ["Public"]})
         self.assertEqual(self.post(channel="#extra"), "held")
         self.assertNotEqual(self.post("@[Robin] hi", SECOND, "Robin", channel="#extra"), "held")
         self.dm("PAUSE")
-        self.assertEqual(self.mail.watches(), {SECOND: ["#austin", "Public"]})
-        self.assertNotEqual(self.post(), "held")
+        self.assertEqual(self.mail.watches(), {SECOND: ["Public"]})
+        self.assertNotEqual(self.post(channel="#austin"), "held")
         self.now += 5
         self.dm("RESUME")
-        self.assertNotEqual(self.post(timestamp=self.now - 3), "held")
+        self.assertNotEqual(self.post(channel="#austin", timestamp=self.now - 3), "held")
         self.dm("WYWO DEL #extra")
         self.assertNotEqual(self.post(channel="#extra"), "held")
         self.now += 5
@@ -174,7 +219,7 @@ class Inboxes(unittest.TestCase):
         self.assertEqual(self.mail.watches()[VISITOR], ["#austin", "#extra"])
         self.assertEqual(self.count("held_messages"), 1)
         self.wywo.available_channels = {"#austin"}
-        self.assertEqual(self.mail.watches(), {VISITOR: ["#austin"], SECOND: ["#austin"]})
+        self.assertEqual(self.mail.watches(), {VISITOR: ["#austin"]})
 
     def test_hold_marker_persists_through_policy_changes(self):
         self.cfg.hold_policy = "EXPLICIT_HOLD"
@@ -242,7 +287,7 @@ class Inboxes(unittest.TestCase):
         reply = self.dm("?")
         self.dm("CLEAR")
         self.assertFalse(self.mail.valid(VISITOR, reply, self.now))
-        self.assertEqual(self.count("subscriptions"), 2)
+        self.assertEqual(self.count("subscriptions"), 1)
         self.assertEqual(self.count("held_messages"), 0)
         self.assertEqual(self.count("held_seen"), 0)
         self.post()
@@ -262,7 +307,7 @@ class Inboxes(unittest.TestCase):
         named = self.cfg.updated(dict(visitors="named", visitor_keys=[SECOND], visitor_review=""))
         purge_unlisted(self.wywo, named)
         self.assertEqual(self.count("held_messages"), 0)
-        self.assertEqual(self.mail.watches(), {SECOND: ["#austin", "Public"]})
+        self.assertEqual(self.mail.watches(), {SECOND: ["Public"]})
         purge_unlisted(self.wywo, self.cfg.updated(dict(visitor_wywo=False)))
         self.assertFalse(self.mail.watches())
         self.assertEqual(self.count("registrations", HANDSET), 1)
@@ -283,19 +328,21 @@ class Inboxes(unittest.TestCase):
 
     def test_new_signup_cannot_claim_a_formerly_approved_mailbox(self):
         with self.db:
-            self.wywo.register_mentions(VISITOR, "Former", self.now)
+            self.wywo.register_mentions(VISITOR, "Former", self.now, initial_channels=self.cfg.channels)
         self.assertEqual(self.dm("REG", alias="Former").text, UNAVAILABLE)
         self.assertIsNone(self.dm("?", alias="Former").held_id)
         self.mail.leave(VISITOR)
         self.assertEqual(self.count("registrations"), 1)
 
     def test_terms_and_help_fit_even_for_long_channel_names(self):
-        self.cfg.channels = tuple("#" + str(i) * 24 for i in range(4))
+        self.cfg.channels = ("Public",) + tuple("#" + str(i) * 24 for i in range(4))
         for policy in ("APPROVED_MENTIONS", "EXPLICIT_HOLD"):
             self.cfg.hold_policy = policy
-            self.assertIn("WYWO CHANNELS", self.dm("REG").text)
-            for channel in self.cfg.channels:
-                self.assertIn(channel, self.dm("WYWO CHANNELS").text)
+            for command in ("REG", "WYWO CHANNELS"):
+                text = self.dm(command).text
+                self.assertIn("Public", text)
+                for channel in self.cfg.channels[1:]:
+                    self.assertNotIn(channel, text)
         for command in ("HELP WYWO", "HELP WYWO MORE", "HELP WYWO MODE", "HELP WYWO CHANNELS"):
             self.assertIsNotNone(self.dm(command))
 

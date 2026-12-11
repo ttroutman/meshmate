@@ -68,6 +68,8 @@ class PilotHarness(unittest.TestCase):
         self.trial_channel = None if self.deployment_review else "#testing"
 
         async def configure_channel():
+            if self.visitor_wywo:
+                native.bridge.set_channel(0, "Public", pilot_events._public_key("Public"))
             native.bridge.set_channel(1, self.channel, self.channel_key)
             if self.trial_channel:
                 native.bridge.set_channel(
@@ -94,7 +96,7 @@ class PilotHarness(unittest.TestCase):
             pilot_companion_key=station,
             pilot_companion_name="console",
             users={peer: "Tester"},
-            channels=(self.channel,),
+            channels=(self.channel, "Public") if self.visitor_wywo else (self.channel,),
             trial_channel=self.trial_channel,
             hold_policy=self.hold_policy,
             community_review="Synthetic channel review"
@@ -140,7 +142,7 @@ class PilotHarness(unittest.TestCase):
                 "linktest_live": self.linktest_scope,
                 "name": "console",
                 "alias": "Tester",
-                "channels": [self.channel],
+                "channels": list(config.channels),
                 "trial_channel": self.trial_channel,
                 "hold_policy": config.hold_policy,
                 "community_review": config.community_review,
@@ -153,7 +155,7 @@ class PilotHarness(unittest.TestCase):
             visitor_wywo=self.visitor_wywo,
         )
         self.addCleanup(self.stream.close)
-        greeting = {"type": "connected", "verified_channels": [self.channel]}
+        greeting = {"type": "connected", "verified_channels": list(config.channels)}
         if self.welcome:
             # In service the client sends the request as a header when it connects.
             self.client.welcome = self.client._welcome_asked = True
@@ -1186,11 +1188,18 @@ class VisitorInboxRoundTrip(VisitorHarness):
                 self.session.drain()
                 self.assertIsNone(self.session.last_visitor_error)
 
-        self.assertIn("YES", ask("REG"))
+        offer = ask("REG")
+        self.assertIn("YES", offer)
+        self.assertIn("Public", offer)
+        self.assertNotIn(self.channel, offer)
         self.assertFalse(self.sub.visitor_watches)
         post("@[Lake] before signup")
         self.assertIn("mentions only", ask("YES"))
-        self.assertEqual(self.sub.visitor_watches, {key: {self.channel}})
+        self.assertEqual(self.sub.visitor_watches, {key: {"Public"}})
+        post("@[Lake] before opting into Austin")
+        self.assertIn("Added #austin", ask("WYWO ADD #austin"))
+        self.assertEqual(self.sub.visitor_watches, {key: {"Public", self.channel}})
+        self.now += 601  # REG, YES and ADD used the visitor's three replies in ten minutes.
         self.assertFalse(self.sub.watching)
         post("ordinary chat")
         post("@[Lake] skipped !nohold")
