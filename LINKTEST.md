@@ -39,7 +39,11 @@ If you’re wondering whether multiple repeaters can reach the station from your
 
 If replies stop after you move, try **Reset Path** on the G3-Console contact. On the operator’s approved handset, send just `REPATH` as a DM. Wait for the encrypted reply “Route check. Send PING.” Then send one `PING` to check ordinary delivery.
 
-This one reply uses flood routing so the mesh can find a way back without relying on a saved route. The handset’s acknowledgment can teach G3 a route for subsequent directed replies. A working path in both directions still depends on radio conditions. G3 allows one check every ten minutes because several repeaters can carry the same packet. A lost acknowledgment still counts. The command is unavailable to visitors and on public channels.
+Look for an **incoming** “Pong.” The “Delivered” label on your outgoing message only confirms the trip to G3. A busy station may still be waiting for an acknowledgment of an earlier reply. Let one request finish before starting another.
+
+Only the “Route check. Send PING.” reply uses flood routing. This lets the mesh find a way back without relying on a saved route. The handset’s acknowledgment can teach G3 a route for subsequent directed replies. A working path in both directions still depends on radio conditions. G3 allows one check every ten minutes because several repeaters can carry the same packet. A lost acknowledgment still counts. The command is unavailable to visitors and on public channels.
+
+If the route check arrives but its acknowledgment gets lost, G3 may still have your radio saved as zero hops away. For up to ten minutes after receiving a relayed `REPATH`, it can reverse the incoming relay list to answer your next DMs. A `PING` over a saved path can then get just “Pong.” to save airtime. A new flood from your radio replaces the temporary route. Rebooting G3 clears the temporary route and reloads the saved one.
 
 ## Compare signals with LinkIQ
 

@@ -16,12 +16,12 @@ import time
 
 if __package__ == "repeater.web":
     from .wywo_channels import MAX_CHANNELS, all_post_text, channel_command, public_channel_name
-    from .pilot_requests import RequestGrants
+    from .pilot_requests import REPATH_SECONDS, RequestGrants
     from .bot_events import BOT_TAG, BotIngress, command as bot_command, public_command
     from .visitor_events import VisitorIngress, scope as visitor_scope
 else:
     from mesh_edge.wywo_channels import MAX_CHANNELS, all_post_text, channel_command, public_channel_name
-    from deploy.live.pilot_requests import RequestGrants
+    from deploy.live.pilot_requests import REPATH_SECONDS, RequestGrants
     from deploy.openhop.bot_events import BOT_TAG, BotIngress, command as bot_command, public_command
     from deploy.openhop.visitor_events import VisitorIngress, scope as visitor_scope
 
@@ -380,6 +380,10 @@ class Subscription:
     def prune_receptions(self, now):
         while self.receptions and next(iter(self.receptions.values()))[0] < now - 5:
             self.receptions.popitem(last=False)
+        if self.last_relayed_dm:
+            stamp, _, lifetime = self.last_relayed_dm
+            if not 0 <= now - stamp < lifetime:
+                self.last_relayed_dm = None
 
     def peer_dm(self, packet):
         payload = packet.get_payload()
@@ -605,17 +609,21 @@ class Subscription:
         matching = (capture and len(capture) == 5 and capture[0] is self and capture[1] == digest
                     and observation is not None)
         recent_path = ()
-        if matching and capture[3] and self.last_relayed_dm:
+        if matching and capture[3]:
             # A directed packet consumes its hops in transit. The phone can
             # have learned a route even when its reciprocal PATH never arrived.
-            stamp, previous, request = self.last_relayed_dm
-            if 0 <= time.monotonic() - stamp < 60:
-                recent_path = previous.return_path(request)
+            self.prune_receptions(time.monotonic())
+            if self.last_relayed_dm:
+                recent_path = self.last_relayed_dm[1].path
         if not grants.offer(digest, observation, repath=repath, recent_path=recent_path):
             return False
         if matching and not capture[3]:
-            # A fresh zero-hop flood clears the hint. Directed DMs never renew it.
-            self.last_relayed_dm = ((capture[4], grants, digest) if grants.return_path(digest) else None)
+            # A queued REPATH and the handset's next DM can be minutes apart.
+            # Keep just the observed route independently of the send grant.
+            # A newer flood replaces it. Directed messages never renew it.
+            route = grants.entries[digest].route
+            lifetime = REPATH_SECONDS if repath else 60
+            self.last_relayed_dm = (capture[4], route, lifetime) if route.path else None
         return True
 
     def on_dm(self, event):
@@ -756,6 +764,7 @@ class Subscription:
             raise
 
     async def detach(self):
+        self.last_relayed_dm = None
         if self.bot:
             self.bot.close()
         if self.visitors is not None:

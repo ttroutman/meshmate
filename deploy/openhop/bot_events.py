@@ -138,6 +138,11 @@ class BotIngress:
             repath = event["text"] == "LLM REPATH"
             if not self.sub.offer_dm(self.sub.bot_dm_grants, event["request_id"], event["observation"], repath=repath):
                 return
+            # A directed PING has no incoming relay list. Tell the formatter
+            # only whether a recent relay path is available for this reply.
+            if (event["text"] == "LLM PING" and event["observation"].get("route") == "unknown"
+                    and self.sub.bot_dm_grants.return_path(event["request_id"])):
+                event["short_ping"] = True
             # A plain DM ends a tour under way, and may be the one that starts the welcome.
             self.sub.follow_ups(event, "REPATH" if repath else None, accepted_by=self.sub.bot_dm_grants)
         else:

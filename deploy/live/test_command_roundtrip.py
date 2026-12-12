@@ -277,8 +277,8 @@ class PilotHarness(unittest.TestCase):
                 return
             await asyncio.sleep(0.005)
 
-    def request(self, text, *, await_protocol_ack=True, timeout=5):
-        self.now += 61
+    def request(self, text, *, await_protocol_ack=True, timeout=5, advance=61):
+        self.now += advance
         outgoing, expected_tag = PacketBuilder.create_text_message(
             contact=self.phone.contacts.get_proxy_by_key(self.native.sender),
             local_identity=self.phone._identity,
@@ -488,6 +488,57 @@ class LiveLinkTestRoundTrip(PilotHarness):
         self.assertEqual(send(event, self.native.sender.hex(), self.client, text), "duplicate request")
         teacher = self.native.bridge._protocol_response_handler.return_path_teacher
         self.run_async(teacher.wait_for_pending())
+
+    def test_repath_hint_survives_grant_expiry_without_renewal_by_directed_ping(self):
+        from repeater.web import pilot_requests
+
+        # Advance the station's grant and reception clocks with the worker's
+        # simulated clock. The radio and asyncio still run on real time.
+        clock = self.enterContext(patch.object(pilot_events, "time", wraps=time))
+        self.enterContext(patch.object(pilot_requests, "time", clock))
+        offset = time.monotonic() - self.now
+        clock.monotonic.side_effect = lambda: self.now + offset
+        hashes = [bytes((i, i + 1)) for i in range(32, 44)]
+        self.receive_relayed_dm(self.phone, "REPATH", hashes)
+        repath = self.frame()
+        self.assertEqual(repath["text"], "LLM REPATH")
+        feature = self.live_feature()
+
+        def send_reply(event):
+            start = len(self.native.radio.wires)
+            self.assertEqual(self.responder.governor.send_linktest(
+                event, self.native.sender.hex(), self.client, feature.answer(event)), "IN_FLIGHT")
+            (wire,) = self.native.radio.wires[start:]
+            packet = Packet()
+            packet.read_from(wire)
+            self.assertEqual(packet.get_payload_type(), 2)
+            return packet
+
+        # No reciprocal PATH or delivery confirmation reaches G3. The next
+        # directed request arrives with all its relay hashes consumed.
+        self.assertTrue(send_reply(repath).is_route_flood())
+        self.assertEqual(self.sub.last_relayed_dm[2], 600)
+        ping = self.request("PING", advance=123)
+        self.assertNotIn(repath["request_id"], self.sub.bot_dm_grants.entries)
+        self.assertEqual(ping["observation"]["route"], "unknown")
+        reply = send_reply(ping)
+        self.assertTrue(reply.is_route_direct())
+        self.assertEqual(reply.get_path_hashes(), hashes[::-1])
+        reply.set_path(b"", PathUtils.encode_path_len(2, 0))
+        self.run_async(self.phone.process_received_packet(reply))
+        self.run_async(asyncio.wait_for(self.received_ack.wait(), 3))
+        self.assertEqual(reply.decrypted["text"], "Pong.")
+        self.assertTrue(self.responder.acknowledge(self.frame()["tag"]))
+
+        # The directed PING did not restart the original ten-minute window
+        # or change the contact. A further PING must not trigger a flood.
+        later = self.request("PING", advance=600 - 123)
+        self.assertNotIn("short_ping", later)
+        expired = send_reply(later)
+        self.assertTrue(expired.is_route_direct())
+        self.assertEqual(expired.get_path_hashes(), [])
+        saved = self.native.bridge.contacts.get_proxy_by_key(self.native.peer)
+        self.assertEqual((saved.out_path_len, bytes(saved.out_path)), (0, b""))
 
     def test_approved_dm_ping_receives_directed_answer_and_transport_ack(self):
         event = self.request("llm ping")
@@ -782,8 +833,9 @@ class CommandRoundTrip(PilotHarness):
         self.assertEqual(reply.get_path_hashes(), hashes[::-1])
         reply.set_path(b"")
         self.assertIn("HELP", self.finish(reply))
-        stamp, table, request = self.sub.last_relayed_dm
-        self.sub.last_relayed_dm = stamp - 61, table, request
+        stamp, route, lifetime = self.sub.last_relayed_dm
+        self.assertEqual(lifetime, 60)
+        self.sub.last_relayed_dm = stamp - 61, route, lifetime
         self.now += 601  # Leave the synthetic handset's three-reply quota window.
         event = self.request("HELP")
         start = len(self.native.radio.wires)

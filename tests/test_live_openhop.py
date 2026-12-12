@@ -623,6 +623,21 @@ class PilotClientTests(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.client._event(frame | changes)
 
+    def test_short_ping_is_only_a_format_hint_for_a_directed_approved_ping(self):
+        self.connect_repath()
+        binding = dict(public_key=PEER, packet_id=PACKET, request_id=PACKET, reception_id="aa" * 16)
+        obs = dict(**binding, source="sx1262_rx", verified=True, route="unknown", hops=None)
+        frame = dict(**binding, type="linktest_live", via="dm", recipient_key=STATION, verified=True,
+                     received_at=time.time(), text="LLM PING", observation=obs, short_ping=True)
+        self.assertTrue(self.client._event(frame)["short_ping"])
+        for change in (dict(text="LLM PATH"), dict(short_ping=1), dict(short_ping=["aa"]),
+                       dict(observation=obs | dict(route="relayed", hops=1, path_hashes=["aa"])),
+                       dict(observation=obs | dict(route="direct", hops=0)),
+                       dict(via="channel", channel="#bot", public_channel=True, sender="A",
+                            public_key=None, observation=obs | dict(public_key=None))):
+            with self.subTest(change=change):
+                self.assertNotIn("short_ping", self.client._event(frame | change))
+
     def test_repath_is_bound_to_one_fixed_reply_without_an_http_routing_option(self):
         self.connect_repath()
         scope = dict(request_id=PACKET, linktest=True, repath=True)

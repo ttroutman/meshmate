@@ -806,6 +806,33 @@ class ReceiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(grants.claim(request))
         self.assertFalse(self.sub.grants.is_repath(request))
 
+    async def test_repath_hint_stays_private_and_ends_on_leave_direct_flood_or_disconnect(self):
+        phone = (self.peer, self.origin)
+        other = self.person(64)
+        for end in ("LEAVE", "zero-hop", "disconnect"):
+            with self.subTest(end=end):
+                await self.visitors("open")
+                await self.receive(self.dm_from(phone, "REPATH", flood=b"AB"))
+                ping = await self.receive(self.dm("PING"))
+                self.assertTrue(ping["short_ping"])
+                self.assertNotIn("path_hashes", ping["observation"])
+                self.assertEqual(self.sub.bot_dm_grants.return_path(ping["request_id"]), (b"B", b"A"))
+                visitor = await self.receive(self.dm_from(other, "PING"))
+                self.assertNotIn("short_ping", visitor)
+                self.assertEqual(visitor_grants(self.bridge, visitor["public_key"]).return_path(
+                    visitor["request_id"]), ())
+                if end == "disconnect":
+                    previous = self.sub
+                    await self.subscribe(self.policy | {"linktest_live": "dm", "name": "Sample Station"},
+                                         live="dm")
+                    self.assertIsNone(previous.last_relayed_dm)
+                elif end == "zero-hop":
+                    await self.receive(self.dm_from(phone, "LINK", flood=b""))
+                else:
+                    await self.receive(self.dm("LEAVE"))
+                self.assertIsNone(self.sub.last_relayed_dm)
+                self.assertNotIn("short_ping", await self.receive(self.dm("PING")))
+
     async def test_better_relay_copy_changes_only_the_return_path_before_quote(self):
         from repeater.web.pilot_requests import follow_up_id
         await self.subscribe(self.policy | {"linktest_live": "dm", "name": "Sample Station"},

@@ -503,6 +503,9 @@ class OpenHopPilot:
             "reception_id", "public_key", "route", "hops", "path_hashes", "snr_db", "rssi_dbm") if k in obs}
         if radio_profile(obs.get("profile")):
             base["observation"]["profile"] = obs["profile"]
+        if (via == "dm" and command == "LLM PING" and obs.get("route") == "unknown"
+                and raw.get("short_ping") is True):
+            base["short_ping"] = True
         if command == "LLM MULTI":
             routes = raw.get("routes")
             if (not isinstance(routes, list) or len(routes) > 16 or

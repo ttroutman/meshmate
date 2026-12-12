@@ -176,6 +176,10 @@ class LiveLinkTest:
             if key and verb == "LLM PING":
                 with self.shadow.db:
                     self.shadow.store.record_ping({**event, "type": "dm", "text": "PING"}, ts, now=self.shadow.clock())
+                # The path of an earlier DM can guide delivery, but says
+                # nothing about this PING. Keep the reply to one cipher block.
+                if event.get("short_ping") is True and obs.route == "unknown":
+                    return "Pong."
             if (result.text == prompt.UNSURE and isinstance(question, str) and self.chat is not None
                     and self.chat.available()):
                 # Chat could answer this. Say so where the plain pointer would go.
