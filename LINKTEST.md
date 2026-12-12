@@ -14,6 +14,8 @@ Send `PING` or ask `Can you hear me?` A reply might start like this.
 
 If a repeater passed your message along, the reading belongs to the last repeater in the chain. Before [comparing signal readings](RF_MEASUREMENT_SEMANTICS.md#read-a-signal-margin) from different spots, check that both say **direct**.
 
+At six or more hops, a `PING` by DM gets a short reply to save airtime. For example, you might see “Pong, 10 repeaters. Last hop SNR +3.25 dB.” Send `PATH` for the relay list.
+
 ### Follow your route
 
 Send `PATH`. Here’s an example from a message that went through two repeaters.
@@ -32,6 +34,12 @@ If you’re wondering whether multiple repeaters can reach the station from your
 | --- | --- |
 | `HEALTH` | What the station can currently measure, such as noise or time spent transmitting. |
 | `TRACE` | Whether a verified round-trip trace is available. A `PATH` reply alone only tells you about the trip in. |
+
+### Repair a route
+
+If replies stop after you move, try **Reset Path** on the G3-Console contact. On the operator’s approved handset, send just `REPATH` as a DM. Wait for the encrypted reply “Route check. Send PING.” Then send one `PING` to check ordinary delivery.
+
+This one reply uses flood routing so the mesh can find a way back without relying on a saved route. The handset’s acknowledgment can teach G3 a route for subsequent directed replies. A working path in both directions still depends on radio conditions. G3 allows one check every ten minutes because several repeaters can carry the same packet. A lost acknowledgment still counts. The command is unavailable to visitors and on public channels.
 
 ## Compare signals with LinkIQ
 

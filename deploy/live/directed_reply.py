@@ -1,4 +1,4 @@
-"""Single-use, directed-only DM quotes for the G3 single-radio command pilot."""
+"""Single-use DM quotes, directed except for the approved handset's explicit REPATH."""
 
 import math
 import secrets
@@ -8,10 +8,10 @@ from functools import partial
 from weakref import ref
 
 from openhop_core.protocol import PacketBuilder, PathUtils
-from openhop_core.protocol.constants import ROUTE_TYPE_DIRECT
-from openhop_core.companion.timing import calc_direct_timeout_ms_for_hops
+from openhop_core.protocol.constants import PAYLOAD_TYPE_TXT_MSG, ROUTE_TYPE_DIRECT
+from openhop_core.companion.timing import calc_direct_timeout_ms_for_hops, calc_flood_timeout_ms
 
-from .web.pilot_requests import valid_request
+from .web.pilot_requests import REPATH_REPLY, valid_request
 
 
 # Count all local transmissions in the last minute, including the proposed reply.
@@ -57,17 +57,18 @@ def active_bridge(daemon, bridge, sender, name):
             and not injector.args and injector.keywords == {"origin_hash": f"0x{sender[0]:02x}"})
 
 
-def contact_route(bridge, key):
+def contact_route(bridge, key, *, allow_unknown=False):
     real = bridge.contacts.get_by_key(key)
     proxy = bridge.contacts.get_proxy_by_key(key)
     if real is None or proxy is None or real.public_key != key or proxy.public_key != key.hex():
         raise Refused("unknown contact")
     n = real.out_path_len
-    if type(n) is not int or not 0 <= n <= 255 or not PathUtils.is_valid_path_len(n):
+    unknown = allow_unknown and n in (-1, 255)
+    if type(n) is not int or not (unknown or (0 <= n <= 255 and PathUtils.is_valid_path_len(n))):
         raise Refused("unknown route")
     path = bytes(real.out_path or b"")
     if (proxy.out_path_len != n or bytes(proxy.out_path) != path
-            or len(path) != PathUtils.get_path_byte_len(n)):
+            or len(path) != (0 if unknown else PathUtils.get_path_byte_len(n))):
         raise Refused("inconsistent contact route")
     return proxy, n, path
 
@@ -201,22 +202,36 @@ class DirectedReplies:
                 airtime_share = FOLLOW_UP_SHARE
             elif visitor:
                 airtime_share = VISITOR_REPLY_SHARE
-        proxy, n, path = contact_route(bridge, peer)
+        # Only the station can grant an encrypted route check. The request body
+        # cannot select flood routing, a different message or a different peer.
+        repath = request_bound and grants.is_repath(request_id)
+        if repath and (not linktest or text != REPATH_REPLY or grants.is_follow_up(request_id)
+                       or not getattr(daemon.repeater_handler, "repath_single_attempt", False)):
+            raise Refused("invalid route check")
+        proxy, n, path = contact_route(bridge, peer, allow_unknown=repath)
         pkt, ack = PacketBuilder.create_text_message(
             contact=proxy, local_identity=bridge._identity, message=text, attempt=0,
-            message_type="direct", txt_type=0, timestamp=stamp,
+            message_type="flood" if repath else "direct", out_path=[] if repath else None,
+            txt_type=0, timestamp=stamp,
         )
         # A moving handset can still have a zero-hop contact after leaving range.
         # Keep that contact for revalidation. Only the quoted wire uses the return
         # path from this request, never a route supplied by the worker.
         reply_n, reply_path = n, path
-        if request_bound and not path and (relays := grants.return_path(request_id)):
+        if repath:
+            # Resolve the companion's configured region before quoting the wire.
+            bridge._apply_flood_scope(pkt)
+            reply_n, reply_path = 0, b""
+        elif request_bound and not path and (relays := grants.return_path(request_id)):
             reply_n = PathUtils.encode_path_len(len(relays[0]), len(relays))
             reply_path = b"".join(relays)
             pkt.set_path(reply_path, reply_n)
         bridge._apply_path_hash_mode(pkt)
         wire = pkt.write_to()
-        if (pkt.get_route_type() != ROUTE_TYPE_DIRECT or bytes(pkt.path) != reply_path
+        route_ok = pkt.is_route_flood() if repath else pkt.get_route_type() == ROUTE_TYPE_DIRECT
+        if (not route_ok or pkt.get_payload_type() != PAYLOAD_TYPE_TXT_MSG
+                or getattr(pkt, "_dest_pubkey", None) != peer
+                or bytes(pkt.payload[:2]) != peer[:1] + sender[:1] or bytes(pkt.path) != reply_path
                 or pkt.get_path_hash_count() != PathUtils.get_path_hash_count(reply_n)
                 or (reply_path and pkt.path_len != reply_n) or len(wire) != pkt.get_raw_length()
                 or not 0 < len(wire) <= 255 or not ack or ack in bridge._pending_ack_crcs):
@@ -246,11 +261,14 @@ class DirectedReplies:
         elif pct > quote.local_tx_pct:
             raise reopen("local airtime changed")
         hops = pkt.get_path_hash_count()
+        timeout = calc_flood_timeout_ms(cost) if repath else calc_direct_timeout_ms_for_hops(cost, hops)
         data = dict(sent=False, quote_token=quote.token, expected_ack=ack,
-                    estimated_ms=cost, encoded_bytes=len(wire), is_flood=False,
+                    estimated_ms=cost, encoded_bytes=len(wire), is_flood=repath,
                     recipient_public_key=peer.hex(), sender_public_key=sender.hex(),
-                    route_hops=hops, timeout_ms=calc_direct_timeout_ms_for_hops(cost, hops),
+                    route_hops=hops, timeout_ms=timeout,
                     queue_clear=True, local_tx_pct=pct, observed_at=time.time())
+        if repath:
+            data["repath"] = True
         if op == "quote":
             return data
 
@@ -263,10 +281,11 @@ class DirectedReplies:
                     or time.monotonic() >= quote.deadline
                     or (request_bound and opportunities() is not grants)
                     or (request_bound and not grants.claimed(request_id))
+                    or (repath and not grants.is_repath(request_id))
                     or not active_bridge(daemon, bridge, sender, name)):
                 return False
             try:
-                _, current_n, current_path = contact_route(bridge, peer)
+                _, current_n, current_path = contact_route(bridge, peer, allow_unknown=repath)
                 current_profile, current_cost, current_pct = radio_state(
                     daemon, len(wire), inside_inject=True, airtime_share=airtime_share)
                 ok = ((current_n, current_path) == quote.path and current_profile == profile
@@ -279,7 +298,8 @@ class DirectedReplies:
 
         bridge._track_pending_ack(ack)
         try:
-            sent = await bridge._packet_injector(pkt, wait_for_ack=False, directed_guard=admit)
+            guard = {"repath_guard": admit} if repath else {"directed_guard": admit}
+            sent = await bridge._packet_injector(pkt, wait_for_ack=False, **guard)
         except Exception:
             bridge.stats.record_tx_error()
             raise
@@ -289,6 +309,6 @@ class DirectedReplies:
                 raise reopen("declined before transmit")
             bridge.stats.record_tx_error()
             raise Refused("handoff unconfirmed")
-        bridge.stats.record_tx(is_flood=False)
+        bridge.stats.record_tx(is_flood=repath)
         data["sent"] = True
         return data

@@ -90,7 +90,7 @@ class VisitorIngress:
         self.stage = stage
         self.keys = frozenset(keys)
         self.canonical = canonical
-        # Packet hash -> (expiry, whether a reply opportunity was given). A flooded message
+        # Packet hash -> (expiry, sender's grants or None). A flooded message
         # arrives once per route, and each copy is published. It is counted and passed once.
         self.recent = OrderedDict()
         # Sender key -> what the limit and the reply need. In memory only.
@@ -161,7 +161,11 @@ class VisitorIngress:
     def accepted(self, digest):
         """True when this message was given a reply opportunity. Its later copies need no second answer."""
         entry = self.recent.get(digest)
-        return entry is not None and entry[1] and entry[0] > time.monotonic()
+        return entry is not None and entry[1] is not None and entry[0] > time.monotonic()
+
+    def observe_copy(self, digest, observation):
+        if self.accepted(digest):
+            self.recent[digest][1].observe_copy(digest, observation)
 
     def grants_for(self, key):
         """The reply opportunities opened by this key's own messages, or None."""
@@ -200,12 +204,12 @@ class VisitorIngress:
         if len(self.recent) >= 256:
             self._count("limited")
             return
-        self.recent[digest] = (now + 60, False)
+        self.recent[digest] = (now + 60, None)
         self._count("seen")
         if self.stage == "count":
             return
         text = event.text
-        if len(text) > 255:
+        if len(text) > 255 or text.strip().upper() == "REPATH":
             return
         observation = None
         if capture and capture[0] is sub and capture[1] == digest and isinstance(capture[2], dict):
@@ -244,7 +248,7 @@ class VisitorIngress:
             grants.drop_follow_ups()
             if not grants.offer(digest, observation):
                 return
-            self.recent[digest] = (now + 60, True)
+            self.recent[digest] = (now + 60, grants)
             if sub.visitor_wywo:
                 # Use only the contact found by the authenticated full key. Never
                 # take the name from the DM text, its prefix, or an unverified label.

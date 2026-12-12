@@ -1,9 +1,10 @@
-"""Loopback transport for the directed-only, one-contact edge pilot.
+"""Loopback transport for the one-contact edge pilot.
 
 One approved handset is its whole scope. Where the station's policy names a visitor stage
 (mesh_edge/visitors.py), the same connection also carries messages from people the station
 has not approved, each with the sender's full key, and a reply to one of them is addressed
-to that key and marked as a visitor's.
+to that key and marked as a visitor's. DM replies are directed except for the approved
+handset's explicit REPATH request, which has one fixed response.
 """
 
 import http.client
@@ -478,7 +479,11 @@ class OpenHopPilot:
                 raise ValueError("invalid public bot request")
             base.update(channel="#bot", public_channel=True, sender=sender)
         elif (via == "dm" and raw.get("verified") is True and raw.get("public_key") == self.peer
-              and command in DM_COMMANDS):
+              and (command in DM_COMMANDS or command == "LLM REPATH")):
+            # DM_COMMANDS is also available to visitors. REPATH is private to the approved key.
+            if command == "LLM REPATH" and any(
+                    k in raw for k in ("visitor", "shadow", "channel", "public_channel", "question", "follow_ups")):
+                raise ValueError("invalid route check scope")
             base.update(public_key=self.peer, verified=True)
             if "follow_ups" in raw:
                 base["follow_ups"] = self._follow_ups(raw, False)
@@ -700,7 +705,13 @@ class OpenHopPilot:
                 and (self.visitors_negotiated == "open"
                      or (self.visitors_negotiated == "named" and key in self.visitor_keys)))
 
-    def _body(self, key, text, timestamp, request_id=None, *, linktest=False, visitor=False):
+    def _body(self, key, text, timestamp, request_id=None, *, linktest=False, visitor=False, repath=False):
+        # The native grant decides how to route the packet. Never ask for a flood over HTTP.
+        if repath is not False:
+            from .linktest_live import REPATH_REPLY
+            if (repath is not True or linktest is not True or visitor is not False
+                    or not self.full or self.live_negotiated not in ("dm", "#bot") or text != REPATH_REPLY):
+                raise ValueError("invalid route check reply")
         if (
             self._session is None
             or not 0 <= time.monotonic() - self._last_event <= 15
@@ -754,11 +765,12 @@ class OpenHopPilot:
             result = result | {"resources_ok": True, "session": session}
         return result
 
-    def _matches(self, fields, key=None):
+    def _matches(self, fields, key=None, *, repath=False):
         return (
             fields.get("sender_public_key") == self.station
             and fields.get("recipient_public_key") == (self.peer if key is None else key)
-            and fields.get("is_flood") is False
+            and fields.get("is_flood") is repath
+            and fields.get("repath", False) is repath
             and _uint32(fields.get("expected_ack"))
         )
 
@@ -776,6 +788,7 @@ class OpenHopPilot:
 
     def _matches_channel(self, result, event):
         return (result.get("channel") == "#bot" and result.get("is_flood") is True
+                and result.get("repath", False) is False
                 and result.get("request_id") == event["request_id"]
                 and result.get("sender_public_key") == self.station)
 
@@ -809,7 +822,7 @@ class OpenHopPilot:
             raise ValueError("uncertain public bot handoff")
         return result
 
-    def quote(self, public_key, text, timestamp, *, request_id=None, linktest=False, visitor=False):
+    def quote(self, public_key, text, timestamp, *, request_id=None, linktest=False, visitor=False, repath=False):
         self._issued = None
         if self._session is not None and not _resources_ok():
             # Ask the station for nothing while the board is short of memory, warm or loaded.
@@ -821,7 +834,7 @@ class OpenHopPilot:
             # 360 s. A reply that came due in such a moment got no quote it could use and was
             # dropped, and the person heard nothing.
             return {"learned_directed": False, "refusal": STRAINED}
-        body = self._body(public_key, text, timestamp, request_id, linktest=linktest, visitor=visitor)
+        body = self._body(public_key, text, timestamp, request_id, linktest=linktest, visitor=visitor, repath=repath)
         session = self._session
         quote = self._post(body | {"operation": "quote"})
         if quote.get("reason") and quote.get("sent") is False:
@@ -833,7 +846,7 @@ class OpenHopPilot:
         if (
             session is not self._session
             or quote.get("sent") is not False
-            or not self._matches(quote, public_key)
+            or not self._matches(quote, public_key, repath=repath)
             or quote.get("queue_clear") is not True
             or not number(cost)
             or cost <= 0
@@ -845,17 +858,18 @@ class OpenHopPilot:
             or not re.fullmatch(r"[A-Za-z0-9._=-]{1,256}", token)
         ):
             raise ValueError("unusable directed quote")
-        quote = quote | {"learned_directed": True, "resources_ok": _resources_ok()}
+        quote = quote | {"learned_directed": not repath, "resources_ok": _resources_ok()}
         self._issued = (
-            (session, body, token, quote["expected_ack"], time.monotonic())
+            (session, body, token, quote["expected_ack"], time.monotonic(), repath)
             if quote["resources_ok"]
             else None
         )
         return quote
 
-    def send_directed(self, public_key, text, timestamp, quote, *, request_id=None, linktest=False, visitor=False):
+    def send_directed(self, public_key, text, timestamp, quote, *, request_id=None, linktest=False,
+                      visitor=False, repath=False):
         issued, self._issued = self._issued, None
-        body = self._body(public_key, text, timestamp, request_id, linktest=linktest, visitor=visitor)
+        body = self._body(public_key, text, timestamp, request_id, linktest=linktest, visitor=visitor, repath=repath)
         if (
             not issued
             or not isinstance(quote, dict)
@@ -863,6 +877,8 @@ class OpenHopPilot:
             or issued[1] != body
             or issued[2] != quote.get("quote_token")
             or issued[3] != quote.get("expected_ack")
+            or issued[5] is not repath
+            or not self._matches(quote, public_key, repath=repath)
             or not 0 <= time.monotonic() - issued[4] <= 5
             or not _resources_ok()
         ):
@@ -876,8 +892,11 @@ class OpenHopPilot:
                     "reason": reason if isinstance(reason, str) else None}
         if (
             result.get("sent") is not True
-            or not self._matches(result, public_key)
+            or not self._matches(result, public_key, repath=repath)
             or result["expected_ack"] != issued[3]
         ):
             raise ValueError("uncertain directed handoff")
-        return {"sent": True, "is_flood": False, "expected_ack": result["expected_ack"]}
+        receipt = {"sent": True, "is_flood": repath, "expected_ack": result["expected_ack"]}
+        if repath:
+            receipt["repath"] = True
+        return receipt

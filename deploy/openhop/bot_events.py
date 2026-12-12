@@ -135,10 +135,11 @@ class BotIngress:
         if self.sub.queue.qsize() >= 4 or self.sub.overflow.is_set():
             return
         if event["via"] == "dm":
-            if not self.sub.bot_dm_grants.offer(event["request_id"], event["observation"]):
+            repath = event["text"] == "LLM REPATH"
+            if not self.sub.offer_dm(self.sub.bot_dm_grants, event["request_id"], event["observation"], repath=repath):
                 return
             # A plain DM ends a tour under way, and may be the one that starts the welcome.
-            self.sub.follow_ups(event, accepted_by=self.sub.bot_dm_grants)
+            self.sub.follow_ups(event, "REPATH" if repath else None, accepted_by=self.sub.bot_dm_grants)
         else:
             now = time.monotonic()
             self.grants = {k: v for k, v in self.grants.items() if v[1] > now}

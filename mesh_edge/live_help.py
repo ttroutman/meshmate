@@ -90,7 +90,7 @@ def valid_tag(value):
     return type(value) is int and 0 <= value <= 0xFFFFFFFF
 
 
-def quote_reason(quote, config, now):
+def quote_reason(quote, config, now, *, repath=False):
     if isinstance(quote, dict) and "refusal" in quote:
         # Keep aggregate suppression reasons bounded and free of untrusted text.
         refusal = quote["refusal"]
@@ -112,7 +112,9 @@ def quote_reason(quote, config, now):
             "packet or ACK ambiguity",
         )
         return refusal if refusal in known else "transport declined quote"
-    if not isinstance(quote, dict) or quote.get("learned_directed") is not True:
+    directed = not repath
+    if (not isinstance(quote, dict) or quote.get("learned_directed") is not directed
+            or quote.get("is_flood", False) is not repath or quote.get("repath", False) is not repath):
         return "unknown outbound route"
     reason = load_reason(quote, config, now)
     if reason:

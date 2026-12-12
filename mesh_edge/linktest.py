@@ -7,7 +7,7 @@ import time
 import meshdiag_prompt as prompt
 
 from .commands import parse_command
-from .linktest_facts import build_facts
+from .linktest_facts import build_facts, compact_ping
 from .wywo import printable
 
 
@@ -151,7 +151,12 @@ class LinkTest:
                 chosen = None
             if chosen == "help":
                 action, value = "say", self.router.help
-        if action == "say":
+        short_ping = None
+        if via == "dm" and action == "run" and value == "ping":
+            short_ping = compact_ping(observation, limit)
+        if short_ping:
+            cmd, body = "ping", short_ping
+        elif action == "say":
             body = value
             cmd = {self.router.help: "help", self.router.about: "about", prompt.BUSY: "busy"}[body]
             if cmd == "help" and via == "dm":
@@ -235,8 +240,8 @@ class LinkTest:
             if fallback:
                 self.router.fallback(identity)
         if commit or live:
-            if cmd in {"about", "help"} or fallback:
-                # Compact help/about variants already supply the orientation.
+            if cmd in {"about", "help"} or fallback or short_ping:
+                # Skip the hint on compact pings and replies that already supply help.
                 self.router.with_hint(identity, self.router.help, limit, commit=commit)
             else:
                 body = self.router.with_hint(identity, body, limit, commit=commit,

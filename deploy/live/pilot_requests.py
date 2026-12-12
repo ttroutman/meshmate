@@ -17,6 +17,8 @@ from typing import NamedTuple
 # to 75 s (DEFER_SECONDS in mesh_edge/governor.py) when the sender's spacing or a busy
 # radio delays it, and then needs one quote and one send.
 GRANT_SECONDS = 90
+REPATH_REPLY = "Route check. Send PING."
+REPATH_SECONDS = 600
 # How many more replies one message may get, and for how long. The worker sends them one
 # at a time, each after the last was acknowledged, and the station admits one only while
 # the repeater has transmit time to spare (FOLLOW_UP_SHARE in directed_reply.py), so a
@@ -56,10 +58,39 @@ def reverse_path(observation):
     return tuple(bytes.fromhex(h) for h in reversed(hashes))
 
 
+class ReturnPath:
+    """One route shared by a DM and its pages, fixed at the first usable quote."""
+
+    def __init__(self, observation, now):
+        self.path = reverse_path(observation)
+        self.rank = self._rank(self.path, observation) if self.path else None
+        self.until = now + 3  # Same collection window as openHop's return-path teacher.
+
+    @staticmethod
+    def _rank(path, observation):
+        # The receiver measures only the last link. Avoid repeated relay IDs,
+        # then minimize hops. Prefer the clearer last hop between equal routes.
+        snr, rssi = observation.get("snr_db"), observation.get("rssi_dbm")
+        return (len(set(path)) == len(path), -len(path),
+                snr if type(snr) in (int, float) else -129,
+                rssi if type(rssi) in (int, float) else -256)
+
+    def observe(self, observation):
+        if not self.path or time.monotonic() >= self.until:
+            return
+        path = reverse_path(observation)
+        if not path or len(path[0]) != len(self.path[0]):
+            return
+        rank = self._rank(path, observation)
+        if rank > self.rank:
+            self.path, self.rank = path, rank
+
+
 class Grant(NamedTuple):
     deadline: float
     claimed: bool
-    path: tuple[bytes, ...]
+    route: ReturnPath
+    repath: bool = False
 
 
 class RequestGrants:
@@ -68,8 +99,9 @@ class RequestGrants:
     def __init__(self):
         self.entries = {}
         self.follow_ups = set()
+        self.repath_until = 0
 
-    def offer(self, request_id, observation=None):
+    def offer(self, request_id, observation=None, *, repath=False, recent_path=()):
         if not valid_request(request_id):
             return False
         now = time.monotonic()
@@ -77,12 +109,28 @@ class RequestGrants:
         self.follow_ups.intersection_update(self.entries)
         if request_id in self.entries or len(self.entries) >= 128:
             return False
-        self.entries[request_id] = Grant(now + GRANT_SECONDS, False, reverse_path(observation))
+        if repath and now < self.repath_until:
+            return False
+        route = ReturnPath(observation, now)
+        if recent_path and not route.path:
+            route.path, route.until = recent_path, 0
+        self.entries[request_id] = Grant(now + GRANT_SECONDS, False, route, repath)
         return True
+
+    def is_repath(self, request_id):
+        entry = self.entries.get(request_id)
+        return entry is not None and entry.repath and entry.deadline > time.monotonic()
+
+    def observe_copy(self, request_id, observation):
+        # A later reception can refine an existing route. It cannot open a
+        # reply opportunity or supply a path for an initially direct message.
+        entry = self.entries.get(request_id)
+        if entry is not None and request_id not in self.follow_ups:
+            entry.route.observe(observation)
 
     def return_path(self, request_id):
         entry = self.entries.get(request_id)
-        return entry.path if entry and entry.deadline > time.monotonic() else ()
+        return entry.route.path if entry and entry.deadline > time.monotonic() else ()
 
     def offer_follow_ups(self, request_id, accepted_by=None, count=FOLLOW_UPS):
         """Add the follow-up opportunities for a message that has just been accepted.
@@ -98,14 +146,14 @@ class RequestGrants:
         accepted = self if accepted_by is None else accepted_by
         entry = accepted.entries.get(request_id) if valid_request(request_id) else None
         now = time.monotonic()
-        if entry is None or entry.deadline <= now:
+        if entry is None or entry.repath or entry.deadline <= now:
             return 0
         added = 0
         for n in range(1, count + 1):
             derived = follow_up_id(request_id, n)
             if derived in self.entries or len(self.entries) >= 128:
                 break
-            self.entries[derived] = Grant(now + FOLLOW_UP_SECONDS, False, entry.path)
+            self.entries[derived] = Grant(now + FOLLOW_UP_SECONDS, False, entry.route)
             self.follow_ups.add(derived)
             added += 1
         return added
@@ -126,13 +174,17 @@ class RequestGrants:
         entry = self.entries.get(request_id)
         if entry is None:
             return None
-        if entry.claimed or entry.deadline <= time.monotonic():
+        now = time.monotonic()
+        if entry.claimed or entry.deadline <= now or (entry.repath and now < self.repath_until):
             return None
         return entry.deadline
 
     def claim(self, request_id):
         deadline = self.available(request_id)
         if deadline is not None:
+            if self.entries[request_id].repath:
+                self.repath_until = time.monotonic() + REPATH_SECONDS
+            self.entries[request_id].route.until = 0
             self.entries[request_id] = self.entries[request_id]._replace(claimed=True)
         return deadline
 
@@ -151,5 +203,7 @@ class RequestGrants:
         entry = self.entries.get(request_id) if valid_request(request_id) else None
         if entry is None or not entry.claimed or entry.deadline <= time.monotonic():
             return False
+        if entry.repath:
+            self.repath_until = 0
         self.entries[request_id] = entry._replace(claimed=False)
         return True

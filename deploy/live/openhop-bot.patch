@@ -1,14 +1,15 @@
 --- a/repeater/engine.py
 +++ b/repeater/engine.py
-@@ -303,6 +303,7 @@
+@@ -303,6 +303,8 @@
          self._start_background_tasks()
  
      directed_single_attempt = True
 +    bot_channel_single_attempt = True
++    repath_single_attempt = True
  
      async def __call__(
          self, packet: Packet, metadata: Optional[dict] = None, local_transmission: bool = False
-@@ -490,6 +491,12 @@
+@@ -490,6 +492,17 @@
              directed_guard = metadata.get("_directed_guard") if local_transmission else None
              if directed_guard and (fanout or not fwd_pkt.is_route_direct()):
                  return False
@@ -17,11 +18,16 @@
 +                              or fwd_pkt.get_route_type() != 1 or fwd_pkt.get_path_hash_count() != 0
 +                              or getattr(result, "extras", ())):
 +                return False
-+            single_guard = directed_guard or bot_guard
++            repath_guard = metadata.get("_repath_guard") if local_transmission else None
++            if repath_guard and (directed_guard or bot_guard or fanout or fwd_pkt.get_payload_type() != 2
++                                 or not fwd_pkt.is_route_flood() or fwd_pkt.get_path_hash_count() != 0
++                                 or getattr(result, "extras", ())):
++                return False
++            single_guard = directed_guard or bot_guard or repath_guard
              extra_tx_tasks = []
              for extra_pkt, extra_delay in getattr(result, "extras", ()):
                  if fanout:
-@@ -520,7 +527,7 @@
+@@ -520,7 +533,7 @@
              lbt_backoff_delays_ms = None
              lbt_channel_busy = False
  
@@ -30,7 +36,7 @@
                  logger.warning(
                      f"Duty-cycle limit exceeded. Airtime={airtime_ms:.1f}ms, "
                      f"wait={wait_time:.1f}s before retry"
-@@ -540,11 +547,11 @@
+@@ -540,11 +553,11 @@
                      delay += wait_time
                      failure_reason = "TX failed (deferred)"
                      failure_label = "Deferred local TX failed"
@@ -46,15 +52,16 @@
                          fwd_pkt,
 --- a/repeater/packet_router.py
 +++ b/repeater/packet_router.py
-@@ -439,6 +439,7 @@
+@@ -439,6 +439,8 @@
          origin_hash=None,
          ack_timeout_s: float = 5.0,
          directed_guard=None,
 +        bot_channel_guard=None,
++        repath_guard=None,
      ):
          dispatcher = getattr(self.daemon, "dispatcher", None)
          wait_crc = None
-@@ -457,6 +458,12 @@
+@@ -457,6 +459,19 @@
                  if self._inject_lock.locked() or not packet.is_route_direct() or wait_for_ack:
                      return False
                  metadata["_directed_guard"] = directed_guard
@@ -64,6 +71,13 @@
 +                        or packet.get_path_hash_count() != 0):
 +                    return False
 +                metadata["_bot_channel_guard"] = bot_channel_guard
++            if repath_guard is not None:
++                if (directed_guard is not None or bot_channel_guard is not None
++                        or not callable(repath_guard) or self._inject_lock.locked() or wait_for_ack
++                        or packet.get_payload_type() != 2 or not packet.is_route_flood()
++                        or packet.get_path_hash_count() != 0):
++                    return False
++                metadata["_repath_guard"] = repath_guard
  
              # Tag the originating companion before anything reaches the air: enqueue()
              # is a bare queue.put, so the packet itself is the only carrier that

@@ -313,12 +313,13 @@ class Governor:
                 or global_day >= self.config.global_per_day):
             return "response quota"
         if ration:
-            seconds = 600
-            once_per_minute = ration == "public help"
+            # REPATH spends the station's one route check for ten minutes, even
+            # if the sender leaves and their debit becomes anonymous.
             if db.execute(
                 """SELECT 1 FROM linktest_rations r JOIN delivery_transactions t USING(token)
-                   WHERE r.kind=? AND ((t.public_key=? AND t.created>?) OR (? AND t.created>?)) LIMIT 1""",
-                (ration, key, now - seconds, once_per_minute, now - 60),
+                   WHERE r.kind=? AND t.created>? AND (t.public_key=? OR r.kind='repath'
+                   OR (r.kind='public help' AND t.created>?)) LIMIT 1""",
+                (ration, now - 600, key, now - 60),
             ).fetchone():
                 return "command cooldown"
         if total_ms + cost > self.config.airtime_budget_ms:
@@ -603,6 +604,9 @@ class Governor:
         scope = {"request_id": event["request_id"]} if full else {}
         if linktest:
             scope["linktest"] = True
+        repath = linktest and ration == "repath"
+        if repath:
+            scope["repath"] = True
         try:
             quote = transport.quote(key, reply.text, timestamp, **scope)
         except (http.client.HTTPException, OSError, ValueError, RuntimeError):
@@ -610,7 +614,7 @@ class Governor:
         now = self.clock()
         if not fresh(event["received_at"], now, max_age):
             return self.suppress("stale request")
-        reason = quote_reason(quote, self.config, now)
+        reason = quote_reason(quote, self.config, now, repath=repath)
         if reason in (BUSY, AIRTIME, STRAINED):
             # The station issued no quote and left the request open. A busy radio clears
             # in a moment. The repeater's own transmit limit clears as its rolling minute
@@ -685,7 +689,8 @@ class Governor:
         if (
             isinstance(result, dict)
             and result.get("sent") is True
-            and result.get("is_flood") is False
+            and result.get("is_flood") is repath
+            and result.get("repath", False) is repath
             and valid_tag(result.get("expected_ack"))
             and result["expected_ack"] == tag
         ):
@@ -726,6 +731,12 @@ class Governor:
             return "ignored"
         if not printable(text, 150):
             return self.suppress("payload limit")
+        repath = event.get("text") == "LLM REPATH"
+        if repath:
+            from .linktest_live import REPATH_REPLY
+            if (event.get("via") != "dm" or text != REPATH_REPLY or any(
+                    k in event for k in ("visitor", "shadow", "channel", "public_channel", "question", "follow_ups"))):
+                return "ignored"
         channel = event.get("via") == "channel"
         if channel:
             sender = event.get("sender")
@@ -739,7 +750,7 @@ class Governor:
                 return "ignored"
             key = "channel:" + hmac.digest(self._linktest_rate_key, sender.casefold().encode(), "sha256").hex()
         elif (event.get("via") == "dm" and event.get("verified") is True and
-              event.get("public_key") in self.config.users):
+              isinstance(event.get("public_key"), str) and event["public_key"] in self.config.users):
             key = event["public_key"]
         else:
             return "ignored"
@@ -758,6 +769,8 @@ class Governor:
             from meshdiag_prompt import is_pointer
             # A message that could not be placed gets a pointer once in ten minutes, then nothing.
             ration = "ask fallback" if event.get("text") == "LLM ASK" and is_pointer(text) else None
+            if repath:
+                ration = "repath"
             return self._directed_reply(event, companion_key, transport, Reply(text), request,
                                         linktest=True, ration=ration)
         ration = "public help" if event.get("text") in ("LLM HELP", "LLM ABOUT", "LLM ALIVE") else None

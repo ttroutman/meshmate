@@ -316,6 +316,22 @@ class PilotAuthTests(unittest.TestCase):
         with patch("time.monotonic", return_value=100 + GRANT_SECONDS):
             self.assertEqual(grants.return_path(request), ())
 
+    def test_copy_requires_a_live_matching_relay_observation_of_the_same_width(self):
+        grants = RequestGrants()
+        first, direct, other = "ab"*32, "cd"*32, "ef"*32
+        shorter = dict(route="relayed", hops=1, path_hashes=["99"])
+        with patch("time.monotonic", return_value=100):
+            self.assertTrue(grants.offer(first, dict(route="relayed", hops=2, path_hashes=["10", "20"])))
+            self.assertTrue(grants.offer(direct, dict(route="direct", hops=0)))
+            grants.observe_copy(first, shorter | {"path_hashes": ["aa99"]})
+            grants.observe_copy(other, shorter)
+            grants.observe_copy(direct, shorter)
+            self.assertEqual(grants.return_path(direct), ())
+            self.assertIsNone(grants.available(other))
+        with patch("time.monotonic", return_value=104):
+            grants.observe_copy(first, shorter)
+            self.assertEqual(grants.return_path(first), (bytes([32]), bytes([16])))
+
     def test_only_complete_relay_paths_can_guide_a_reply(self):
         from repeater.web.pilot_requests import reverse_path
         for route, hops, path in (

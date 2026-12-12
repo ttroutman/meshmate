@@ -77,6 +77,7 @@ The approved handset has a separate set of permissions and reply limits. Some fu
 | `WYWO ALL`, then `YES` after the terms | Opt into saving ordinary public posts on your own watches. This mode is unavailable to community subscribers. |
 | `WYWO TEST`, then `?` | Try a local practice mention when enabled and the inbox is empty. |
 | `LINK`, `LINK PATH`, `LINK ADVICE` | Check how the request arrived and get advice based on available evidence. |
+| `REPATH` | [Request one encrypted route check](LINKTEST.md#repair-a-route) from the approved handset. Limited to one per ten minutes. |
 | `LINK ON`, then `YES` after the terms | Opt into LinkIQ history. `LINK HIST` reads it. `LINK OFF` stops and deletes it. |
 | `MULTI`, `HEALTH` | Inspect repeated receptions or station health. |
 | `CHAT ON`, `CHAT`, `CHAT OFF` | Start, check or end a private conversation with the local model. |

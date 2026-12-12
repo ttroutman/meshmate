@@ -74,6 +74,8 @@ The MeshMate login covers its own panels. G3's host GUI also has a read-only API
 
 ### Reply records
 
+For the operator’s approved radio, MeshMate can use a relay path it heard in the last 60 seconds to answer a new DM. That fallback uses the current connection’s memory. The [`REPATH` command](LINKTEST.md#repair-a-route) sends one fixed encrypted reply using flood routing. More listeners may see its timing, addresses and route than with a directed reply. Its text contains no inbox items or chat history. The radio can save the route it learns from an acknowledgment.
+
 If you're using the community service, MeshMate treats you as a visitor even after you register. It stores a keyed hash of your public key alongside reply timing, type, a request fingerprint, airtime and delivery state. This record omits the DM text. The station can match a known key to the hash using a secret in the same database. That lets the operator link replies to your radio.
 
 - Recent contacts and reply records last **24 hours**. A welcome marker can last **30 days**. Daily totals cover today and the previous **14 UTC dates**.

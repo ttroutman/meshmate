@@ -15,12 +15,14 @@ if __name__ != "__main__" and (
 
 from openhop_core.companion.models import Contact
 from openhop_core.node.dispatcher import Dispatcher
-from openhop_core.protocol import LocalIdentity, Packet, PacketBuilder
-from openhop_core.protocol.constants import ROUTE_TYPE_DIRECT
+from openhop_core.protocol import CryptoUtils, Identity, LocalIdentity, Packet, PacketBuilder
+from openhop_core.protocol.constants import (
+    PAYLOAD_TYPE_TXT_MSG, ROUTE_TYPE_DIRECT, ROUTE_TYPE_FLOOD, ROUTE_TYPE_TRANSPORT_FLOOD,
+)
 
 from repeater.companion.bridge import RepeaterCompanionBridge
 from repeater.directed_reply import DirectedReplies
-from repeater.web.pilot_requests import RequestGrants
+from repeater.web.pilot_requests import REPATH_REPLY, RequestGrants
 from repeater.engine import RepeaterHandler
 from repeater.identity_manager import IdentityManager
 from repeater.packet_router import PacketRouter
@@ -91,10 +93,125 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
     def set_route(self, length, path):
         self.bridge.contacts.update(Contact(public_key=self.peer, out_path_len=length, out_path=path))
 
+    def repath_request(self):
+        request_id, grants = "a3"*32, RequestGrants()
+        self.assertTrue(grants.offer(request_id, repath=True, observation=dict(
+            route="relayed", hops=2, path_hashes=["1234", "5678"])))
+        self.enterContext(patch("repeater.web.pilot_events.request_grants", return_value=grants))
+        self.engine.tx_delay_factor = 0
+        return grants, dict(request_id=request_id, request_bound=True, linktest=True, text=REPATH_REPLY)
+
+    async def test_repath_without_stored_route_sends_one_encrypted_handset_dm(self):
+        grants, args = self.repath_request()
+        self.set_route(-1, b"")
+        q = await self.request("quote", **args)
+        self.assertTrue(q["is_flood"] and q["repath"], q)
+        self.assertEqual(q["route_hops"], 0)
+        self.assertFalse(self.radio.wires)
+        sent = await self.request("send", quote_token=q["quote_token"], **args)
+        self.assertTrue(sent["sent"] and sent["is_flood"] and sent["repath"], sent)
+        self.assertIn(q["expected_ack"], self.bridge._pending_ack_crcs)
+        self.assertFalse((await self.request("send", quote_token=q["quote_token"], **args))["sent"])
+        self.assertNotIn("quote_token", await self.request("quote", **args))
+        self.assertFalse(grants.offer("a4"*32, repath=True))
+        self.assertEqual(len(self.radio.wires), 1)
+        wire = self.radio.wires[0]
+        self.assertEqual(len(wire), q["encoded_bytes"])
+        packet = Packet()
+        packet.read_from(wire)
+        self.assertEqual(packet.get_route_type(), ROUTE_TYPE_FLOOD)
+        self.assertEqual(packet.get_payload_type(), PAYLOAD_TYPE_TXT_MSG)
+        self.assertEqual(packet.get_path_hash_count(), 0)
+        self.assertEqual(packet.payload[:2], self.peer[:1] + self.sender[:1])
+        handset = LocalIdentity(bytes(range(32, 64)))
+        secret = Identity(self.sender).calc_shared_secret(handset.get_private_key())
+        plain = CryptoUtils.mac_then_decrypt(secret[:16], secret, bytes(packet.payload[2:]))
+        self.assertEqual(plain[4:], b"\0Route check. Send PING.".ljust(len(plain)-4, b"\0"))
+
+    async def test_repath_preserves_companion_region_and_stored_route(self):
+        _, args = self.repath_request()
+        self.set_route(0x42, b"\x12\x34\x56\x78")
+        self.bridge.set_flood_region("#test")
+        q = await self.request("quote", **args)
+        sent = await self.request("send", quote_token=q["quote_token"], **args)
+        self.assertTrue(sent["sent"], sent)
+        self.assertEqual(len(self.radio.wires[0]), q["encoded_bytes"])
+        packet = Packet()
+        packet.read_from(self.radio.wires[0])
+        self.assertEqual(packet.get_route_type(), ROUTE_TYPE_TRANSPORT_FLOOD)
+        self.assertEqual(packet.get_path_hash_count(), 0)
+        self.assertEqual(self.bridge.contacts.get_by_key(self.peer).out_path, b"\x12\x34\x56\x78")
+
+    async def test_repath_only_in_operator_scope_and_only_exact_text(self):
+        grants, args = self.repath_request()
+        with patch("repeater.web.pilot_events.visitor_grants", return_value=grants):
+            for changes in (dict(visitor=True), dict(linktest=False), dict(text=REPATH_REPLY+" ")):
+                self.assertNotIn("quote_token", await self.request("quote", **(args | changes)))
+        with patch.object(self.engine, "repath_single_attempt", False):
+            self.assertNotIn("quote_token", await self.request("quote", **args))
+        q = await self.request("quote", **args)
+        altered = await self.request("send", quote_token=q["quote_token"], **(args | dict(text="other")))
+        self.assertFalse(altered["sent"])
+        self.assertFalse(self.radio.wires)
+
+    async def test_repath_text_or_worker_flag_never_promotes_normal_grant(self):
+        grants, args = self.repath_request()
+        args.update(request_id="a5"*32, repath=True)
+        self.assertTrue(grants.offer(args["request_id"]))
+        q = await self.request("quote", **args)
+        self.assertFalse(q["is_flood"])
+        self.assertNotIn("repath", q)
+        sent = await self.request("send", quote_token=q["quote_token"], **args)
+        self.assertTrue(sent["sent"], sent)
+        self.assertFalse(sent["is_flood"])
+        self.assertNotIn("repath", sent)
+        packet = Packet()
+        packet.read_from(self.radio.wires[0])
+        self.assertEqual(packet.get_route_type(), ROUTE_TYPE_DIRECT)
+
+    async def test_repath_revalidates_busy_airtime_and_contact_before_tx(self):
+        grants, args = self.repath_request()
+        self.set_route(-1, b"")
+        async with self.engine._tx_lock:
+            self.assertIn("busy", (await self.request("quote", **args))["reason"])
+        q = await self.request("quote", **args)
+        self.engine.airtime_mgr.record_tx(50)
+        declined = await self.request("send", quote_token=q["quote_token"], **args)
+        self.assertEqual(declined["reason"], "local airtime changed")
+        q = await self.request("quote", **args)
+        schedule = self.engine.schedule_retransmit
+
+        async def learn_route(*pos, **kwargs):
+            self.set_route(0, b"")
+            return await schedule(*pos, **kwargs)
+
+        with patch.object(self.engine, "schedule_retransmit", learn_route):
+            declined = await self.request("send", quote_token=q["quote_token"], **args)
+        self.assertTrue(declined.get("untransmitted"), declined)
+        self.assertIsNotNone(grants.available(args["request_id"]))
+        self.assertNotIn(q["expected_ack"], self.bridge._pending_ack_crcs)
+        self.assertFalse(self.radio.wires)
+
+    async def test_repath_driver_failure_keeps_single_attempt_and_cooldown(self):
+        grants, args = self.repath_request()
+        self.radio.reply = None
+        q = await self.request("quote", **args)
+        self.assertFalse((await self.request("send", quote_token=q["quote_token"], **args))["sent"])
+        self.assertTrue(grants.claimed(args["request_id"]))
+        self.assertFalse(grants.offer("a6"*32, repath=True))
+        self.assertEqual(len(self.radio.wires), 1)
+
+    async def test_repath_router_rejects_channel_packets_even_with_permissive_guard(self):
+        from repeater.web.bot_events import BOT_KEY
+        channel = PacketBuilder.create_group_datagram(
+            "#bot", self.bridge._identity, REPATH_REPLY, "console", [{"name": "#bot", "secret": BOT_KEY}])
+        inject = self.bridge._packet_injector
+        self.assertFalse(await inject(channel, wait_for_ack=False, repath_guard=lambda pkt: True))
+        self.assertFalse(self.radio.wires)
+
     async def test_bot_channel_grant_send_one_decryptable_addressed_datagram(self):
         from repeater.web.bot_reply import BotReplies
         from repeater.web.bot_events import BOT_KEY, BotIngress
-        from openhop_core.protocol.crypto import CryptoUtils
         from repeater.web.pilot_events import _sessions
 
         sub = SimpleNamespace(name="console", bridge=self.bridge, overflow=asyncio.Event())

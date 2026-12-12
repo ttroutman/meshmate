@@ -449,6 +449,46 @@ class LiveLinkTestRoundTrip(PilotHarness):
         reply = self.public_exchange("llm path", bytes.fromhex("12ab"))
         self.assertIn("you>12>ab>me: 2 repeaters", reply)
 
+    def test_repath_sends_one_encrypted_dm_and_learns_the_handset_route(self):
+        from mesh_edge.linktest_live import REPATH_REPLY
+        from repeater.web import pilot_requests
+        self.assertEqual(REPATH_REPLY, pilot_requests.REPATH_REPLY)
+        self.native.daemon.path_helper = None
+        self.sub.welcome = True
+        event = self.request("repath")
+        self.assertEqual((event["via"], event["text"]), ("dm", "LLM REPATH"))
+        self.assertNotIn("follow_ups", event)
+        text = self.live_feature().answer(event)
+        self.assertEqual(text, REPATH_REPLY)
+        start = len(self.native.radio.wires)
+        send = self.responder.governor.send_linktest
+        self.assertEqual(send(event, self.native.sender.hex(), self.client, text), "IN_FLIGHT")
+        (wire,) = self.native.radio.wires[start:]
+        reply = Packet()
+        reply.read_from(wire)
+        self.assertEqual(reply.get_payload_type(), 2)
+        self.assertTrue(reply.is_route_flood())
+        self.assertNotIn(text.encode(), wire)
+        self.assertEqual(reply.get_path_hash_count(), 0)
+        # The phone received this flood over a route G3 hadn't learned.
+        learned = bytes.fromhex("123456789abc")
+        reply.set_path(learned, PathUtils.encode_path_len(2, 3))
+        async def return_path(pkt, **kwargs):
+            self.assertEqual(pkt.get_payload_type(), PAYLOAD_TYPE_PATH)
+            await self.native.bridge.process_received_packet(pkt)
+            self.received_ack.set()
+            return True
+        self.phone._packet_injector = return_path
+        self.run_async(self.phone.process_received_packet(reply))
+        self.run_async(asyncio.wait_for(self.received_ack.wait(), 4))
+        self.assertEqual(reply.decrypted["text"], text)
+        self.assertTrue(self.responder.acknowledge(self.frame()["tag"]))
+        saved = self.native.bridge.contacts.get_proxy_by_key(self.native.peer)
+        self.assertEqual((saved.out_path_len, bytes(saved.out_path)), (0x43, learned))
+        self.assertEqual(send(event, self.native.sender.hex(), self.client, text), "duplicate request")
+        teacher = self.native.bridge._protocol_response_handler.return_path_teacher
+        self.run_async(teacher.wait_for_pending())
+
     def test_approved_dm_ping_receives_directed_answer_and_transport_ack(self):
         event = self.request("llm ping")
         self.assertEqual((event["via"],event["text"]), ("dm","LLM PING"))
@@ -708,7 +748,7 @@ class CommandRoundTrip(PilotHarness):
         self.assertEqual(self.responder.status()["attempts_24h"], 1)
         self.assertEqual(self.db.execute("SELECT count(*) FROM delivery_transactions").fetchone()[0], 1)
 
-    def test_only_the_flooded_command_uses_its_reverse_path(self):
+    def test_zero_hop_contact_uses_a_recent_flood_when_reciprocal_path_is_lost(self):
         for hops, width in ((5, 1), (10, 2)):
             with self.subTest(hops=hops, width=width):
                 hashes = [bytes(range(i, i + width)) for i in range(32, 32 + hops)]
@@ -732,7 +772,19 @@ class CommandRoundTrip(PilotHarness):
                 saved = self.native.bridge.contacts.get_proxy_by_key(self.native.peer)
                 self.assertEqual((saved.out_path_len, bytes(saved.out_path)), (0, b""))
 
-        # The next directed command has no observed return path of its own.
+        # A directed command consumes the path. Use the last observed flood
+        # briefly, without changing the contact or the reported measurements.
+        event = self.request("HELP")
+        self.assertEqual(event["observation"]["route"], "unknown")
+        start = len(self.native.radio.wires)
+        self.assertEqual(self.responder.handle(event), "IN_FLIGHT")
+        (reply,) = self.text_frames(start)
+        self.assertEqual(reply.get_path_hashes(), hashes[::-1])
+        reply.set_path(b"")
+        self.assertIn("HELP", self.finish(reply))
+        stamp, table, request = self.sub.last_relayed_dm
+        self.sub.last_relayed_dm = stamp - 61, table, request
+        self.now += 601  # Leave the synthetic handset's three-reply quota window.
         event = self.request("HELP")
         start = len(self.native.radio.wires)
         self.assertEqual(self.responder.handle(event), "IN_FLIGHT")

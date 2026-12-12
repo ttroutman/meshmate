@@ -210,6 +210,7 @@ class Subscription:
         # wait for an acknowledgement, the approved handset's replies keep every place above.
         self.visitor_tags = {}
         self.grants = RequestGrants()
+        self.last_relayed_dm = None
         self.receptions = OrderedDict()
         self.answered = OrderedDict()
         # The same for a visitor's message, in a table of its own so that no number of
@@ -330,8 +331,15 @@ class Subscription:
             profile = radio_profile(self.dispatcher)
             if profile:
                 observation["profile"] = profile
+            digest = packet.calculate_packet_hash().hex()
+            if dm or other:
+                # Raw copies arrive before deduplication. Match their complete
+                # packet digest to the grant from the authenticated first DM.
+                self.grants.observe_copy(digest, observation)
+                self.bot_dm_grants.observe_copy(digest, observation)
+                if self.visitors is not None:
+                    self.visitors.observe_copy(digest, observation)
             if self.bot:
-                digest = packet.calculate_packet_hash().hex()
                 self.bot.observe_copy(digest, observation)
                 if bot_channel:
                     fields = public_command(payload, self.name, self.bot.muted)
@@ -382,7 +390,7 @@ class Subscription:
         saved = self.receptions.pop(id(packet), None)
         capture = None
         if saved and saved[1] is packet.path and 0 <= time.monotonic() - saved[0] <= 5:
-            capture = (self, saved[2], saved[3])
+            capture = (self, saved[2], saved[3], packet.is_route_direct(), saved[0])
         mine = self.peer_dm(packet)
         # In the stages where a visitor is answered, a later copy of a visitor's message that
         # was given its reply is set aside the same way. Where nobody new is answered, what
@@ -591,6 +599,25 @@ class Subscription:
             if count:
                 event["follow_ups"] = count
 
+    def offer_dm(self, grants, digest, observation, *, repath=False):
+        """Only for the approved key on this stream, after native authentication."""
+        capture = _receiving.get()
+        matching = (capture and len(capture) == 5 and capture[0] is self and capture[1] == digest
+                    and observation is not None)
+        recent_path = ()
+        if matching and capture[3] and self.last_relayed_dm:
+            # A directed packet consumes its hops in transit. The phone can
+            # have learned a route even when its reciprocal PATH never arrived.
+            stamp, previous, request = self.last_relayed_dm
+            if 0 <= time.monotonic() - stamp < 60:
+                recent_path = previous.return_path(request)
+        if not grants.offer(digest, observation, repath=repath, recent_path=recent_path):
+            return False
+        if matching and not capture[3]:
+            # A fresh zero-hop flood clears the hint. Directed DMs never renew it.
+            self.last_relayed_dm = ((capture[4], grants, digest) if grants.return_path(digest) else None)
+        return True
+
     def on_dm(self, event):
         # Core's authenticated TXT handler resolves the peer with the successful
         # shared-secret MAC/decrypt before publishing this typed MessageEvent.
@@ -625,7 +652,12 @@ class Subscription:
         if command is None or (not self.full and command != "HELP"):
             if self.bot:
                 if observation is not None:
-                    fields = bot_command(event.text, self.name, "dm")
+                    # Only a literal command from the authenticated approved key
+                    # can request a route check. Never infer it from a question.
+                    if event.text.strip().upper() == "REPATH":
+                        fields = {"text": "LLM REPATH"}
+                    else:
+                        fields = bot_command(event.text, self.name, "dm")
                     if fields:
                         self.bot.begin(digest, observation, dict(via="dm", **fields))
                 return
@@ -633,8 +665,10 @@ class Subscription:
             if command is None or self.shadow_pending.is_set():
                 return
             shadow = True
-        if self.full and not shadow and not self.grants.offer(digest, observation):
+        if self.full and not shadow and not self.offer_dm(self.grants, digest, observation):
             return
+        if command == "LEAVE":
+            self.last_relayed_dm = None
         dm = dict(
             type="linktest_shadow" if shadow else "dm",
             verified=True,

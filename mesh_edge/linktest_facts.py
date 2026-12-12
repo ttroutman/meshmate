@@ -305,6 +305,24 @@ def _signed(snr):
     return ("+" if snr > 0 else "") + _db(snr) + " dB"
 
 
+def compact_ping(obs, limit):
+    """Keep airtime down on long DM routes. PATH still supplies the relay list."""
+    if obs is None:
+        return None
+    label, hops, _ = _route(obs.route, obs.hops, obs.path_hashes)
+    if label != "relayed" or hops is None or hops < 6:
+        return None
+    # Keep a typical reading within 43 bytes, leaving room for the timestamp
+    # and flags in three 16-byte cipher blocks.
+    line = f"Pong, {_via(hops)}."
+    snr = number(obs.snr, -128, 127)
+    if snr is not None:
+        measured = f"{line} Last hop SNR {_signed(snr)}."
+        if len(measured.encode()) <= limit:
+            return measured
+    return line
+
+
 def _grade(obs, reference):
     """Words for a direct reading against the commissioned reference. Empty without one."""
     estimate = margin(obs, reference) if obs else None

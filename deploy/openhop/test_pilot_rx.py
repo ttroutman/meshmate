@@ -789,6 +789,61 @@ class ReceiveTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.005)
         self.assertNotIn("observation", self.sub.queue.get_nowait())
 
+    async def test_only_a_literal_approved_repath_dm_grants_one_route_check(self):
+        await self.visitors("open")
+        self.assertIsNone(await self.receive(self.dm_from(self.person(64), "REPATH")))
+        grants = self.sub.bot_dm_grants
+        for text in ("repath?", "llm repath", "please repath"):
+            other = await self.receive(self.dm(text))
+            self.assertFalse(grants.is_repath(other["request_id"]))
+        first = await self.receive(self.dm("REPATH"))
+        request = first["request_id"]
+        self.assertTrue(grants.is_repath(request))
+        self.assertEqual(self.sub.grants.offer_follow_ups(request, grants), 0)
+        self.assertIsNotNone(grants.claim(request))
+        self.assertIsNone(await self.receive(self.dm("REPATH")))
+        self.assertTrue(grants.release(request))
+        self.assertIsNotNone(grants.claim(request))
+        self.assertFalse(self.sub.grants.is_repath(request))
+
+    async def test_better_relay_copy_changes_only_the_return_path_before_quote(self):
+        from repeater.web.pilot_requests import follow_up_id
+        await self.subscribe(self.policy | {"linktest_live": "dm", "name": "Sample Station"},
+                             live="dm", welcome=True)
+        self.dispatcher.dedupe_enabled = False
+        packet = self.dm_from((self.peer, self.origin), "Hi", flood=bytes.fromhex("1133"))
+        event = await self.receive(packet, (-105, 0))
+        request = event["request_id"]
+        grants = self.sub.bot_dm_grants
+        page = follow_up_id(request, 1)
+        for raw, snr in (("4455", 11), ("012345", 13), ("efef", 14)):
+            packet.set_path(bytes.fromhex(raw))
+            self.assertIsNone(await self.receive(packet, (-85, snr)))
+        best = (b"\x55", b"\x44")
+        self.assertEqual(event["observation"]["snr_db"], 0)
+        self.assertEqual(event["observation"]["path_hashes"], ["11", "33"])
+        self.assertEqual(grants.return_path(request), best)
+        self.assertEqual(self.sub.grants.return_path(page), best)
+        self.assertIsNotNone(grants.claim(request))
+        packet.set_path(b"\x65")
+        self.assertIsNone(await self.receive(packet, (-70, 14)))
+        self.assertTrue(grants.release(request))
+        self.assertEqual(grants.return_path(request), best)
+        self.assertEqual(self.sub.grants.return_path(page), best)
+
+    async def test_visitor_copy_stays_with_the_original_grant(self):
+        await self.visitors("open")
+        person = self.person(64)
+        packet = self.dm_from(person, "help", flood=bytes.fromhex("123456"))
+        event = await self.receive(packet)
+        request = event["request_id"]
+        grants = visitor_grants(self.bridge, event["public_key"])
+        packet.set_path(bytes.fromhex("7890"))
+        self.assertIsNone(await self.receive(packet))
+        self.assertEqual(grants.return_path(request), (b"\x90", b"\x78"))
+        self.assertEqual(self.sub.grants.return_path(request), ())
+        self.assertNotIn("path_hashes", event["observation"])
+
     async def test_one_path_return_for_every_copy_of_one_flooded_dm(self):
         # The repeater daemon runs its dispatcher with duplicate filtering off
         # (repeater.dispatcher_dedupe_enabled defaults to false), so every relayed

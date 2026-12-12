@@ -12,6 +12,7 @@ from .wywo import printable
 
 PAIR_HELP = "Send WYWO PAIR or WYWO UNPAIR here. Use the pairing code only on the second radio."
 PAIR_UNAVAILABLE = "WYWO pairing is unavailable on this station."
+REPATH_REPLY = "Route check. Send PING."
 
 
 def _pairing(event):
@@ -99,6 +100,11 @@ class LiveLinkTest:
             return None
         if obs is None:
             return None
+        if event.get("text") == "LLM REPATH":
+            if (via != "dm" or event.get("channel") is not None or event.get("public_channel")
+                    or event.get("shadow") or event.get("follow_ups") or "question" in event):
+                return None
+            return REPATH_REPLY
         pairing = _pairing(event)
         if pairing is not None:
             # The pilot checks follow_ups again after handing off a reply. A consent
@@ -291,7 +297,7 @@ class LiveLinkTest:
 
     def admitted(self, event, reply):
         """Charge local reply rules only when the governor attempted the handoff."""
-        if _pairing(event) is not None:
+        if _pairing(event) is not None or event.get("text") == "LLM REPATH":
             return
         via, verb = event["via"], event["text"]
         if via == "dm":

@@ -1,11 +1,12 @@
 """Full-pilot command integration using a request-bound, memory-only transport."""
 
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from mesh_edge.commands import Commands
 from mesh_edge.config import Config
 from mesh_edge.governor import Governor
+from mesh_edge.linktest_live import REPATH_REPLY
 from mesh_edge.live_help import LiveHelp
 from mesh_edge.pilot import PilotSession
 from mesh_edge.storage import connect
@@ -539,6 +540,106 @@ class LiveCommandTests(unittest.TestCase):
         )
         self.assertEqual(self.live.handle(event), "duplicate request")
         self.assertEqual(self.live.handle(self.dm("HELP")), "DEFERRED")
+
+
+class RepathTests(unittest.TestCase):
+    def setUp(self):
+        self.now, self.sequence = 1_800_000_000, 0
+        self.db = connect()
+        self.addCleanup(self.db.close)
+        self.cfg = Config(mode="PILOT", live_help=True, live_commands=True, linktest_live="#bot",
+                          operator_approved=True, pilot_companion_name="Station", pilot_companion_key=CONSOLE,
+                          users={HANDSET: "Tester"}, dm_cooldown_seconds=0)
+        self.transport = Mock()
+        self.transport.accepts_linktest.return_value = True
+        self.boot()
+
+    def boot(self):
+        clock = lambda: self.now
+        self.gov = Governor(self.db, self.cfg, Commands(self.db, self.cfg, clock), clock)
+        self.live = LiveHelp(self.gov, self.transport, CONSOLE)
+        self.live.arm()
+
+    def send(self, reply=REPATH_REPLY, *, quote=None, result=None, **changes):
+        self.sequence += 1
+        event = dict(type="linktest_live", via="dm", text="LLM REPATH", verified=True,
+                     public_key=HANDSET, recipient_key=CONSOLE, request_id=f"{self.sequence:064x}",
+                     received_at=self.now) | changes
+        flags = dict(is_flood=True, repath=True, expected_ack=self.now)
+        self.transport.quote.return_value = dict(**flags, learned_directed=False, estimated_ms=350,
+            local_tx_pct=0, resources_ok=True, queue_clear=True, observed_at=self.now) | (quote or {})
+        self.transport.send_directed.return_value = dict(**flags, sent=True) | (result or {})
+        return self.gov.send_linktest(event, CONSOLE, self.transport, reply)
+
+    def test_only_the_approved_private_request_can_send_the_fixed_reply(self):
+        for changes in (dict(verified=False), dict(public_key=OTHER), dict(visitor=True),
+                        dict(shadow=True), dict(follow_ups=1), dict(question="more"), dict(channel="#bot"),
+                        dict(via="channel", sender="Tester", channel="#bot", public_channel=True, public_key=None)):
+            self.assertEqual(self.send(**changes), "ignored")
+        self.assertEqual(self.send("Other text"), "ignored")
+        self.transport.accepts_linktest.return_value = False
+        self.assertEqual(self.send(), "ignored")
+        self.transport.quote.assert_not_called()
+
+    def test_one_debit_survives_restart_rearm_reset_and_leave(self):
+        self.assertEqual(self.send(), "IN_FLIGHT")
+        scope = dict(request_id=f"{1:064x}", linktest=True, repath=True)
+        self.transport.quote.assert_called_once_with(HANDSET, REPATH_REPLY, self.now, **scope)
+        self.transport.send_directed.assert_called_once_with(
+            HANDSET, REPATH_REPLY, self.now, self.transport.quote.return_value, **scope)
+        self.assertEqual(self.send(request_id=scope["request_id"]), "duplicate request")
+        self.boot()
+        self.assertEqual(self.live.status()["last_delivery_state"], "UNKNOWN_DELIVERY")
+        self.assertEqual(self.gov.reply_budget()["used"], 1)
+        self.gov.reset_reply_budget()
+        with self.db:
+            self.gov.forget(HANDSET)
+        self.now += 599
+        self.assertEqual(self.send(), "command cooldown")
+        self.transport.send_directed.assert_called_once()
+        self.now += 1
+        self.assertEqual(self.send(), "IN_FLIGHT")
+        self.assertTrue(self.live.acknowledge(self.now))
+        self.assertEqual(self.send(), "command cooldown")
+
+    def test_no_route_substitution_on_quote_or_handoff(self):
+        for flags in (dict(is_flood=False), dict(repath=False), dict(learned_directed=True)):
+            self.assertEqual(self.send(quote=flags), "unknown outbound route")
+        for flags in (dict(is_flood=True, repath=False), dict(is_flood=False, repath=True)):
+            self.assertEqual(self.send(text="LLM PING", quote=flags | dict(learned_directed=True)),
+                             "unknown outbound route")
+            self.assertNotIn("repath", self.transport.quote.call_args.kwargs)
+        self.transport.send_directed.assert_not_called()
+        for flags in (dict(is_flood=False), dict(repath=False), dict(expected_ack=42)):
+            self.assertEqual(self.send(result=flags), "UNKNOWN_DELIVERY")
+            self.assertIsNone(self.live.resume())
+            self.assertEqual(self.send(), "command cooldown")
+            self.now += 600
+
+    def test_only_explicitly_untransmitted_handoff_can_retry(self):
+        self.transport.send_directed.side_effect = [
+            dict(sent=False, untransmitted=True, reason="declined before transmit"), TimeoutError]
+        self.assertEqual(self.send(), "DEFERRED")
+        self.assertEqual(self.gov.reply_budget()["used"], 0)
+        self.now += 1
+        self.assertEqual(self.live.resume()[1], "UNKNOWN_DELIVERY")
+        self.assertEqual(self.gov.reply_budget()["used"], 1)
+        self.assertIsNone(self.live.resume())
+        self.assertEqual(self.send(), "command cooldown")
+        self.assertEqual(self.transport.send_directed.call_count, 2)
+
+    def test_route_check_respects_stop_switch_and_shared_limits(self):
+        self.gov.kill()
+        self.assertEqual(self.send(), "kill switch")
+        self.live.arm()
+        self.cfg.airtime_budget_ms = 349
+        self.assertEqual(self.send(), "airtime budget")
+        self.transport.send_directed.assert_not_called()
+        self.cfg.airtime_budget_ms = 1000
+        self.cfg.global_per_day = 1
+        self.assertEqual(self.send(), "IN_FLIGHT")
+        self.now += 600
+        self.assertEqual(self.send(), "response quota")
 
 
 if __name__ == "__main__":

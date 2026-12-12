@@ -39,6 +39,31 @@ class LiveLinkFeatures(unittest.TestCase):
         self.assertIn("llm ping", help_.text)
         self.assertLessEqual(len(help_.text.encode()),120)
 
+    def test_long_dm_ping_is_one_short_measurement_for_both_kinds_of_handset(self):
+        hashes = tuple(f"{i:04x}" for i in range(10))
+        obs = Observation("relayed", 10, 3.25, -95, "site", hashes)
+        for sender in ("Tester", "visitor"):
+            dm = self.dm | dict(sender=sender, observation=obs, commit=False, limit_bytes=150)
+            with patch("mesh_edge.linktest_model.safe_options", side_effect=AssertionError("extra note")):
+                reply = self.bot.preview("LLM PING", **dm)
+            self.assertEqual(reply.text, "Pong, 10 repeaters. Last hop SNR +3.25 dB.")
+            self.assertLessEqual(len(reply.text.encode()), 43)
+            self.assertEqual(reply.note_room, 0)
+        self.assertIn("0000>0001", self.bot.preview("LLM PATH", **dm).text)
+        channel = self.bot.preview("LLM PING", observation=obs, **self.chan)
+        self.assertIn("@[Tester] Pong via 10 repeaters. I heard the last one", channel.text)
+
+    def test_short_ping_threshold_and_missing_signal(self):
+        def ping(hops, snr, limit=150):
+            obs = Observation("relayed", hops, snr, None, None)
+            return self.bot.preview("PING", observation=obs, **(self.dm | {"limit_bytes": limit}))
+
+        self.assertIn("I heard the last one", ping(5, -3).text)
+        self.assertEqual(ping(6, -3).text, "Pong, 6 repeaters. Last hop SNR -3.0 dB.")
+        self.assertEqual(ping(6, None).text, "Pong, 6 repeaters.")
+        self.assertEqual(ping(6, -3, 25).text, "Pong, 6 repeaters.")
+        self.assertEqual(ping(6, -3, 5).action, "ignore")
+
     def test_multi_counts_only_verified_complete_distinct_routes(self):
         direct = {"route":"direct","hops":0,"path_hashes":[]}
         relay = {"route":"relayed","hops":2,"path_hashes":["ab","cd"]}

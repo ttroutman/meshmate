@@ -599,6 +599,76 @@ class PilotClientTests(unittest.TestCase):
             [json.loads(c.kwargs["body"])["operation"] for c in posts], ["quote", "send"]
         )
 
+    def connect_repath(self):
+        self.client = client.OpenHopPilot(self.credential, "console", STATION, PEER, live_commands=True,
+                                          linktest_live="#bot", visitors="open")
+        next(self.stream(self.handshake | dict(verified_channels=[], linktest_live="#bot", visitors="open")))
+        self.enterContext(patch.object(client, "_resources_ok", return_value=True))
+
+    def test_repath_only_from_the_approved_dms_own_reception(self):
+        self.connect_repath()
+        binding = dict(public_key=PEER, packet_id=PACKET, request_id=PACKET, reception_id="aa" * 16)
+        obs = dict(**binding, source="sx1262_rx", verified=True, route="relayed", hops=2,
+                   path_hashes=["abcd", "0123"])
+        frame = dict(**binding, type="linktest_live", via="dm", recipient_key=STATION, verified=True,
+                     received_at=time.time(), text="LLM REPATH", observation=obs)
+        self.assertTrue(self.client.accepts_linktest(self.client._event(frame)))
+        for changes in (dict(verified=False), dict(source="archive"), dict(reception_id="bb" * 16)):
+            self.assertEqual(self.client._event(frame | dict(observation=obs | changes)), {"type": "heartbeat"})
+        other = PEER[:-2] + "ff"
+        for changes in (dict(public_key=other), dict(verified=False), dict(text="LLM REPATH more"),
+                        dict(type="visitor", public_key=other, observation=obs | dict(public_key=other)),
+                        dict(via="channel", channel="#bot", public_channel=True, sender="A",
+                             public_key=None, observation=obs | dict(public_key=None))):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.client._event(frame | changes)
+
+    def test_repath_is_bound_to_one_fixed_reply_without_an_http_routing_option(self):
+        self.connect_repath()
+        scope = dict(request_id=PACKET, linktest=True, repath=True)
+        args = (PEER, "Route check. Send PING.", 12)
+        native = self.quote_fields() | dict(is_flood=True, repath=True)
+        with patch.object(self.client, "_post", side_effect=[native, native | dict(sent=True)]) as post:
+            for key, text, flags in ((PEER, "other", scope), (PEER, args[1], scope | dict(linktest=False)),
+                                     (PEER, args[1], scope | dict(repath=1)), ("ab" * 32, args[1], scope),
+                                     ("ab" * 32, args[1], scope | dict(visitor=True, linktest=False))):
+                with self.assertRaises(ValueError):
+                    self.client.quote(key, text, 12, **flags)
+            post.assert_not_called()
+            quote = self.client.quote(*args, **scope)
+            self.assertIs(quote["learned_directed"], False)
+            result = self.client.send_directed(*args, quote, **scope)
+            self.assertEqual(result, dict(sent=True, is_flood=True, repath=True, expected_ack=123))
+            with self.assertRaises(ValueError):
+                self.client.send_directed(*args, quote, **scope)
+            common = dict(request_id=PACKET, linktest=True, companion_name="console", sender_public_key=STATION,
+                          pub_key=PEER, text=args[1], timestamp=12)
+            self.assertEqual([call.args[0] for call in post.call_args_list],
+                             [common | dict(operation="quote"), common | dict(operation="send", quote_token="abc")])
+
+    def test_native_routing_flags_must_match_both_quote_and_handoff(self):
+        self.connect_repath()
+        args = (PEER, "Route check. Send PING.", 12)
+        for repath in (True, False):
+            scope = dict(request_id=PACKET, linktest=True, repath=repath)
+            native = self.quote_fields() | dict(is_flood=repath, repath=repath)
+            for flag in ("is_flood", "repath"):
+                wrong = native | {flag: not repath}
+                with self.subTest(repath=repath, flag=flag), patch.object(
+                    self.client, "_post", side_effect=[wrong, native, wrong | dict(sent=True)]
+                ):
+                    with self.assertRaises(ValueError):
+                        self.client.quote(*args, **scope)
+                    quote = self.client.quote(*args, **scope)
+                    with self.assertRaises(ValueError):
+                        self.client.send_directed(*args, quote, **scope)
+            with patch.object(self.client, "_post", return_value=native) as post:
+                quote = self.client.quote(*args, **scope)
+                mutated = quote | dict(repath=not repath, is_flood=not repath, learned_directed=repath)
+                with self.assertRaises(ValueError):
+                    self.client.send_directed(*args, mutated, **(scope | dict(repath=not repath)))
+                post.assert_called_once()
+
     def test_quote_rejects_untrusted_fields_or_resource_pressure(self):
         next(self.stream(self.handshake))
         post = self.enterContext(patch.object(self.client, "_post"))

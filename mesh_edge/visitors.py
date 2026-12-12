@@ -874,6 +874,7 @@ class VisitorDesk:
         except (http.client.HTTPException, OSError, ValueError, RuntimeError):
             result = None
         if (isinstance(result, dict) and result.get("sent") is True and result.get("is_flood") is False
+                and result.get("repath", False) is False
                 and result.get("expected_ack") == tag):
             self._count("welcome_messages" if kind == "welcome" else "answered")
             return "IN_FLIGHT", token
