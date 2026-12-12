@@ -494,14 +494,14 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
         packet.read_from(self.radio.wires[0])
         self.assertEqual((packet.get_route_type(), bytes(packet.path)), (ROUTE_TYPE_DIRECT, b"\x21"))
 
-    async def test_every_reply_to_a_visitor_needs_half_the_transmit_budget_free(self):
+    async def test_a_visitors_initial_reply_leaves_a_quarter_of_the_transmit_budget_free(self):
         from repeater import directed_reply
         (a,), table, approved = self.visitors(64)
         grants = table[a.hex()]
         first, second, mine = "d4"*32, "d5"*32, "d6"*32
         manager = self.engine.airtime_mgr
         limit = manager.get_stats()["max_airtime_ms"]
-        self.assertEqual(directed_reply.FOLLOW_UP_SHARE, 0.5)
+        self.assertEqual(directed_reply.VISITOR_REPLY_SHARE, 0.75)
         self.assertTrue(grants.offer(first) and grants.offer(second) and approved.offer(mine))
         # Neither is a follow-up: each is the one reply to a visitor's own message.
         self.assertFalse(grants.is_follow_up(first) or grants.is_follow_up(second))
@@ -512,9 +512,9 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
         cost = quote["estimated_ms"]
         self.assertTrue((await self.visitor_request("send", a, quote_token=quote["quote_token"], **first))["sent"])
         await self.settled()
-        # The repeater has now used all but one message's worth of half its minute, less 1 ms.
+        # The proposed reply would take us 1 ms over three quarters of the minute.
         used = manager.get_stats()["current_airtime_ms"]
-        manager.record_tx(limit * 0.5 - used - cost + 1)
+        manager.record_tx(limit * 0.75 - used - cost + 1)
         refused = await self.visitor_request("quote", a, **second)
         self.assertEqual((refused.get("reason"), "quote_token" in refused), ("airtime budget", False))
         # Refused before it was taken, so it can be asked for again when the minute has moved on.
@@ -527,13 +527,46 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await self.request("send", request_bound=True, quote_token=quote["quote_token"], **mine))["sent"])
         await self.settled()
         self.assertEqual((await self.visitor_request("quote", a, **second))["reason"], "airtime budget")
-        # With 1 ms to spare under half the budget, the visitor's reply goes out.
+        # At exactly three quarters, the visitor's reply goes out.
         manager.tx_history.clear()
-        manager.record_tx(limit * 0.5 - cost - 1)
+        manager.record_tx(limit * 0.75 - cost)
         quote = await self.visitor_request("quote", a, **second)
         self.assertIn("quote_token", quote)
         self.assertTrue((await self.visitor_request("send", a, quote_token=quote["quote_token"], **second))["sent"])
         self.assertEqual(len(self.radio.wires), 3)
+
+    async def test_visitor_airtime_share_is_rechecked_on_send_and_at_dispatch(self):
+        from repeater.web.pilot_requests import follow_up_id
+        (a,), table, _ = self.visitors(64)
+        origin = "d8"*32
+        grants = table[a.hex()]
+        self.assertTrue(grants.offer(origin))
+        self.assertEqual(grants.offer_follow_ups(origin, count=1), 1)
+        manager = self.engine.airtime_mgr
+        limit = manager.get_stats()["max_airtime_ms"]
+
+        for request_id, share in ((origin, 0.75), (follow_up_id(origin, 1), 0.50)):
+            with self.subTest(share=share):
+                kwargs = dict(request_id=request_id)
+                manager.tx_history.clear()
+                manager.record_tx(limit * (share - 0.10))
+                quote = await self.visitor_request("quote", a, **kwargs)
+                # Lower only the minute limit. The observed load and packet cost stay the
+                # same, and the reply still fits under openHop's full limit.
+                current = manager.get_stats()
+                reduced = current | {"max_airtime_ms": limit * 0.80}
+                with patch.object(manager, "get_stats", return_value=reduced):
+                    refused = await self.visitor_request("send", a, quote_token=quote["quote_token"], **kwargs)
+                self.assertEqual((refused["reason"], refused["untransmitted"]), ("airtime budget", True))
+                self.assertIsNotNone(grants.available(request_id))
+
+                # This time the limit changes only after the send check, at dispatch.
+                quote = await self.visitor_request("quote", a, **kwargs)
+                with patch.object(manager, "get_stats", side_effect=[current, reduced]):
+                    refused = await self.visitor_request("send", a, quote_token=quote["quote_token"], **kwargs)
+                self.assertEqual((refused["reason"], refused["untransmitted"]), ("declined before transmit", True))
+                self.assertIsNotNone(grants.available(request_id))
+                self.assertFalse(self.radio.wires)
 
     async def test_a_visitors_welcome_is_sent_from_the_follow_ups_of_their_own_message(self):
         from repeater.web.pilot_requests import VISITOR_FOLLOW_UPS, follow_up_id

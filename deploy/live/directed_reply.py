@@ -14,11 +14,10 @@ from openhop_core.companion.timing import calc_direct_timeout_ms_for_hops
 from .web.pilot_requests import valid_request
 
 
-# A follow-up reply (deploy/live/pilot_requests.py) is admitted only while the repeater's
-# own transmissions of the last minute, this reply included, stay within this share of its
-# limit for the minute. The repeater drops a packet it should forward once that limit is
-# used up, and forwarding outranks a tour: the rest of the minute stays free for it.
-# Every reply to a person the station has not approved is held to the same share.
+# Count all local transmissions in the last minute, including the proposed reply.
+# Leave a quarter of the repeater's limit for forwarding when answering a visitor's
+# DM, and half when sending any automatic welcome or tour follow-up.
+VISITOR_REPLY_SHARE = 0.75
 FOLLOW_UP_SHARE = 0.5
 
 
@@ -73,7 +72,7 @@ def contact_route(bridge, key):
     return proxy, n, path
 
 
-def radio_state(daemon, wire_length, inside_inject=False, reserve=False):
+def radio_state(daemon, wire_length, inside_inject=False, airtime_share=None):
     engine = daemon.repeater_handler
     router = daemon.router
     dispatcher = engine.dispatcher
@@ -100,11 +99,11 @@ def radio_state(daemon, wire_length, inside_inject=False, reserve=False):
     pct = stats["current_airtime_ms"] / 600.0
     if not math.isfinite(pct) or not 0 <= pct <= 100:
         raise Refused("invalid local airtime")
-    if reserve:
+    if airtime_share is not None:
         # The same answer as a used-up minute: the worker waits and asks again.
         limit = stats.get("max_airtime_ms")
         if (type(limit) not in (int, float) or not math.isfinite(limit) or limit <= 0
-                or stats["current_airtime_ms"] + cost > limit * FOLLOW_UP_SHARE):
+                or stats["current_airtime_ms"] + cost > limit * airtime_share):
             raise Refused("airtime budget")
     return profile, cost, pct
 
@@ -195,9 +194,13 @@ class DirectedReplies:
                 raise Refused("command or subscription changed")
         elif op == "send" and quote.grant_source is not None:
             raise Refused("authorization mode changed")
-        # A follow-up leaves the repeater room to forward, and so does every reply to a
-        # visitor. See FOLLOW_UP_SHARE.
-        reserve = bool(request_bound and (visitor or (not linktest and grants.is_follow_up(request_id))))
+        # The station's grant identifies follow-ups even for a visitor's first DM.
+        airtime_share = None
+        if request_bound and not linktest:
+            if grants.is_follow_up(request_id):
+                airtime_share = FOLLOW_UP_SHARE
+            elif visitor:
+                airtime_share = VISITOR_REPLY_SHARE
         proxy, n, path = contact_route(bridge, peer)
         pkt, ack = PacketBuilder.create_text_message(
             contact=proxy, local_identity=bridge._identity, message=text, attempt=0,
@@ -218,7 +221,7 @@ class DirectedReplies:
             return Untransmitted(reason)
 
         try:
-            profile, cost, pct = radio_state(daemon, len(wire), reserve=reserve)
+            profile, cost, pct = radio_state(daemon, len(wire), airtime_share=airtime_share)
         except Refused as exc:
             if op == "send":
                 raise reopen(str(exc)) from None
@@ -257,7 +260,7 @@ class DirectedReplies:
             try:
                 _, current_n, current_path = contact_route(bridge, peer)
                 current_profile, current_cost, current_pct = radio_state(
-                    daemon, len(wire), inside_inject=True, reserve=reserve)
+                    daemon, len(wire), inside_inject=True, airtime_share=airtime_share)
                 ok = ((current_n, current_path) == quote.path and current_profile == profile
                       and current_cost == cost and current_pct <= pct)
             except (Refused, AttributeError, ValueError):

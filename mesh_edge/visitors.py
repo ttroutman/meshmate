@@ -23,9 +23,9 @@ What bounds it, all in code:
 - The limits (VISITOR_LIMITS in mesh_edge/config.py): per visitor in ten minutes and a day,
   all visitors together in ten minutes and a day, people answered for the first time in an
   hour and a day, welcomes started in an hour and a day. Over a limit there is no reply.
-- The station admits a visitor's reply only while the repeater has half of its transmit
-  minute to spare (FOLLOW_UP_SHARE in deploy/live/directed_reply.py), and only along a route
-  the companion has stored for that contact. It is never flooded.
+- The station leaves at least a quarter of the repeater's transmit allowance unused for an
+  initial reply and half for follow-ups (deploy/live/directed_reply.py). Replies use only
+  the companion's stored route to the contact. They are never flooded.
 - One reply waits per visitor, and one is in flight per visitor. A reply that cannot go out
   yet is tried again for WAIT_SECONDS and then dropped.
 - The stop switch, re-arming and a disconnect end everything that waits. `visitors pause`
@@ -67,7 +67,7 @@ from .community_wywo import CommunityWYWO, pairing_text
 from .linkiq import correlate
 from .live_help import ACK_WINDOW, BUSY, STRAINED, ack_wait, fresh, quote_reason, send_reason
 from .storage import immediate
-from .tour import GAP_SECONDS, follow_up_id
+from .tour import GAP_SECONDS, TOUR_SECONDS, follow_up_id
 from .wywo import pack, printable
 
 # The station grants a visitor two follow-ups (deploy/live/pilot_requests.py holds the same
@@ -78,18 +78,17 @@ GRACE_SECONDS = 1.0
 # How long a reply may wait for a clear radio, for transmit time to spare, or for the route
 # back to become known, before it is dropped. A first message usually arrives flooded, and
 # the two radios then exchange their paths. The station's opportunity lasts 90 s.
-WAIT_SECONDS = 45
+WAIT_SECONDS = 75
 RETRY_SECONDS = 2
 # Visitors with a reply waiting, and welcomes under way, at one time.
 MAX_WAITING = 4
 MAX_RUNS = 2
-# A welcome ends this long after its answer went out, which is WAIT_SECONDS after the message
-# at the latest. The station's follow-ups last 300 s from the message.
+# A welcome can run for four minutes after the first reply. A delayed start also
+# has to respect the station's follow-up grant, which runs from the inbound DM.
 RUN_SECONDS = 240
 WELCOME_DAYS = 30
 COUNT_DAYS = 14
-# What the station answers to a quote when the reply would not leave the repeater half of
-# its transmit minute. As in mesh_edge/governor.py.
+# The station's refusal when the reply would exceed its share of transmit time.
 AIRTIME = "airtime budget"
 NO_ROUTE = "unknown route"
 # Two replies with the same text and the same second expect the same acknowledgement, whoever
@@ -507,7 +506,7 @@ class VisitorDesk:
         welcome = self._welcome_due(event, ref, ledger, now, tour, shadow)
         # Defer opt-in, new watches and reading mail until the request has
         # passed the visitor budgets, duplicate filter and operator switch.
-        text = None if personal else self._compose(event, ref)
+        text = None if personal else self._compose(event, ref, welcome=welcome)
         if welcome and text:
             # The welcome that follows says where the help is. No pointer to it on this reply.
             text = text.removesuffix(prompt.DM_HINT)
@@ -682,7 +681,7 @@ class VisitorDesk:
 
     # ------------------------------------------------------------------ what to say
 
-    def _compose(self, event, ref):
+    def _compose(self, event, ref, *, welcome):
         """The reply to a visitor's message, or None when there is nothing to say. Stores nothing.
 
         The formatter knows the person by the keyed hash, as the tables do, so the worker
@@ -712,6 +711,8 @@ class VisitorDesk:
         question = event.get("question")
         if not isinstance(question, str) or prompt.small_talk(question):
             return None
+        if question.casefold().strip(" ?!.,:") in ("hi", "high"):
+            return features.visitor_greeting(welcome=welcome)
         if question.strip().casefold() in CONTROLS:
             return features.visitor_approval(config)
         explained = prompt.explain(question)
@@ -807,8 +808,9 @@ class VisitorDesk:
                 self.receipts[token] = (job["key"], reply)
             self._admitted(job["ref"], job["text"])
             if job["pages"]:
+                deadline = min(now + RUN_SECONDS, job["received_at"] + TOUR_SECONDS)
                 self.runs[job["key"]] = dict(ref=job["ref"], origin=job["request_id"], pages=list(job["pages"]),
-                                             sent=0, waiting=token, due=None, started=now, marked=False,
+                                             sent=0, waiting=token, due=None, started=now, deadline=deadline, marked=False,
                                              generation=job["generation"])
                 self._count("welcomes")
         return decision
@@ -902,7 +904,7 @@ class VisitorDesk:
         """End the welcomes that can send nothing more: out of time, or stopped or re-armed since they began."""
         for key in list(self.runs):
             run = self.runs[key]
-            if run["generation"] != self.governor.tx_generation or not 0 <= now - run["started"] <= RUN_SECONDS:
+            if run["generation"] != self.governor.tx_generation or not run["started"] <= now <= run["deadline"]:
                 self._end_run(key)
 
     def _advance(self, key, run, now):
@@ -910,7 +912,7 @@ class VisitorDesk:
         governor = self.governor
         if run["generation"] != governor.tx_generation or not governor.help_armed(self.companion_key):
             return self._end_run(key)
-        if not 0 <= now - run["started"] <= RUN_SECONDS:
+        if not run["started"] <= now <= run["deadline"]:
             return self._end_run(key)
         if run["waiting"] is not None:
             state = self.ledger.state(run["waiting"])

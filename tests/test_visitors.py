@@ -145,7 +145,7 @@ class Settings(unittest.TestCase):
         # A reply waits less long than the station keeps its opportunity open, and a welcome
         # ends before its follow-ups do.
         self.assertLess(WAIT_SECONDS + 10, pilot_requests.GRANT_SECONDS)
-        self.assertLess(visitors.RUN_SECONDS, pilot_requests.FOLLOW_UP_SECONDS)
+        self.assertLess(visitors.TOUR_SECONDS, pilot_requests.FOLLOW_UP_SECONDS)
         self.assertEqual(visitors.GRACE_SECONDS, REQUEST_GRACE_SECONDS)
         self.assertEqual(features.VISITOR_UNSURE_LEAD, prompt.UNSURE_LEAD)
 
@@ -262,6 +262,7 @@ class Wording(unittest.TestCase):
             features.visitor_help(cfg), features.visitor_help(cfg, tour=False), *features.visitor_pages(cfg),
             *features.visitor_pages(cfg, welcome=True), features.visitor_intro(cfg), features.visitor_overview(cfg),
             features.visitor_approval(cfg), features.visitor_alive(cfg), features.visitor_pointer(cfg),
+            features.visitor_greeting(welcome=True), features.visitor_greeting(welcome=False),
             features.VISITOR_HELP_PING, features.VISITOR_LEFT, features.VISITOR_LEAVE)]
 
     def test_every_line_fits_one_reply_and_names_only_what_a_visitor_can_use(self):
@@ -615,7 +616,24 @@ class Desk(DeskCase):
         self.assertEqual(self.db.execute("SELECT count(*) FROM visitor_known").fetchone()[0], 0)
         self.assertEqual(self.db.execute("SELECT count(*) FROM visitor_replies").fetchone()[0], 0)
 
-    def test_a_greeting_or_an_unplaced_first_message_gets_the_introduction(self):
+    def test_hi_gets_a_short_greeting_and_keeps_both_welcome_pages(self):
+        self.assertEqual(self.welcome(question="Hi"), "Hi! 2 tips follow. Any message stops them.")
+        for page in features.visitor_pages(self.cfg, welcome=True):
+            decision, sent = self.follow()
+            self.assertEqual((decision, sent[0][1]), ("IN_FLIGHT", page))
+        self.assertTrue(self.ack())
+        self.assertIsNone(self.desk.step())
+        self.assertEqual(self.answered(question="Hi", follow_ups=2), "Hi! I got your message. Send HELP for commands.")
+        self.assertFalse(self.desk.runs)
+
+    def test_hi_uses_normal_reply_limits_even_after_the_unknown_question_hint(self):
+        self.assertEqual(self.answered(question="high five"), features.visitor_pointer(self.cfg))
+        for greeting in ("HI!", "High?"):
+            self.assertEqual(self.answered(question=greeting), "Hi! I got your message. Send HELP for commands.")
+        self.assertEqual(self.say(question="tell me a joke"), ("no_reply", None))
+        self.assertEqual(self.say(question="hi"), ("visitor limit", None))
+
+    def test_a_sign_off_or_an_unplaced_first_message_gets_the_introduction(self):
         for number, question in enumerate(("thanks", "tell me a joke")):
             key = f"{number + 64:02x}" * 32
             self.assertEqual(self.welcome(question=question, key=key), features.visitor_intro(self.cfg))
@@ -962,6 +980,30 @@ class Desk(DeskCase):
         self.assertEqual(self.counts()["answered"], 4)
         self.assertEqual({k for k in self.counts() if k.startswith("refused")}, set())
 
+    def test_delayed_reply_can_use_75_seconds_but_welcome_still_expires_from_the_dm(self):
+        received = self.now
+        self.transport.refusals = [visitors.AIRTIME]
+        self.assertEqual(self.say("HELP", follow_ups=2), (WAIT, None))
+        self.now = received + 75
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertTrue(self.ack())
+        self.assertIsNone(self.desk.step())
+        self.assertEqual(self.desk.status()["welcomes_under_way"], 1)
+        self.now = received + visitors.TOUR_SECONDS + 1
+        self.assertIsNone(self.desk.step())
+        self.assertFalse(self.desk.busy())
+        self.assertEqual(len(self.transport.sent), 1)
+
+    def test_no_transmission_after_the_75_second_window(self):
+        received = self.now
+        self.transport.refusals = [visitors.AIRTIME]
+        self.assertEqual(self.say("HELP"), (WAIT, None))
+        self.now = received + 75.1
+        self.assertEqual(self.desk.step(), visitors.AIRTIME)
+        self.assertFalse(self.transport.sent)
+        self.assertEqual(len(self.transport.asked), 1)
+        self.assertFalse(self.desk.busy())
+
     def test_a_reply_that_cannot_go_out_in_time_is_dropped_and_counted_by_its_cause(self):
         self.transport.refusals = [visitors.NO_ROUTE] * 100
         self.assertEqual(self.say("HELP"), (WAIT, None))
@@ -1210,8 +1252,7 @@ class Session(DeskCase):
         follow = self.live.follow
         self.assertIsInstance(follow, FollowUps)
         self.deliver(self.message("HELP"))
-        # The tour's messages and a visitor's reply draw on the same spare half of the transmit
-        # minute. A visitor's reply sent now would put the approved handset's next message off.
+        # A visitor's reply sent now could delay the approved handset's next page.
         follow.run = dict(key=HANDSET)
         with patch.object(follow, "step"):
             self.now += 1.1

@@ -46,7 +46,7 @@ meshcore://contact/add?name=G3-Console&public_key=7bddde84b727ae01a05c92b4ed3dbb
 
 If you missed the reply, send `WYWO CHANNELS` from the same radio. A list of your watches, such as **“Your watches include Public”**, confirms you have an inbox. If the reply tells you to send `REG` to sign up, registration hasn’t completed.
 
-Just want to [check your signal](LINKTEST.md#check-your-signal)? Send `PING` instead of `REG`. No signup needed.
+**Just saying hello?** DM `Hi` to G3-Console. You can also send `PING` to [check your signal](LINKTEST.md#check-your-signal). Both work without signing up or turning on chat.
 
 ## Pair a second radio
 
@@ -98,6 +98,7 @@ The 72-hour limit applies only to the inbox copy. The original post can remain o
 
 | Send | What happens |
 | --- | --- |
+| `Hi` | Get a short greeting. On your first visit, two tips may follow. A new DM stops the tips. |
 | `REG` | [Start WYWO signup](#send-your-first-dm). Read the terms, then send `YES` within 10 minutes if you agree. |
 | `?` | Read your first saved mention. |
 | `M` | Get the next page or post. |
@@ -109,7 +110,9 @@ The 72-hour limit applies only to the inbox copy. The original post can remain o
 | `LEAVE` | Delete your MeshMate inbox, watches and registration. [What remains?](PRIVACY.md#reply-records) |
 | `HELP` | See what’s available to your radio. |
 
-**No reply?** Give it a minute. A new DM can replace a pending reply. Check that you picked G3-Console and advertised your radio.
+**No reply?** On a busy mesh, G3-Console can wait up to 75 seconds for a chance to transmit. Give it that time before sending another DM. A new message can replace a pending reply. Check that you picked G3-Console and advertised your radio.
+
+**Already got “Not sure what you asked”?** G3-Console sends that hint only once every ten minutes per radio. **`Hi` bypasses that wait** and gets its own greeting. It still counts toward the reply limits below and needs airtime like any other DM.
 
 G3-Console allows up to **six replies per visitor every ten minutes** and ten per 24 hours. All visitors together share ten replies every ten minutes and 60 per 24 hours. [How the reply limits work](LIVE_HELP.md#other-visitor-services) explains why the bot may go quiet.
 

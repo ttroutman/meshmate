@@ -377,8 +377,7 @@ class PilotSession:
         # The approved handset comes first in everything. A visitor's reply is offered to the
         # radio only while nothing of the approved handset's is being decided, held for another
         # try or waiting for its acknowledgement, and while no tour or welcome of its own is
-        # under way: those messages and a visitor's reply draw on the same spare half of the
-        # repeater's transmit minute, and a visitor's reply would put the next one off.
+        # under way. A visitor's reply could use up the airtime the next page needs.
         follow = getattr(self.responder, "follow", None)
         touring = isinstance(follow, FollowUps) and follow.run is not None
         if (generation and desk.busy() and self.pending_dm is None and self.pending_linktest is None

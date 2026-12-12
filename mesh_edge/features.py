@@ -523,6 +523,12 @@ def visitor_alive(config):
     return f"Online. Try {_named(visitor_commands(config), 'or')}."
 
 
+def visitor_greeting(*, welcome):
+    if welcome:
+        return f"Hi! {VISITOR_PAGES} tips follow. Any message stops them."
+    return "Hi! I got your message. Send HELP for commands."
+
+
 def visitor_pointer(config):
     """The line for a message that could not be placed. At most once in ten minutes per visitor."""
     asks = " Try: can you hear me? what is my route?" if services(config)["ping"] else ""

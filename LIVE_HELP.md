@@ -50,6 +50,7 @@ Every inbox has room for 20 posts. When full, it skips additional posts until sp
 
 ## Other visitor services
 
+- `Hi` gets a short greeting, even if you’ve already had the “Not sure what you asked” hint in the last ten minutes. The greeting uses one regular reply. Two tips may follow on your first visit.
 - `TOUR` asks for an introduction. A new message cancels remaining tour pages.
 - `PING` or `can you hear me?` checks the signal of your incoming message.
 - `PATH` asks which route information reached the station.
@@ -62,7 +63,9 @@ The station counts replies on a rolling basis. `REG` and `YES` each use one repl
 | Last ten minutes | 6 | 10 |
 | Last 24 hours | 10 | 60 |
 
-Other stations can [adjust these limits](DEPLOYMENT.md#visitor-reply-limits). The software defaults to three replies per visitor and six shared every ten minutes. The station can stay silent if it lacks a route, has no airtime left, is busy or has reached a limit. Wait before retrying, including if you did not receive confirmation of `LEAVE`.
+Other stations can [adjust these limits](DEPLOYMENT.md#visitor-reply-limits). The software defaults to three replies per visitor and six shared every ten minutes.
+
+If the station is busy or still learning the route back to you, it can wait up to **75 seconds** to send a reply. A newer DM from your radio can replace the waiting reply. Give it that time before retrying, including if you missed confirmation of `LEAVE`. The station can stay silent if it runs out of airtime, can’t find a route or reaches a reply limit.
 
 ## Approved handset
 

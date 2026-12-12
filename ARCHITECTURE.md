@@ -39,11 +39,11 @@ Live operation requires a scoped credential, a matching connection and authoriza
 4. **Reserve airtime.** The worker checks the operator switch, request age, reply size, load, rate limits and airtime. A native quote binds the outbound packet to a learned route and expected acknowledgement. The worker records the reservation before handing off the reply. A missing route cannot trigger a flooded DM.
 5. **Settle.** An acknowledgement must match the outstanding transmission and its deadline. An uncertain handoff keeps its airtime debit. A restart leaves unconfirmed inbox pages available for explicit retrieval. Startup never replays an outbound backlog.
 
-An approved reply can wait up to 75 seconds for transient conditions to clear. Visitors can wait up to 45 seconds. A retry requires evidence that transmission has not started. A newer request from the same sender can replace a waiting reply. Tours and welcomes have separately authorized, paced follow-ups that stop when the user writes again.
+Replies to the approved handset and to visitors can wait up to 75 seconds for transient conditions to clear. A retry requires evidence that transmission has not started. A newer request from the same sender can replace a waiting reply. Tours and welcomes have separately authorized, paced follow-ups that stop when the user writes again.
 
 The optional public `#bot` service uses a distinct channel grant. It can answer addressed link tests on that channel. Inbox retrieval and chat use DMs only.
 
-Visitor replies yield to the approved handset. They have separate per-person and aggregate budgets and use the remaining daily airtime allowance. The native dispatcher admits them only when the resulting transmit time fits within half of the repeater's one-minute limit. These estimates cover local transmissions. Relays and independent protocol traffic also consume airtime.
+Visitor replies yield to the approved handset. They have separate per-person and aggregate budgets and use the remaining daily airtime allowance. The dispatcher adds the proposed reply to all local transmit time in the last 60 seconds. For the first reply to each visitor DM, the total must fit within 75% of the repeater’s one-minute limit. Automatic welcome and tour pages must fit within 50%. This leaves airtime for forwarding other traffic.
 
 ## Personal inboxes
 

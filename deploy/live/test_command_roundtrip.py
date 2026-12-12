@@ -1336,8 +1336,8 @@ class VisitorRoundTrip(VisitorHarness):
         self.session.drain()
         acknowledged = self.now
         self.assertTrue(self.responder.status()["tour"]["active"])
-        # A visitor writes before the tour's first message is due. Its reply and the tour's
-        # messages need the same spare half of the transmit minute, so the visitor waits.
+        # A visitor writes before the tour's first message is due. Both use the repeater's
+        # transmit minute, so the visitor waits for the approved handset's tour to end.
         start = len(self.native.radio.wires)
         self.assertEqual(self.says_soon("help"), ["visitors", "visitor"])
         self.assertEqual(self.after(2), [])
@@ -1408,6 +1408,29 @@ class VisitorRoundTrip(VisitorHarness):
         self.assertEqual(self.db.execute("SELECT count(*) FROM visitor_replies WHERE ref IS NOT NULL").fetchone()[0], 0)
         # Nothing a visitor did was counted against the approved handset.
         self.assertEqual(self.governor.reply_budget()["used"], 1)
+
+    def test_visitor_reply_gets_more_airtime_than_the_automatic_welcome(self):
+        from mesh_edge import features
+        from mesh_edge.tour import GAP_SECONDS
+        from mesh_edge.visitors import RETRY_SECONDS
+        manager = self.native.engine.airtime_mgr
+        limit = manager.get_stats()["max_airtime_ms"]
+        self.says("ping")
+        manager.record_tx(limit * 0.75)
+        self.assertEqual(self.after(2), [])
+        self.assertEqual(self.after(46), [])
+        self.assertEqual(self.session.status()["visitors"]["waiting"], 1)
+        # The busy minute rolls off. The next minute is 60% used, so the reply
+        # fits even though the original 45-second deadline would have passed.
+        self.now += 12
+        manager.record_tx(limit * 0.60)
+        (reply,) = self.after(RETRY_SECONDS)
+        self.assertIn("SNR -3.5 dB", self.reads(reply))
+        # The automatic welcome still needs half the minute free.
+        self.assertEqual(self.after(GAP_SECONDS), [])
+        self.assertEqual(self.today()["acknowledged"], 1)
+        (page,) = self.after(60)
+        self.assertEqual(self.reads(page), features.visitor_pages(self.governor.config, welcome=True)[0])
 
     def test_a_visitors_reply_waits_for_the_route_and_is_never_flooded(self):
         from mesh_edge import features
