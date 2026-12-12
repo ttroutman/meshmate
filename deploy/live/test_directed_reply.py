@@ -275,6 +275,55 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse((await self.request("send", quote_token=quote["quote_token"]))["sent"])
         self.assertFalse(self.radio.wires)
 
+    async def test_stored_relay_route_wins_over_reversed_request_path(self):
+        request_id, grants = "ab"*32, RequestGrants()
+        self.assertTrue(grants.offer(request_id, observation=dict(
+            route="relayed", hops=2, path_hashes=["12", "34"])))
+        self.set_route(0x41, b"\x51\x62")
+        args = dict(request_id=request_id, request_bound=True)
+        with patch("repeater.web.pilot_events.request_grants", return_value=grants):
+            quote = await self.request("quote", **args)
+            self.assertEqual(quote["route_hops"], 1)
+            sent = await self.request("send", quote_token=quote["quote_token"], **args)
+        self.assertTrue(sent["sent"], sent)
+        packet = Packet()
+        packet.read_from(self.radio.wires[0])
+        self.assertEqual(packet.get_path_hashes(), [b"\x51\x62"])
+
+    async def test_contact_change_during_jitter_invalidates_even_an_identical_return_path(self):
+        request_id, grants = "ac"*32, RequestGrants()
+        self.assertTrue(grants.offer(request_id, observation=dict(
+            route="relayed", hops=2, path_hashes=["123456", "abcdef"])))
+        self.set_route(0x40, b"")  # Two-byte hash mode, zero stored hops.
+        args = dict(request_id=request_id, request_bound=True)
+        schedule = self.engine.schedule_retransmit
+
+        async def learn_route(*pos, **kwargs):
+            self.set_route(0x82, bytes.fromhex("abcdef123456"))
+            return await schedule(*pos, **kwargs)
+
+        with patch("repeater.web.pilot_events.request_grants", return_value=grants):
+            quote = await self.request("quote", **args)
+            self.assertEqual(quote["route_hops"], 2)
+            with patch.object(self.engine, "schedule_retransmit", learn_route):
+                refused = await self.request("send", quote_token=quote["quote_token"], **args)
+        self.assertTrue(refused.get("untransmitted"), refused)
+        self.assertFalse(self.radio.wires)
+        self.assertIsNotNone(grants.available(request_id))
+
+    async def test_relay_observation_cannot_authorize_an_unbound_or_unknown_route(self):
+        request_id, grants = "ad"*32, RequestGrants()
+        observation = dict(route="relayed", hops=2, path_hashes=["12", "34"])
+        self.assertTrue(grants.offer(request_id, observation=observation))
+        with patch("repeater.web.pilot_events.request_grants", return_value=grants):
+            unbound = await self.request("quote", request_id=request_id, observation=observation)
+            self.assertEqual(unbound["route_hops"], 0)
+            self.set_route(-1, b"")
+            refused = await self.request("quote", request_id=request_id, request_bound=True)
+        self.assertEqual(refused["reason"], "unknown route")
+        self.assertIsNotNone(grants.available(request_id))
+        self.assertFalse(self.radio.wires)
+
     async def test_no_local_tx_retry_after_driver_failure(self):
         self.radio.reply = None
         quote = await self.request("quote")

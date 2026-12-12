@@ -112,6 +112,8 @@ The 72-hour limit applies only to the inbox copy. The original post can remain o
 
 **No reply?** On a busy mesh, G3-Console can wait up to 75 seconds for a chance to transmit. Give it that time before sending another DM. A new message can replace a pending reply. Check that you picked G3-Console and advertised your radio.
 
+**Did replies stop after you moved?** In MeshCore, choose **Reset Path** for G3-Console, then send one `PING`. If G3 still thinks it can reach you directly, it can try the [repeaters that carried your message](LINKTEST.md#follow-your-route) in reverse order. A route can work better in one direction than the other.
+
 **Already got “Not sure what you asked”?** G3-Console sends that hint only once every ten minutes per radio. **`Hi` bypasses that wait** and gets its own greeting. It still counts toward the reply limits below and needs airtime like any other DM.
 
 G3-Console allows up to **six replies per visitor every ten minutes** and ten per 24 hours. All visitors together share ten replies every ten minutes and 60 per 24 hours. [How the reply limits work](LIVE_HELP.md#other-visitor-services) explains why the bot may go quiet.

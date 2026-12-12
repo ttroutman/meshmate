@@ -24,8 +24,8 @@ What bounds it, all in code:
   all visitors together in ten minutes and a day, people answered for the first time in an
   hour and a day, welcomes started in an hour and a day. Over a limit there is no reply.
 - The station leaves at least a quarter of the repeater's transmit allowance unused for an
-  initial reply and half for follow-ups (deploy/live/directed_reply.py). Replies use only
-  the companion's stored route to the contact. They are never flooded.
+  initial reply and half for follow-ups (deploy/live/directed_reply.py). Replies stay directed.
+  With a zero-hop contact, a relayed flood can supply its own return path.
 - One reply waits per visitor, and one is in flight per visitor. A reply that cannot go out
   yet is tried again for WAIT_SECONDS and then dropped.
 - The stop switch, re-arming and a disconnect end everything that waits. `visitors pause`

@@ -135,7 +135,7 @@ class BotIngress:
         if self.sub.queue.qsize() >= 4 or self.sub.overflow.is_set():
             return
         if event["via"] == "dm":
-            if not self.sub.bot_dm_grants.offer(event["request_id"]):
+            if not self.sub.bot_dm_grants.offer(event["request_id"], event["observation"]):
                 return
             # A plain DM ends a tour under way, and may be the one that starts the welcome.
             self.sub.follow_ups(event, accepted_by=self.sub.bot_dm_grants)

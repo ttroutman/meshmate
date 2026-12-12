@@ -612,6 +612,10 @@ class Subscription:
         if not isinstance(packet_hash, str) or not KEY.fullmatch(packet_hash.lower()):
             return
         digest = packet_hash.lower()
+        capture = _receiving.get()
+        observation = None
+        if capture and capture[0] is self and capture[1] == digest and isinstance(capture[2], dict):
+            observation = capture[2]
         if len(event.text) <= 32:
             command = canonical(event.text)
         else:
@@ -620,17 +624,16 @@ class Subscription:
         shadow = False
         if command is None or (not self.full and command != "HELP"):
             if self.bot:
-                capture = _receiving.get()
-                if capture and capture[0] is self and capture[1] == digest and isinstance(capture[2], dict):
+                if observation is not None:
                     fields = bot_command(event.text, self.name, "dm")
                     if fields:
-                        self.bot.begin(digest, capture[2], dict(via="dm", **fields))
+                        self.bot.begin(digest, observation, dict(via="dm", **fields))
                 return
             command = _shadow_command(event.text, self.name) if self.shadow else None
             if command is None or self.shadow_pending.is_set():
                 return
             shadow = True
-        if self.full and not shadow and not self.grants.offer(digest):
+        if self.full and not shadow and not self.grants.offer(digest, observation):
             return
         dm = dict(
             type="linktest_shadow" if shadow else "dm",
@@ -651,15 +654,8 @@ class Subscription:
             self.trial = None
         if self.full and not shadow:
             self.follow_ups(dm, command)
-        capture = _receiving.get()
-        if (
-            self.full
-            and capture
-            and capture[0] is self
-            and capture[1] == digest
-            and isinstance(capture[2], dict)
-        ):
-            obs = dict(capture[2])
+        if self.full and observation is not None:
+            obs = dict(observation)
             if not shadow and dm["text"] != "LINK PATH":
                 obs.pop("path_hashes", None)
             dm.update(packet_id=digest, reception_id=obs["reception_id"])

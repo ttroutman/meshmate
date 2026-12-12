@@ -15,7 +15,8 @@ if not find_spec("repeater") or not find_spec("repeater.directed_reply"):
 
 from openhop_core.companion.models import Contact
 from openhop_core.node.handlers.ack import AckHandler
-from openhop_core.protocol import LocalIdentity, Packet, PacketBuilder
+from openhop_core.protocol import LocalIdentity, Packet, PacketBuilder, PathUtils
+from openhop_core.protocol.constants import PAYLOAD_TYPE_PATH
 from repeater.companion.bridge import RepeaterCompanionBridge
 from repeater.web import pilot_events
 
@@ -300,6 +301,29 @@ class PilotHarness(unittest.TestCase):
                 asyncio.wait_for(self.wait_for_request_ack(wire_index, expected_tag), 5)
             )
         return event
+
+    def receive_relayed_dm(self, handset, text, hashes):
+        """Deliver an encrypted flood and let the station finish its native PATH return."""
+        self.native.daemon.path_helper = None
+        self.now += 61
+        outgoing, _ = PacketBuilder.create_text_message(
+            contact=handset.contacts.get_proxy_by_key(self.native.sender),
+            local_identity=handset._identity, message=text, message_type="flood", timestamp=self.now,
+        )
+        outgoing.set_path(b"".join(hashes), PathUtils.encode_path_len(len(hashes[0]), len(hashes)))
+        start = len(self.native.radio.wires)
+        self.receive(outgoing)
+
+        async def wait_for_path():
+            while len(self.native.radio.wires) == start:
+                await asyncio.sleep(0.005)
+            await self.native.settled()
+
+        self.run_async(asyncio.wait_for(wait_for_path(), 5))
+        (wire,) = self.native.radio.wires[start:]
+        packet = Packet()
+        packet.read_from(wire)
+        self.assertEqual(packet.get_payload_type(), PAYLOAD_TYPE_PATH)
 
     def exchange(self, event, before_ack=None, session=None, *, immediate=False):
         before = len(self.native.radio.wires)
@@ -684,6 +708,38 @@ class CommandRoundTrip(PilotHarness):
         self.assertEqual(self.responder.status()["attempts_24h"], 1)
         self.assertEqual(self.db.execute("SELECT count(*) FROM delivery_transactions").fetchone()[0], 1)
 
+    def test_only_the_flooded_command_uses_its_reverse_path(self):
+        for hops, width in ((5, 1), (10, 2)):
+            with self.subTest(hops=hops, width=width):
+                hashes = [bytes(range(i, i + width)) for i in range(32, 32 + hops)]
+                self.receive_relayed_dm(self.phone, "HELP", hashes)
+                event = self.frame()
+                self.assertEqual(event["observation"]["hops"], hops)
+                self.assertNotIn("path_hashes", event["observation"])
+                start = len(self.native.radio.wires)
+                self.assertEqual(self.responder.handle(event), "IN_FLIGHT")
+                (reply,) = self.text_frames(start)
+                self.assertTrue(reply.is_route_direct())
+                self.assertEqual(reply.get_path_hashes(), hashes[::-1])
+                cost = self.db.execute(
+                    "SELECT estimated_ms FROM delivery_transactions WHERE state='IN_FLIGHT'"
+                ).fetchone()[0]
+                manager = self.native.engine.airtime_budgets.for_radio(None)
+                self.assertEqual(cost, manager.calculate_airtime(len(reply.write_to())))
+                # Each relay removes its hash before the handset sees the packet.
+                reply.set_path(b"", PathUtils.encode_path_len(width, 0))
+                self.assertIn("HELP", self.finish(reply))
+                saved = self.native.bridge.contacts.get_proxy_by_key(self.native.peer)
+                self.assertEqual((saved.out_path_len, bytes(saved.out_path)), (0, b""))
+
+        # The next directed command has no observed return path of its own.
+        event = self.request("HELP")
+        start = len(self.native.radio.wires)
+        self.assertEqual(self.responder.handle(event), "IN_FLIGHT")
+        (reply,) = self.text_frames(start)
+        self.assertEqual(reply.get_path_hashes(), [])
+        self.assertIn("HELP", self.finish(reply))
+
     def test_flooded_command_heard_three_times_gets_one_path_return_and_one_reply(self):
         # A handset's first message, or one sent after Reset Path, is a flood. The
         # station hears it direct and again from each repeater. The repeater daemon
@@ -729,6 +785,7 @@ class CommandRoundTrip(PilotHarness):
         replies = [p for p in sent if p.get_payload_type() == 2]
         self.assertEqual(len(replies), 1)
         self.assertTrue(replies[0].is_route_direct())
+        self.assertEqual(replies[0].get_path_hashes(), [])  # The first copy arrived directly.
         self.received_ack.clear()
         self.run_async(self.phone.process_received_packet(replies[0]))
         self.run_async(asyncio.wait_for(self.received_ack.wait(), 3))
@@ -1272,6 +1329,16 @@ class VisitorInboxRoundTrip(VisitorHarness):
 
 class VisitorRoundTrip(VisitorHarness):
     """Stage "open": a message from an unapproved handset, through the plugin, the desk, the reply guard and the radio."""
+
+    def test_visitor_hi_returns_over_ten_three_byte_hops(self):
+        hashes = [bytes((i, 0x33, 0x44)) for i in range(1, 11)]
+        self.receive_relayed_dm(self.visitor, "Hi", hashes)
+        self.assertEqual(self.pump(), ["visitors", "visitor"])
+        self.session.drain()
+        (reply,) = self.after(2)
+        self.assertEqual(reply.get_path_hashes(), hashes[::-1])
+        reply.set_path(b"", PathUtils.encode_path_len(3, 0))
+        self.assertIn("Hi", self.reads(reply))
 
     def says_soon(self, text, sender=None, step=1):
         """As says(), a moment after the last message instead of a minute."""

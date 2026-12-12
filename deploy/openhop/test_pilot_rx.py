@@ -634,7 +634,11 @@ class ReceiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.sub.welcome)
         # A plain message is the first one welcomed. Its own reply is the link-test bot's, and
         # the follow-ups are command replies.
-        hello = await self.receive(self.dm("hello?"))
+        packet = self.dm_from((self.peer, self.origin), "hello?", flood=bytes.fromhex("102030"))
+        hello = await self.receive(packet)
+        path = (b"\x30", b"\x20", b"\x10")
+        self.assertEqual(self.sub.bot_dm_grants.return_path(hello["request_id"]), path)
+        self.assertTrue(all(grants.return_path(value) == path for value in follow_ups(hello)))
         self.assertEqual((hello["type"], hello["text"], hello["follow_ups"]), ("linktest_live", "LLM ASK", FOLLOW_UPS))
         self.assertFalse(self.sub.welcome)
         self.assertTrue(all(grants.available(value) for value in follow_ups(hello)))
@@ -643,6 +647,7 @@ class ReceiveTests(unittest.IsolatedAsyncioTestCase):
         # One welcome for one connection: the next plain message and the next command are ordinary.
         again = await self.receive(self.dm("hello again?"))
         self.assertNotIn("follow_ups", again)
+        self.assertFalse(any(grants.return_path(value) for value in follow_ups(hello)))
         self.assertFalse(any(grants.available(value) for value in follow_ups(hello)))
         self.assertNotIn("follow_ups", await self.receive(self.dm("link")))
 

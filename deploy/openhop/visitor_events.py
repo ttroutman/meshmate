@@ -223,8 +223,6 @@ class VisitorIngress:
             fields = plain_command(text, sub.name, "dm") if observation is not None else None
             if not fields:
                 return
-        elif observation is not None:
-            observation.pop("path_hashes", None)
         person = self.people.get(sender)
         times = [stamp for stamp in person["times"] if stamp > now - WINDOW] if person else []
         if (len(times) >= PER_KEY or len(self.passed) >= ALL_KEYS
@@ -244,7 +242,7 @@ class VisitorIngress:
             grants = person["grants"]
             # Anything new from a person withdraws what was left of their welcome.
             grants.drop_follow_ups()
-            if not grants.offer(digest):
+            if not grants.offer(digest, observation):
                 return
             self.recent[digest] = (now + 60, True)
             if sub.visitor_wywo:
@@ -264,6 +262,8 @@ class VisitorIngress:
         else:
             dm["shadow"] = True
         if observation is not None:
+            if command is not None:
+                observation.pop("path_hashes", None)
             dm.update(packet_id=digest, reception_id=observation["reception_id"])
             dm["observation"] = dict(**observation, public_key=sender, packet_id=digest, request_id=digest,
                                      verified=True, source="sx1262_rx")

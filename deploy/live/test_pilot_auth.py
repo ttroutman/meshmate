@@ -300,6 +300,34 @@ class PilotAuthTests(unittest.TestCase):
         with patch("time.monotonic", return_value=100 + GRANT_SECONDS):
             self.assertIsNone(grants.claim("ba" * 32))
 
+    def test_return_path_is_frozen_for_the_lifetime_of_its_grant(self):
+        grants = RequestGrants()
+        request = "ab" * 32
+        observed = dict(route="relayed", hops=2, path_hashes=["ab01", "cd02"])
+        expected = (bytes.fromhex("cd02"), bytes.fromhex("ab01"))
+        with patch("time.monotonic", return_value=100):
+            self.assertTrue(grants.offer(request, observed))
+            observed["path_hashes"].reverse()
+            self.assertFalse(grants.offer(request, observed))
+            self.assertIsNotNone(grants.claim(request))
+            self.assertEqual(grants.return_path(request), expected)
+            self.assertTrue(grants.release(request))
+            self.assertEqual(grants.return_path(request), expected)
+        with patch("time.monotonic", return_value=100 + GRANT_SECONDS):
+            self.assertEqual(grants.return_path(request), ())
+
+    def test_only_complete_relay_paths_can_guide_a_reply(self):
+        from repeater.web.pilot_requests import reverse_path
+        for route, hops, path in (
+            ("unknown", 1, ["01"]), ("direct", 1, ["01"]), ("relayed", 0, []),
+            ("relayed", 2, ["01"]), ("relayed", 2, ["01", "0203"]),
+            ("relayed", 1, ["zz"]), ("relayed", 1, ["01  "]), ("relayed", 1, ["01020304"]),
+            ("relayed", 64, ["01"] * 64), ("relayed", 22, ["010203"] * 22),
+        ):
+            with self.subTest(route=route, hops=hops, path=path):
+                self.assertEqual(reverse_path(dict(route=route, hops=hops, path_hashes=path)), ())
+        self.assertEqual(len(reverse_path(dict(route="relayed", hops=32, path_hashes=["abcd"] * 32))), 32)
+
     def test_grants_have_bounded_storage_on_command_burst(self):
         grants = RequestGrants()
         with patch("time.monotonic", return_value=100):

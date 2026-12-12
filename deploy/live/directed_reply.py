@@ -206,11 +206,19 @@ class DirectedReplies:
             contact=proxy, local_identity=bridge._identity, message=text, attempt=0,
             message_type="direct", txt_type=0, timestamp=stamp,
         )
+        # A moving handset can still have a zero-hop contact after leaving range.
+        # Keep that contact for revalidation. Only the quoted wire uses the return
+        # path from this request, never a route supplied by the worker.
+        reply_n, reply_path = n, path
+        if request_bound and not path and (relays := grants.return_path(request_id)):
+            reply_n = PathUtils.encode_path_len(len(relays[0]), len(relays))
+            reply_path = b"".join(relays)
+            pkt.set_path(reply_path, reply_n)
         bridge._apply_path_hash_mode(pkt)
         wire = pkt.write_to()
-        if (pkt.get_route_type() != ROUTE_TYPE_DIRECT or bytes(pkt.path) != path
-                or pkt.get_path_hash_count() != PathUtils.get_path_hash_count(n)
-                or (path and pkt.path_len != n) or len(wire) != pkt.get_raw_length()
+        if (pkt.get_route_type() != ROUTE_TYPE_DIRECT or bytes(pkt.path) != reply_path
+                or pkt.get_path_hash_count() != PathUtils.get_path_hash_count(reply_n)
+                or (reply_path and pkt.path_len != reply_n) or len(wire) != pkt.get_raw_length()
                 or not 0 < len(wire) <= 255 or not ack or ack in bridge._pending_ack_crcs):
             raise Refused("packet or ACK ambiguity")
         def reopen(reason):

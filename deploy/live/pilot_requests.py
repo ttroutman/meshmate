@@ -10,6 +10,7 @@ still open.
 import hashlib
 import re
 import time
+from typing import NamedTuple
 
 
 # How long one authenticated command may be answered. The worker holds a reply for up
@@ -37,6 +38,30 @@ def follow_up_id(request_id, n):
     return hashlib.sha256(f"{request_id}:follow-up:{n}".encode("ascii")).hexdigest()
 
 
+def reverse_path(observation):
+    """Reverse complete relay hashes from this DM's physical flood reception only."""
+    if not isinstance(observation, dict) or observation.get("route") != "relayed":
+        return ()
+    hops = observation.get("hops")
+    hashes = observation.get("path_hashes")
+    if (type(hops) is not int or not 1 <= hops <= 63
+            or not isinstance(hashes, list) or len(hashes) != hops):
+        return ()
+    # Each relay contributes one 1-, 2- or 3-byte hash. The wire path holds 64 bytes.
+    digits = len(hashes[0]) if isinstance(hashes[0], str) else 0
+    if (digits not in (2, 4, 6) or hops * (digits // 2) > 64
+            or any(not isinstance(h, str) or len(h) != digits or not re.fullmatch(r"[0-9a-fA-F]+", h)
+                   for h in hashes)):
+        return ()
+    return tuple(bytes.fromhex(h) for h in reversed(hashes))
+
+
+class Grant(NamedTuple):
+    deadline: float
+    claimed: bool
+    path: tuple[bytes, ...]
+
+
 class RequestGrants:
     """All mutating calls run on the openHop daemon loop. No payload is retained."""
 
@@ -44,16 +69,20 @@ class RequestGrants:
         self.entries = {}
         self.follow_ups = set()
 
-    def offer(self, request_id):
+    def offer(self, request_id, observation=None):
         if not valid_request(request_id):
             return False
         now = time.monotonic()
-        self.entries = {key: grant for key, grant in self.entries.items() if grant[0] > now}
+        self.entries = {key: grant for key, grant in self.entries.items() if grant.deadline > now}
         self.follow_ups.intersection_update(self.entries)
         if request_id in self.entries or len(self.entries) >= 128:
             return False
-        self.entries[request_id] = (now + GRANT_SECONDS, False)
+        self.entries[request_id] = Grant(now + GRANT_SECONDS, False, reverse_path(observation))
         return True
+
+    def return_path(self, request_id):
+        entry = self.entries.get(request_id)
+        return entry.path if entry and entry.deadline > time.monotonic() else ()
 
     def offer_follow_ups(self, request_id, accepted_by=None, count=FOLLOW_UPS):
         """Add the follow-up opportunities for a message that has just been accepted.
@@ -69,14 +98,14 @@ class RequestGrants:
         accepted = self if accepted_by is None else accepted_by
         entry = accepted.entries.get(request_id) if valid_request(request_id) else None
         now = time.monotonic()
-        if entry is None or entry[0] <= now:
+        if entry is None or entry.deadline <= now:
             return 0
         added = 0
         for n in range(1, count + 1):
             derived = follow_up_id(request_id, n)
             if derived in self.entries or len(self.entries) >= 128:
                 break
-            self.entries[derived] = (now + FOLLOW_UP_SECONDS, False)
+            self.entries[derived] = Grant(now + FOLLOW_UP_SECONDS, False, entry.path)
             self.follow_ups.add(derived)
             added += 1
         return added
@@ -97,31 +126,30 @@ class RequestGrants:
         entry = self.entries.get(request_id)
         if entry is None:
             return None
-        deadline, claimed = entry
-        if claimed or deadline <= time.monotonic():
+        if entry.claimed or entry.deadline <= time.monotonic():
             return None
-        return deadline
+        return entry.deadline
 
     def claim(self, request_id):
         deadline = self.available(request_id)
         if deadline is not None:
-            self.entries[request_id] = (deadline, True)
+            self.entries[request_id] = self.entries[request_id]._replace(claimed=True)
         return deadline
 
     def claimed(self, request_id):
         """True while this opportunity is taken by a quote and has not been withdrawn or expired."""
         entry = self.entries.get(request_id) if valid_request(request_id) else None
-        return entry is not None and entry[1] is True and entry[0] > time.monotonic()
+        return entry is not None and entry.claimed is True and entry.deadline > time.monotonic()
 
     def open(self):
         """True while any opportunity here is unexpired, taken or not."""
         now = time.monotonic()
-        return any(grant[0] > now for grant in self.entries.values())
+        return any(grant.deadline > now for grant in self.entries.values())
 
     def release(self, request_id):
         """Reopen a spent grant whose reply never reached the radio. Its deadline is unchanged."""
         entry = self.entries.get(request_id) if valid_request(request_id) else None
-        if entry is None or not entry[1] or entry[0] <= time.monotonic():
+        if entry is None or not entry.claimed or entry.deadline <= time.monotonic():
             return False
-        self.entries[request_id] = (entry[0], False)
+        self.entries[request_id] = entry._replace(claimed=False)
         return True
