@@ -19,7 +19,7 @@ VISITOR_STAGES = ("off", "count", "shadow", "named", "open")
 # and airtime checks in force. Set a welcome limit to zero to turn off welcomes.
 VISITOR_LIMITS = {
     "per_10m": (3, 1, 12),             # replies to one visitor in ten minutes
-    "per_day": (10, 1, 20),            # replies to one visitor in a day
+    "per_day": (10, 1, 40),            # replies to one visitor in a rolling 24 hours
     "all_per_10m": (6, 1, 20),         # replies to all visitors together in ten minutes
     "all_per_day": (60, 1, 120),       # replies to all visitors together in a day
     "new_per_hour": (10, 1, 20),       # keys answered for the first time, in an hour

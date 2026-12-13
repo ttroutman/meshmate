@@ -64,7 +64,7 @@ G3-Console counts incoming requests and outgoing replies separately. All limits 
 | --- | ---: | ---: |
 | Incoming requests in the last ten minutes | 24 | 72 |
 | Replies in the last ten minutes | 12 | 20 |
-| Replies in the last 24 hours | 20 | 120 |
+| Replies in the last 24 hours | 40 | 120 |
 
 `REG` and `YES` each use one reply. Chat controls and AI answers count toward the same limits. A `PING` can use two if G3 tries a directed reply and then [one encrypted fallback](LINKTEST.md#repair-a-route). Each transmission counts, even when a receipt gets lost. Extra welcome pages count only against the shared pool.
 

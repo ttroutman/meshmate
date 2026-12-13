@@ -90,7 +90,7 @@ To match G3-Console’s [visitor limits](LIVE_HELP.md#other-visitor-services), r
 
 ```sh
 python3 -m mesh_edge visitors limit all_per_day 120
-python3 -m mesh_edge visitors limit per_day 20
+python3 -m mesh_edge visitors limit per_day 40
 python3 -m mesh_edge visitors limit all_per_10m 20
 python3 -m mesh_edge visitors limit per_10m 12
 python3 -m mesh_edge visitors status
@@ -129,7 +129,7 @@ Commissioning changes require fresh approval. Use `pilot kill` to revoke it and 
 
 ## Rollback
 
-**Restore the previous visitor limits before rolling back the software.** If you changed the [reply limits](#visitor-reply-limits), run the four commands again with the values you recorded and verify them with `visitors status`. Older releases can reject the higher ten-minute settings on startup.
+**Restore the previous visitor limits before rolling back the software.** If you changed the [reply limits](#visitor-reply-limits), run the four commands again with the values you recorded and verify them with `visitors status`. Older releases can reject the higher ten-minute or daily settings on startup.
 
 For a command upgrade, keep the release and any directory referenced by the repeater's systemd mounts. Use the exact `previous/rollback.sh` printed by the updater or found under the active release, after reviewing it. Run it with sudo during a maintenance window. It restores the predecessor disarmed and retains the database and airtime ledger. Verify status again. A rollback cannot recover previously deleted data.
 

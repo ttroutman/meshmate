@@ -122,7 +122,7 @@ class Settings(unittest.TestCase):
                           "new_per_day": 30, "welcomes_per_hour": 2, "welcomes_per_day": 6})
         for name, (default, low, high) in VISITOR_LIMITS.items():
             self.assertLessEqual(low, default)
-            ceilings = {"per_10m": 12, "all_per_10m": 20}
+            ceilings = {"per_10m": 12, "per_day": 40, "all_per_10m": 20}
             self.assertEqual(high, ceilings.get(name, default * 2), name)
             self.assertEqual(config(visitor_limits={name: high}).visitor_limit(name), high)
             for value in (low - 1, high + 1, 1.0, True, "3", None):
@@ -553,6 +553,27 @@ class Desk(DeskCase):
         self.assertEqual(len(self.transport.sent), 20)
         self.now = 1_800_000_000.0 + 601.1
         self.answered("MESH")
+
+    def test_raising_the_daily_limit_keeps_existing_replies_and_reopens_one_slot_at_a_time(self):
+        start = self.now
+        for cap, wait in ((20, "23h41m"), (40, "23h21m")):
+            self.set_limits(per_10m=12, all_per_10m=20, per_day=cap, all_per_day=120)
+            # One request per minute keeps the ten-minute windows below their caps.
+            for minute in range(cap - 20, cap):
+                self.now = start + minute * 60
+                reply = self.answered("MESH")
+                notice = f" Daily reply limit reached. Wait {wait}." if minute == cap - 1 else ""
+                self.assertEqual(reply, MESH + notice)
+            self.assertEqual(self.say("MESH"), ("visitor limit", None))
+            self.assertEqual(len(self.transport.sent), cap)
+
+        self.assertEqual(self.answered("MESH", SECOND), MESH)
+        first = self.db.execute("SELECT min(created) FROM visitor_replies").fetchone()[0]
+        self.now = first + 86400 - 1
+        self.assertEqual(self.say("MESH"), ("visitor limit", None))
+        self.now += 1
+        self.assertEqual(self.answered("MESH"), MESH + " Daily reply limit reached. Wait 59s.")
+        self.assertEqual(self.say("MESH"), ("visitor limit", None))
 
     def test_daily_wait_wins_and_retries_do_not_move_the_deadline(self):
         self.set_limits(per_10m=2, per_day=3, all_per_10m=2)
