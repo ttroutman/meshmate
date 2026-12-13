@@ -1544,6 +1544,22 @@ class VisitorInboxRoundTrip(VisitorHarness):
 class VisitorRoundTrip(VisitorHarness):
     """Stage "open": a message from an unapproved handset, through the plugin, the desk, the reply guard and the radio."""
 
+    def test_last_request_carries_the_wait_back_over_the_same_relays(self):
+        from repeater.web import visitor_events
+        hashes = [b"AB", b"CD", b"EF"]
+        with patch.object(visitor_events, "PER_KEY", 1):
+            self.receive_relayed_dm(self.visitor, "Hi", hashes)
+            self.assertEqual(self.pump(), ["visitors", "visitor"])
+            self.session.drain()
+            (reply,) = self.after(2)
+            self.assertTrue(reply.is_route_direct())
+            self.assertEqual(reply.get_path_hashes(), hashes[::-1])
+            reply.set_path(b"", PathUtils.encode_path_len(2, 0))
+            greeting = self.reads(reply)
+            self.assertIn("Hi", greeting)
+            self.assertIn("Request limit reached. Wait 10m.", greeting)
+            self.assertEqual(self.today()["acknowledged"], 1)
+
     def test_visitor_hi_returns_over_ten_three_byte_hops(self):
         hashes = [bytes((i, 0x33, 0x44)) for i in range(1, 11)]
         self.receive_relayed_dm(self.visitor, "Hi", hashes)
@@ -1708,10 +1724,12 @@ class VisitorRoundTrip(VisitorHarness):
         # One welcome per person: nothing follows the later replies.
         self.assertEqual(self.after(GAP_SECONDS + 60), [])
         # MESH is the station's own figure. It is this visitor's third reply in ten minutes,
-        # and the next message gets nothing.
+        # and includes a wait time without a fourth transmission.
         self.says("mesh")
         (reply,) = self.after(2)
-        self.assertEqual(self.reads(reply), self.mesh)
+        last = self.reads(reply)
+        self.assertTrue(last.startswith(self.mesh + " Reply limit reached. Wait "))
+        self.assertRegex(last, r"Wait [1-9]m\.$")
         self.assertEqual(self.says("help"), ["visitors", "visitor"])
         self.assertEqual(self.after(5), [])
         self.assertEqual(self.today()["refused:visitor limit"], 1)

@@ -27,6 +27,7 @@ What holds in every stage:
 
 from collections import OrderedDict
 import hashlib
+import math
 import queue
 import re
 import threading
@@ -47,10 +48,9 @@ KEY = re.compile(r"[a-f0-9]{64}")
 WINDOW = 600
 # Messages passed to the worker in ten minutes: from one key, and from all visitors. The
 # worker's own limits (mesh_edge/visitors.py) are tighter and decide what is answered.
-PER_KEY = 8
-ALL_KEYS = 24
-# How many senders are remembered at one time. Only a sender whose message was passed is
-# remembered, so the ten-minute limit above keeps this table far from full.
+PER_KEY = 24
+ALL_KEYS = 3 * PER_KEY
+# Separate bound on how many senders can have a live entry at once.
 MAX_KEYS = 64
 # Messages an hour that may be given follow-up opportunities, for the welcome and TOUR.
 # The worker starts far fewer (welcomes_per_hour in mesh_edge/config.py, four at most).
@@ -277,6 +277,12 @@ class VisitorIngress:
             if not grants.offer(digest, observation, recent_path=recent_path,
                                 ping=physical and fields.get("text") == "LLM PING"):
                 return
+            # Warn on the last admitted request only. Both rolling windows
+            # must have room before this radio's next request can pass.
+            full = [stamps[0] for stamps, cap in ((person["times"], PER_KEY), (self.passed, ALL_KEYS))
+                    if len(stamps) == cap]
+            if full:
+                dm["request_retry_after"] = min(WINDOW, max(1, math.ceil(WINDOW - (now - max(full)))))
             self.recent[digest] = (now + 60, grants)
             if physical and not capture[3] and command != "LEAVE" and grants.return_path(digest):
                 person["last_flood"] = (capture[4], digest)

@@ -62,6 +62,48 @@ class VisitorMail(DeskCase):
         self.assertIn("only", self.answered("WYWO ALL"))
         self.assertFalse(self.desk.watches())
 
+    def test_two_digit_reply_limit_fits_the_welcome_and_keeps_tour_available(self):
+        self.set_limits(per_10m=12, all_per_10m=20, per_day=20, all_per_day=120)
+        for welcome in (False, True):
+            pages = features.visitor_pages(self.cfg, welcome=welcome)
+            self.assertEqual(len(pages), 2)
+            self.assertIn("12 replies per 10 min", pages[-1])
+            self.assertTrue(all(len(page.encode()) <= 120 for page in pages))
+        self.assertIn("TOUR", self.answered("HELP"))
+
+    def test_limit_warning_preserves_the_mail_page_and_only_its_ack_advances_it(self):
+        self.enroll()
+        self.assertEqual(self.post("a" * 120), "held")
+        page = self.cmd.wywo.retrieve(VISITOR, self.now)
+        self.assertIsNotNone(page.next_offset)
+        decision, reply = self.say("?")
+        self.assertEqual(decision, "IN_FLIGHT")
+        self.assertTrue(reply.startswith(page.text + " Reply"))
+        self.assertIn("Wait 10m.", reply)
+        self.assertLessEqual(len(reply.encode()), 150)
+        self.assertEqual(self.cmd.wywo.retrieve(VISITOR, self.now), page)
+        self.assertTrue(self.ack())
+        self.assertEqual(self.cmd.wywo.retrieve(VISITOR, self.now).held_offset, page.next_offset)
+        self.assertEqual(self.say("M"), ("visitor limit", None))
+
+    def test_notice_ack_cannot_approve_consent_that_would_expire_before_yes(self):
+        self.set_limits(per_day=1)
+        self.assertEqual(self.answered("REG"), "Daily reply limit reached. Wait 24h. Then send REG again.")
+        self.assertFalse(self.desk.community.pending)
+        self.assertFalse(self.desk.receipts)
+        self.set_limits(per_day=20)
+        self.assertIn("No confirmed", self.answered("YES"))
+        self.assertFalse(self.desk.watches())
+
+    def test_rounded_wait_must_leave_time_for_yes(self):
+        self.set_limits(per_10m=2)
+        self.answered("LLM PING")
+        self.now += 10
+        self.assertEqual(self.answered("REG"), "Reply limit reached. Wait 10m. Then send REG again.")
+        self.assertFalse(self.desk.community.pending)
+        self.now += 601
+        self.enroll()
+
     def test_only_acknowledged_delivery_changes_one_inbox(self):
         self.enroll()
         self.enroll(SECOND)

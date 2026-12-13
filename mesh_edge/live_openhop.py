@@ -411,6 +411,11 @@ class OpenHopPilot:
                  "request_id": request, "text": command, "received_at": raw["received_at"]}
         if shadow:
             event["shadow"] = True
+        if "request_retry_after" in raw:
+            seconds = raw["request_retry_after"]
+            if shadow or type(seconds) is not int or not 1 <= seconds <= 600:
+                raise ValueError("invalid visitor request wait")
+            event["request_retry_after"] = seconds
         if "alias" in raw:
             if not self.visitor_wywo_negotiated or shadow or not valid_alias(raw["alias"]):
                 raise ValueError("unrequested visitor contact name")

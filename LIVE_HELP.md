@@ -56,14 +56,21 @@ Every inbox has room for 20 posts. When full, it skips additional posts until sp
 - `PATH` asks which route information reached the station.
 - `MESH` asks how much activity the station has heard locally.
 
-The station counts replies on a rolling basis. `REG` and `YES` each use one reply. A `PING` can use two if G3 tries a directed reply and then [one encrypted fallback](LINKTEST.md#repair-a-route). Each transmission counts, even when a receipt gets lost. Extra welcome pages count only against the shared pool. If you’re signing up, finish that exchange before trying other commands.
+G3-Console counts incoming requests and outgoing replies separately. All limits use rolling windows. A reply sent at noon counts toward the daily limit until noon the next day.
 
-| G3-Console reply limits | Per visitor | All visitors combined |
+| G3-Console visitor limits | Per radio | All visitors combined |
 | --- | ---: | ---: |
-| Last ten minutes | 6 | 10 |
-| Last 24 hours | 10 | 60 |
+| Incoming requests in the last ten minutes | 24 | 72 |
+| Replies in the last ten minutes | 12 | 20 |
+| Replies in the last 24 hours | 20 | 120 |
 
-Other stations can [adjust these limits](DEPLOYMENT.md#visitor-reply-limits). The software defaults to three replies per visitor and six shared every ten minutes.
+`REG` and `YES` each use one reply. A `PING` can use two if G3 tries a directed reply and then [one encrypted fallback](LINKTEST.md#repair-a-route). Each transmission counts, even when a receipt gets lost. Extra welcome pages count only against the shared pool.
+
+The last allowed directed reply can include a warning such as `Reply limit reached. Wait 7m.` G3 rounds the longest wait up to the next minute, or to the next second for waits under a minute. If your radio can get another reply in two minutes but the shared pool needs seven, wait seven minutes. Another visitor can use that shared slot first. G3 sends no separate warning once a limit is full. The fixed `Pong.` sent by flood never carries a warning.
+
+If G3 asks you to retry `REG` after the wait, send it again and wait for the signup terms before sending `YES`. A limit warning by itself can’t confirm signup.
+
+Other stations can [adjust their reply limits](DEPLOYMENT.md#visitor-reply-limits). The software defaults to three replies per radio and six shared in ten minutes, with ten per radio and 60 shared in 24 hours.
 
 If the station is busy or still learning the route back to you, it can wait up to **75 seconds** to send a reply. A newer DM from your radio can replace the waiting reply. Give it that time before retrying, including if you missed confirmation of `LEAVE`. The station can stay silent if it runs out of airtime, can’t find a route or reaches a reply limit.
 

@@ -7,6 +7,7 @@ the facts below, whether AI chat is on or off, so that what a person is told abo
 station comes from here and not from a language model's training.
 """
 
+import math
 import re
 from collections import namedtuple
 
@@ -430,9 +431,25 @@ def _named(names, last="and"):
 
 
 def visitor_limit_phrase(config):
-    """A visitor's own reply limit in words. Limits are silent, so the welcome states it."""
+    """A visitor's own reply limit for HELP and the welcome."""
     count = config.visitor_limit("per_10m")
     return "1 reply per 10 min" if count == 1 else f"{count} replies per 10 min"
+
+
+def visitor_wait_seconds(remaining):
+    """Round up to the precision of the wait displayed on the handset."""
+    return math.ceil(remaining) if remaining < 60 else 60 * math.ceil(remaining / 60)
+
+
+def visitor_limit_notice(reason, seconds, room=150):
+    """Fit the wait in the space left in the last directed DM."""
+    if seconds < 60:
+        wait = f"{seconds}s"
+    else:
+        hours, minutes = divmod(seconds // 60, 60)
+        wait = (f"{hours}h" if hours else "") + (f"{minutes}m" if minutes else "")
+    return _fits(f"{reason} limit reached. Wait {wait}.", f"{reason} limit. Wait {wait}.",
+                 f"{reason} cap. Wait {wait}.", f"Limit. Wait {wait}.", limit=room)
 
 
 def visitor_help(config, tour=True):
@@ -466,14 +483,14 @@ def visitor_pages(config, welcome=False):
         (f"I'm {name}, a bot on this repeater. {tests}",
          f"I'm {name}, a bot on this repeater. PING tells you how well I hear you. PATH shows your route.",
          "I'm a bot on this repeater. PING tells you how well I hear you. PATH shows your route."),
-        # Every limit is silent, so the visitor's own is stated here when it fits.
+        # Include the visitor's own limit when it fits.
         (f"{mesh}HELP lists commands. Limit: {limit}. LEAVE deletes what I keep about you.",
          f"{brief}HELP lists commands. Limit: {limit}. LEAVE deletes what I keep about you.",
          f"{mesh}HELP lists commands. LEAVE deletes what I keep about you.",
          "HELP lists commands. LEAVE deletes what I keep about you."),
     )
     if config.visitor_wywo and on["wywo"]:
-        pages = (pages[0], (f"{brief}REG offers WYWO for mentions. ? reads them. LEAVE deletes your data. {limit}.",))
+        pages = (pages[0], (f"{brief}REG starts WYWO signup. ? reads mentions. LEAVE deletes your data. {limit}.",))
     texts = []
     for number, wordings in enumerate(pages, 1):
         lead = f"{number}/{len(pages)}: "

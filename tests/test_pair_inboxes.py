@@ -82,7 +82,7 @@ class PairedInboxes(DeskCase):
         self.assertEqual(self.desk.paired_channels(), ("Public",))
 
     def test_g3_limits_leave_room_for_another_registration(self):
-        self.set_limits(per_10m=6, all_per_10m=10, per_day=10, all_per_day=60)
+        self.set_limits(per_10m=12, all_per_10m=20, per_day=20, all_per_day=120)
         self.answered("LLM PING", follow_ups=2)
         for _ in range(2):
             self.assertIsNone(self.desk.step())
@@ -94,6 +94,9 @@ class PairedInboxes(DeskCase):
         self.answered("WYWO ADD #austin")
         self.receive(self.packet())
         self.assertIn("meet at seven", self.answered("?"))
+        for _ in range(5):
+            self.answered("?")
+        self.assertIn("Reply limit reached", self.answered("?"))
         self.assertEqual(self.say("?")[0], "visitor limit")
         for command in ("REG", "YES"):
             request = self.message(command, SECOND) | {"alias": "Neighbor"}
@@ -102,7 +105,9 @@ class PairedInboxes(DeskCase):
             self.assertEqual(self.desk.step(), "IN_FLIGHT")
             self.assertTrue(self.ack())
         self.assertEqual(self.mail.saved_channels(SECOND), ("Public",))
-        self.assertEqual(self.desk.status()["replies_10m"], 10)
+        self.assertEqual(self.desk.status()["replies_10m"], 16)
+        for _ in range(4):
+            self.answered("?", SECOND)
         self.assertEqual(self.say("?", SECOND)[0], "all visitors limit")
 
     def test_restarting_preserves_accepted_pair_only(self):

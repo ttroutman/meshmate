@@ -116,7 +116,9 @@ If you’re using the **operator’s approved handset**, you can also [request a
 
 **Already got “Not sure what you asked”?** G3-Console sends that hint only once every ten minutes per radio. **`Hi` bypasses that wait** and gets its own greeting. It still counts toward the reply limits below and needs airtime like any other DM.
 
-G3-Console allows up to **six replies per visitor every ten minutes** and ten per 24 hours. All visitors together share ten replies every ten minutes and 60 per 24 hours. [How the reply limits work](LIVE_HELP.md#other-visitor-services) explains why the bot may go quiet.
+**How many replies can I get?** G3-Console allows up to **12 replies per radio in ten minutes** and **20 in 24 hours**. All visitors share 20 replies in ten minutes and 120 in 24 hours. G3 also accepts up to 24 incoming requests per radio and 72 across all visitors in ten minutes.
+
+The last available directed reply may include a warning like `Reply limit reached. Wait 7m.` Give it seven minutes before trying again. G3 won’t send another DM to remind you. [See how G3 estimates the wait](LIVE_HELP.md#other-visitor-services).
 
 If a community signup offer expires, send `REG` again. If a pairing code or offer expires, request a fresh code with `WYWO PAIR` on the approved handset.
 

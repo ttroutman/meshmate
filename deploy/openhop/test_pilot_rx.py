@@ -1,6 +1,7 @@
 """Offline receive-path tests against the staged G3 openHop source and synthetic identities."""
 
 import asyncio
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -434,26 +435,66 @@ class ReceiveTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_the_stations_own_limits_drop_and_count_and_never_end_the_connection(self):
         from repeater.web import visitor_events
+        self.assertEqual((visitor_events.PER_KEY, visitor_events.ALL_KEYS, visitor_events.WINDOW), (24, 72, 600))
         ingress = await self.visitors("open")
         people = [self.person(number) for number in (64, 100, 136, 172)]
-        for index in range(visitor_events.PER_KEY):
-            self.assertIsNotNone(await self.receive(self.dm_from(people[0], "help")), index)
-        # One more from the same person in ten minutes is counted and dropped.
-        self.assertIsNone(await self.receive(self.dm_from(people[0], "help")))
-        self.assertEqual(ingress.take(), {"seen": 9, "passed": 8, "limited": 1})
-        # Other people are still passed, up to the limit for everybody.
-        for person in people[1:3]:
-            for index in range(visitor_events.PER_KEY):
-                self.assertIsNotNone(await self.receive(self.dm_from(person, "help")), index)
-        self.assertEqual(visitor_events.ALL_KEYS, 3 * visitor_events.PER_KEY)
+        clock = self.enterContext(patch.object(visitor_events, "time", wraps=time))
+        self.dispatcher.dedupe_enabled = False
+        for i, start in enumerate((100, 150, 200)):
+            clock.monotonic.return_value = start
+            for index in range(23):
+                event = await self.receive(self.dm_from(people[i], "help"))
+                self.assertNotIn("request_retry_after", event)
+                if i == 0:
+                    clock.monotonic.return_value = 110
+            if i == 2:
+                # Both full. This radio waits 550 s even though a shared
+                # slot will be free in 450 s. Round up the fraction.
+                clock.monotonic.return_value = 250.25
+            last = self.dm_from(people[i], "help")
+            event = await self.receive(last)
+            self.assertEqual(event["request_retry_after"], (590, 600, 550)[i])
+            self.assertIs(type(event["request_retry_after"]), int)
+            self.assertIsNone(await self.receive(last))  # A repeated copy adds no request.
+            blocked = self.dm_from(people[i], "help")
+            self.assertIsNone(await self.receive(blocked))
+            grants = ingress.grants_for(event["public_key"])
+            self.assertIsNone(grants.available(blocked.calculate_packet_hash().hex()))
+            self.assertEqual(ingress.take(), {"seen": 25, "passed": 24, "limited": 1})
+        # A fourth radio waits for the first shared slot, even without a prior request.
         key = people[3][0].get_public_key().hex()
+        clock.monotonic.return_value = 699.99
         self.assertIsNone(await self.receive(self.dm_from(people[3], "help")))
-        self.assertEqual(ingress.take(), {"seen": 17, "passed": 16, "limited": 1})
-        # Somebody who was not passed is not remembered and has no opportunity.
+        self.assertEqual(ingress.take(), {"seen": 1, "passed": 0, "limited": 1})
         self.assertNotIn(key, ingress.people)
         self.assertIsNone(visitor_grants(self.bridge, key))
+        clock.monotonic.return_value = 700
+        event = await self.receive(self.dm_from(people[3], "help"))
+        self.assertEqual(event["request_retry_after"], 10)  # Only the shared limit is full.
+        self.assertIsNone(await self.receive(self.dm_from(people[3], "help")))
+        clock.monotonic.return_value = 710
+        self.assertNotIn("request_retry_after", await self.receive(self.dm_from(people[3], "help")))
         self.assertFalse(self.sub.overflow.is_set())
         self.assertEqual((await self.receive(self.dm("help")))["type"], "dm")
+        # Ingress counters are scoped to the stream. Reconnection starts a fresh window.
+        self.assertIsNone(await self.receive(self.dm_from(people[2], "help")))
+        restarted = await self.visitors("open")
+        self.assertNotIn("request_retry_after", await self.receive(self.dm_from(people[2], "help")))
+        self.assertEqual(restarted.take(), {"seen": 1, "passed": 1, "limited": 0})
+
+    async def test_no_request_wait_disclosed_in_shadow_or_count(self):
+        from repeater.web import visitor_events
+        person = self.person(64)
+        self.enterContext(patch.object(visitor_events, "PER_KEY", 1))
+        for stage in ("shadow", "count"):
+            ingress = await self.visitors(stage)
+            event = await self.receive(self.dm_from(person, "help"))
+            if stage == "count":
+                self.assertIsNone(event)
+            else:
+                self.assertTrue(event["shadow"])
+                self.assertNotIn("request_retry_after", event)
+            self.assertIsNone(ingress.grants_for(person[0].get_public_key().hex()))
 
     async def test_a_visitors_message_gives_way_to_a_queue_the_worker_has_not_read(self):
         ingress = await self.visitors("open")

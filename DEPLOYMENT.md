@@ -82,15 +82,19 @@ For a temporary stop use `python3 -m mesh_edge visitors pause` from the active r
 
 ## Visitor reply limits
 
-For a station where people try `PING` and `HELP` before signing up, six replies per radio and ten shared per rolling ten minutes leave room for `REG`, `YES`, a channel change and a first read. Run these commands from the active release as the service user to apply that profile.
+The station passes up to 24 incoming requests per visitor radio and 72 across all visitors in a rolling ten minutes. The worker counts outgoing replies separately. MeshMate defaults to three replies per radio and six shared in ten minutes, with ten per radio and 60 shared in 24 hours.
+
+To match G3-Console’s [visitor limits](LIVE_HELP.md#other-visitor-services), run `python3 -m mesh_edge visitors status` from the active release as the service user. Record the current four reply limits for rollback. Then apply the new limits and verify the result.
 
 ```sh
-python3 -m mesh_edge visitors limit all_per_10m 10
-python3 -m mesh_edge visitors limit per_10m 6
+python3 -m mesh_edge visitors limit all_per_day 120
+python3 -m mesh_edge visitors limit per_day 20
+python3 -m mesh_edge visitors limit all_per_10m 20
+python3 -m mesh_edge visitors limit per_10m 12
 python3 -m mesh_edge visitors status
 ```
 
-These settings persist across restarts and leave daily and airtime limits unchanged. The software defaults are three per radio and six shared. Check the actual limits and refusal counts in `visitors status` before adjusting them.
+These settings persist across restarts. Airtime checks still apply. The last allowed directed reply can include a wait estimate. The station sends no extra DM for a warning.
 
 ## Validate and control replies
 
@@ -122,6 +126,8 @@ systemctl status mesh-edge-command-boot.service --no-pager
 Commissioning changes require fresh approval. Use `pilot kill` to revoke it and `sudo systemctl disable --now mesh-edge-command-boot.service` to stop automatic recovery.
 
 ## Rollback
+
+**Restore the previous visitor limits before rolling back the software.** If you changed the [reply limits](#visitor-reply-limits), run the four commands again with the values you recorded and verify them with `visitors status`. Older releases can reject the higher ten-minute settings on startup.
 
 For a command upgrade, keep the release and any directory referenced by the repeater's systemd mounts. Use the exact `previous/rollback.sh` printed by the updater or found under the active release, after reviewing it. Run it with sudo during a maintenance window. It restores the predecessor disarmed and retains the database and airtime ledger. Verify status again. A rollback cannot recover previously deleted data.
 

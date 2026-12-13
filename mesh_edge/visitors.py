@@ -21,7 +21,8 @@ What bounds it, all in code:
   reply limits. Automatic PING floods share a single ten-minute cooldown.
 - The limits (VISITOR_LIMITS in mesh_edge/config.py): per visitor in ten minutes and a day,
   all visitors together in ten minutes and a day, people answered for the first time in an
-  hour and a day, welcomes started in an hour and a day. Over a limit there is no reply.
+  hour and a day, welcomes started in an hour and a day. The last directed reply can give
+  the wait time. Over a limit there is no extra transmission.
 - The station leaves at least a quarter of the repeater's transmit allowance unused for an
   initial reply and half for follow-ups (deploy/live/directed_reply.py). A relayed DM
   can supply its own return path. Only a PING can get one fixed fallback flood.
@@ -62,7 +63,7 @@ import meshdiag_prompt as prompt
 from . import features
 from .chat import CONTROLS
 from .commands import is_privacy_command
-from .community_wywo import CommunityWYWO, pairing_text
+from .community_wywo import PROMPT_SECONDS, CommunityWYWO, pairing_text
 from .linkiq import correlate
 from .live_help import (
     ACK_WINDOW, BUSY, PING_FALLBACK_REPLY, STRAINED, ack_wait, fresh, mark_ping_flood,
@@ -85,6 +86,8 @@ RETRY_SECONDS = 2
 # Visitors with a reply waiting, and welcomes under way, at one time.
 MAX_WAITING = 4
 MAX_RUNS = 2
+# Keep a digest for each command the station can admit within ten minutes.
+MAX_INBOX_REQUESTS = 72
 # A welcome can run for four minutes after the first reply. A delayed start also
 # has to respect the station's follow-up grant, which runs from the inbound DM.
 RUN_SECONDS = 240
@@ -228,6 +231,33 @@ class Ledger:
         """When this visitor was replied to in the last ten minutes."""
         return [row[0] for row in self.db.execute(
             "SELECT created FROM visitor_replies WHERE ref=? AND kind='reply' AND created>?", (ref, now - 600))]
+
+    def limit_wait(self, ref, kind, now, config, carried, request_until):
+        """Which window will reopen last if this directed packet goes out now?
+
+        Count actual transmissions including this one, never queue reservations.
+        In a rolling window the Nth newest transmission must expire for slot N
+        to be free, even if the operator has just lowered a cap.
+        """
+        rows = self.db.execute(
+            "SELECT created,ref,kind FROM visitor_replies WHERE created>? ORDER BY created DESC", (now - 86400,))
+        shared, own = [now], [now]
+        for stamp, who, sent in rows:
+            shared.append(stamp)
+            if who == ref and sent == "reply":
+                own.append(stamp)
+        windows = [(shared, "all_per_10m", 600, "Shared reply"), (shared, "all_per_day", 86400, "Shared daily")]
+        if kind == "reply":
+            # LEAVE erases the daily history but carries ten-minute usage in memory.
+            short = sorted(own + list(carried), reverse=True) if carried else own
+            windows.extend(((short, "per_10m", 600, "Reply"), (own, "per_day", 86400, "Daily reply")))
+        until, reason = request_until, "Request"
+        for times, limit, duration, name in windows:
+            cap = config.visitor_limit(limit)
+            if len(times) >= cap and times[cap - 1] + duration >= until:
+                until, reason = times[cap - 1] + duration, name
+        if until > now:
+            return reason, features.visitor_wait_seconds(until - now)
 
     def refusal(self, ref, kind, now, config, *, request=None, cost=0, approved_ms=0, planned=1, carried=0):
         """Why one more reply may not be sent, or None.
@@ -430,7 +460,7 @@ class VisitorDesk:
         digest = request_digest(self._ref(event["public_key"]), event["request_id"])
         if digest in self.inbox_requests:
             return True
-        if len(self.inbox_requests) >= 64:
+        if len(self.inbox_requests) >= MAX_INBOX_REQUESTS:
             self.inbox_requests.popitem(last=False)
         self.inbox_requests[digest] = now
         return False
@@ -523,9 +553,10 @@ class VisitorDesk:
             text, pages = features.visitor_intro(config), features.visitor_pages(config)
         elif welcome:
             pages = features.visitor_pages(config, welcome=True)
-        if not personal and not text:
+        request_until = event["received_at"] + event.get("request_retry_after", 0)
+        if not personal and not text and request_until <= now:
             return self._note("no_reply", shadow)
-        if not personal and not printable(text, 150):
+        if not personal and text and not printable(text, 150):
             return self._refused("payload limit", shadow)
         request = request_digest(ref, event["request_id"])
         reason = ledger.refusal(ref, "reply", now, config, request=request, approved_ms=self._approved_ms(now),
@@ -572,6 +603,7 @@ class VisitorDesk:
             ledger.see(ref, now)
         self.jobs[key] = dict(key=key, ref=ref, request_id=event["request_id"], received_at=event["received_at"],
                               text=text, kind="reply", pages=pages, anonymous=False, wywo=reply,
+                              request_until=request_until,
                               ping=command == "LLM PING" and not personal and event.get("verified") is True,
                               due=max(now, event["received_at"] + GRACE_SECONDS),
                               generation=self.governor.tx_generation)
@@ -650,6 +682,7 @@ class VisitorDesk:
         # The confirmation is recorded without the person: a time and its airtime.
         self.jobs[key] = dict(key=key, ref=ref, request_id=event["request_id"], received_at=event["received_at"],
                               text=features.VISITOR_LEFT, kind="leave", pages=[], anonymous=True,
+                              request_until=event["received_at"] + event.get("request_retry_after", 0),
                               due=max(now, event["received_at"] + GRACE_SECONDS),
                               generation=self.governor.tx_generation)
         self.last = "QUEUED"
@@ -832,9 +865,12 @@ class VisitorDesk:
             now = self.clock()
             return self._attempt(self._ping_job(job, now), now)
         if decision == "IN_FLIGHT":
-            if reply and (reply.consent or reply.held_id is not None):
+            if job.get("deferred_consent"):
+                self.community.pending.pop(job["key"], None)
+            elif reply and (reply.consent or reply.held_id is not None):
                 self.receipts[token] = (job["key"], reply)
-            self._admitted(job["ref"], job["text"])
+            if job["text"]:
+                self._admitted(job["ref"], job["text"])
             if job["pages"]:
                 deadline = min(now + RUN_SECONDS, job["received_at"] + TOUR_SECONDS)
                 self.runs[job["key"]] = dict(ref=job["ref"], origin=job["request_id"], pages=list(job["pages"]),
@@ -849,6 +885,31 @@ class VisitorDesk:
                     received_at=job["received_at"], generation=job["generation"], due=due,
                     text=PING_FALLBACK_REPLY, kind="reply", pages=[], anonymous=False, ping=False,
                     ping_fallback=True, cause=None)
+
+    def _with_limit_notice(self, ref, kind, now, holder, text):
+        """Recompute before each quote. Never clip mail or a consent question."""
+        carried = self.left.get(ref, {}).get("replies", ())
+        wait = self.ledger.limit_wait(ref, kind, now, self.config, carried, holder.get("request_until", 0))
+        holder["deferred_consent"] = False
+        if not wait:
+            return text
+        if not text:
+            return features.visitor_limit_notice(*wait)
+        text = text.removesuffix(prompt.DM_HINT)
+        notice = features.visitor_limit_notice(*wait, room=149 - len(text.encode()))
+        reply = holder.get("wywo")
+        if reply and reply.consent:
+            # An ACK for a notice must never enable YES. Pairing codes are single-use.
+            question = self.community.pending[holder["key"]]
+            if not notice or now + wait[1] >= question.created + PROMPT_SECONDS:
+                holder["deferred_consent"] = True
+                resume = "Ask for a new pairing code." if question.owner else "Then send REG again."
+                return f"{features.visitor_limit_notice(*wait)} {resume}"
+        if not notice:
+            # Inbox pages fit 120 bytes. Long link reports can lose optional detail.
+            notice = features.visitor_limit_notice(*wait, room=29)
+            text = pack(text, 149 - len(notice))
+        return f"{text} {notice}"
 
     def _send(self, key, ref, request_id, text, kind, now, holder):
         """One reply through the limits, the station's quote and the ledger. Returns (decision, token)."""
@@ -873,6 +934,10 @@ class VisitorDesk:
             if not ping_flood_allowed(db, now):
                 return self._refused("PING flood limit"), None
             scope["ping_fallback"] = True
+        else:
+            text = self._with_limit_notice(ref, kind, now, holder, text)
+            if not text:
+                return self._note("no_reply"), None
         timestamp = int(now)
         try:
             quote = transport.quote(key, text, timestamp, **scope)

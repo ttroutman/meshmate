@@ -15,13 +15,12 @@ from pathlib import Path
 #   open    any contact is answered, and a review record says who was asked
 VISITOR_STAGES = ("off", "count", "shadow", "named", "open")
 # Each limit: (default, lowest, highest). An operator can change them while the service
-# runs, within these bounds. The highest is twice the default, so no setting lets visitors
-# take more than a small share of the repeater's transmit time. Zero welcomes switches
-# the welcome off.
+# runs, within these bounds. Raising a ten-minute limit leaves the daily limits
+# and airtime checks in force. Set a welcome limit to zero to turn off welcomes.
 VISITOR_LIMITS = {
-    "per_10m": (3, 1, 6),              # replies to one visitor in ten minutes
+    "per_10m": (3, 1, 12),             # replies to one visitor in ten minutes
     "per_day": (10, 1, 20),            # replies to one visitor in a day
-    "all_per_10m": (6, 1, 12),         # replies to all visitors together in ten minutes
+    "all_per_10m": (6, 1, 20),         # replies to all visitors together in ten minutes
     "all_per_day": (60, 1, 120),       # replies to all visitors together in a day
     "new_per_hour": (10, 1, 20),       # keys answered for the first time, in an hour
     "new_per_day": (30, 1, 60),        # and in a day

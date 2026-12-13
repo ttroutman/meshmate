@@ -121,8 +121,8 @@ class Settings(unittest.TestCase):
                           "new_per_day": 30, "welcomes_per_hour": 2, "welcomes_per_day": 6})
         for name, (default, low, high) in VISITOR_LIMITS.items():
             self.assertLessEqual(low, default)
-            # No setting gives visitors more than twice what the plan proposed.
-            self.assertEqual(high, default * 2, name)
+            ceilings = {"per_10m": 12, "all_per_10m": 20}
+            self.assertEqual(high, ceilings.get(name, default * 2), name)
             self.assertEqual(config(visitor_limits={name: high}).visitor_limit(name), high)
             for value in (low - 1, high + 1, 1.0, True, "3", None):
                 with self.subTest(name=name, value=value), self.assertRaises(ValueError):
@@ -140,6 +140,7 @@ class Settings(unittest.TestCase):
         self.assertLessEqual(visitors.VISITOR_FOLLOW_UPS, pilot_requests.FOLLOW_UPS)
         self.assertEqual(visitors.WELCOME_AFTER, visitor_events.WELCOME_AFTER)
         self.assertEqual(visitor_events.STAGES, VISITOR_STAGES[1:])
+        self.assertGreaterEqual(visitors.MAX_INBOX_REQUESTS, visitor_events.ALL_KEYS)
         # The station passes more than the worker's widest setting answers, so its limit never decides.
         self.assertGreater(visitor_events.PER_KEY, VISITOR_LIMITS["per_10m"][2])
         self.assertGreater(visitor_events.ALL_KEYS, VISITOR_LIMITS["all_per_10m"][2])
@@ -272,7 +273,7 @@ class Wording(unittest.TestCase):
         self.assertLessEqual(usable, REAL | {"PING", "PATH"})
         for name in ("Demo-Relay", "North Hill Water Tower Bot", "N" * 32):
             for mesh in (True, False):
-                for limits in (None, {"per_10m": 1}, {"per_10m": 6}):
+                for limits in (None, {"per_10m": 1}, {"per_10m": 12}):
                     cfg = config(pilot_companion_name=name, meshdiag=mesh, visitor_limits=limits)
                     for line in self.lines(cfg):
                         with self.subTest(line=line):
@@ -400,6 +401,79 @@ class DeskCase(unittest.TestCase):
 
 
 class Desk(DeskCase):
+    def test_g3_last_reply_gives_the_rolling_wait_without_an_extra_packet(self):
+        self.set_limits(per_10m=12, all_per_10m=20, per_day=20, all_per_day=120)
+        for _ in range(11):
+            self.assertNotIn("Wait", self.answered("MESH"))
+        self.now += 180
+        self.assertEqual(self.answered("MESH"), MESH + " Reply limit reached. Wait 7m.")
+        for _ in range(3):
+            self.assertEqual(self.say("HELP"), ("visitor limit", None))
+        self.assertEqual((len(self.transport.sent), self.desk.status()["replies_10m"]), (12, 12))
+        # Another radio can use the shared pool. It also gets the projected wait,
+        # without changing when the original radio's first slot opens.
+        for _ in range(7):
+            self.assertNotIn("Wait", self.answered("MESH", SECOND))
+        self.assertEqual(self.answered("MESH", SECOND), MESH + " Shared reply limit reached. Wait 7m.")
+        self.assertEqual(self.say("MESH", OTHER), ("all visitors limit", None))
+        self.assertEqual(len(self.transport.sent), 20)
+        self.now = 1_800_000_000.0 + 601.1
+        self.answered("MESH")
+
+    def test_daily_wait_wins_and_retries_do_not_move_the_deadline(self):
+        self.set_limits(per_10m=2, per_day=3, all_per_10m=2)
+        self.answered("MESH")
+        self.now += 3720
+        self.answered("MESH")
+        event = self.message("MESH") | {"request_retry_after": 39}
+        self.assertEqual(self.desk.offer(event), "QUEUED")
+        self.now += 2
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertEqual(self.transport.sent[-1][1], MESH + " Daily reply limit reached. Wait 22h58m.")
+        self.assertTrue(self.ack())
+        self.desk = self.new_desk()
+        self.now += 601
+        self.assertEqual(self.say("HELP"), ("visitor limit", None))
+        self.now = 1_800_000_000.0 + 86401.1
+        self.answered("HELP")
+
+    def test_request_warning_is_timed_at_handoff_and_can_expire_while_queued(self):
+        self.transport.refusals.append(BUSY)
+        event = self.message("MESH") | {"request_retry_after": 69}
+        self.assertEqual(self.desk.offer(event), "QUEUED")
+        self.now += 2
+        self.assertEqual(self.desk.step(), WAIT)
+        self.assertIn("Wait 2m.", self.transport.asked[-1][1])
+        self.now += 15.25
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertEqual(self.transport.sent[-1][1], MESH + " Request limit reached. Wait 52s.")
+        self.assertTrue(self.ack())
+        self.now += 600
+        self.assertEqual(self.desk.offer(self.message("MESH") | {"request_retry_after": 1}), "QUEUED")
+        self.now += 2
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertEqual(self.transport.sent[-1][1], MESH)
+
+    def test_last_request_can_warn_even_if_the_question_would_be_silent(self):
+        event = self.message(None, question="thanks") | {"request_retry_after": 94}
+        self.assertEqual(self.desk.offer(event), "QUEUED")
+        self.now += 2
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertEqual(self.transport.sent[-1][1], "Request limit reached. Wait 2m.")
+        self.assertTrue(self.ack())
+        self.assertEqual(self.desk.status()["replies_10m"], 1)
+        self.assertEqual(self.desk.offer(event), "duplicate request")
+
+    def test_shared_day_and_carried_replies_use_actual_slot_times(self):
+        self.set_limits(per_10m=2, all_per_day=4)
+        self.answered("MESH")
+        self.now += 120
+        self.answered("LEAVE")
+        self.assertEqual(self.answered("MESH"), MESH + " Reply limit reached. Wait 8m.")
+        self.now += 601
+        self.assertEqual(self.answered("MESH", SECOND), MESH + " Shared daily limit reached. Wait 23h48m.")
+        self.assertEqual(self.say("MESH"), ("all visitors limit", None))
+
     def test_ping_fallback_uses_both_budgets_and_one_shared_cooldown(self):
         self.assertEqual(self.say("LLM PING", follow_ups=2)[0], "IN_FLIGHT")
         original = self.transport.sent[-1][2]
@@ -588,7 +662,7 @@ class Desk(DeskCase):
         self.assertEqual((self.desk.jobs, self.desk.runs), ({}, {}))
 
     def test_limits_per_visitor_for_all_visitors_and_for_new_people(self):
-        # Three replies to one visitor in ten minutes. The fourth message gets nothing, silently.
+        # The third reply gives the wait. The fourth message spends no airtime.
         for _ in range(3):
             self.assertEqual(self.say("LLM PING")[0], "IN_FLIGHT")
             self.assertTrue(self.ack())
@@ -721,8 +795,9 @@ class Desk(DeskCase):
 
     def test_hi_uses_normal_reply_limits_even_after_the_unknown_question_hint(self):
         self.assertEqual(self.answered(question="high five"), features.visitor_pointer(self.cfg))
-        for greeting in ("HI!", "High?"):
-            self.assertEqual(self.answered(question=greeting), "Hi! I got your message. Send HELP for commands.")
+        greeting = "Hi! I got your message. Send HELP for commands."
+        self.assertEqual(self.answered(question="HI!"), greeting)
+        self.assertEqual(self.answered(question="High?"), greeting + " Reply limit reached. Wait 10m.")
         self.assertEqual(self.say(question="tell me a joke"), ("no_reply", None))
         self.assertEqual(self.say(question="hi"), ("visitor limit", None))
 
@@ -1585,7 +1660,7 @@ class Service(unittest.TestCase):
         p.admin("visitors", {"operation": "limit", "name": "welcomes_per_hour", "value": 0})
         # Both are kept for the next start of the service, with the operator's other settings.
         self.assertEqual(p.saved_overrides()["visitor_limits"], {"per_10m": 2, "welcomes_per_hour": 0})
-        for bad in ({"operation": "limit", "name": "per_10m", "value": 7},
+        for bad in ({"operation": "limit", "name": "per_10m", "value": 13},
                     {"operation": "limit", "name": "per_10m", "value": 0},
                     {"operation": "limit", "name": "per_minute", "value": 1},
                     {"operation": "limit", "name": "per_10m", "value": "2"},
@@ -1789,7 +1864,8 @@ class Client(unittest.TestCase):
 
     def test_a_visitors_message_keeps_only_checked_fields(self):
         pilot = self.make("open")
-        gen = self.stream(pilot, self.hello | {"visitors": "open"}, self.frame(extra="x", follow_ups=2),
+        gen = self.stream(pilot, self.hello | {"visitors": "open"},
+                          self.frame(extra="x", follow_ups=2, request_retry_after=600),
                           self.frame(text="LLM ASK", question="can you hear me?"), self.frame(text="REG"),
                           self.frame(text="HELP", observation=None, reception_id=None),
                           self.frame(observation=None), {"type": "visitors", "seen": 2, "passed": 1, "limited": 0})
@@ -1797,6 +1873,7 @@ class Client(unittest.TestCase):
         event = next(gen)
         self.assertEqual(event["public_key"], VISITOR)
         self.assertEqual(event["follow_ups"], 2)
+        self.assertEqual(event["request_retry_after"], 600)
         self.assertEqual(event["observation"]["path_hashes"], ["ab", "cd"])
         self.assertNotIn("extra", event)
         self.assertNotIn("shadow", event)
@@ -1819,6 +1896,8 @@ class Client(unittest.TestCase):
             # Whether a message may be answered follows from the stage, never from the frame.
             ("open", (), self.frame(shadow=True)), ("shadow", (), self.frame()),
             ("shadow", (), self.frame(shadow=True, follow_ups=2)),
+            ("shadow", (), self.frame(shadow=True, request_retry_after=10)),
+            *(("open", (), self.frame(request_retry_after=n)) for n in (0, -1, 601, "60", True, None, 3.5)),
             ("named", (VISITOR,), self.frame(SECOND)), ("named", (VISITOR,), self.frame(shadow=True)),
             ("open", (), self.frame(follow_ups=3)), ("open", (), self.frame(follow_ups=True)),
             ("count", (), self.frame()), ("count", (), self.frame(shadow=True)),
