@@ -25,6 +25,7 @@ def prepare(package, work):
     core = package.parent / "openhop_core"
     for name, expected in {
         "protocol/packet_builder.py": "031c0003355bfa0d841eb61b429eaa7f118f33a65262eee44a79b967c0122111",
+        "node/handlers/text.py": "2144dd02bff88a89762e8464af75dee4927d14433d646205fbb22fbfc658170f",
         "node/dispatcher.py": "7185913d3d2681d6a6d1bb841db2334cb4670c455f4005c0db6a43e3f3e24e28",
         "hardware/sx1262_wrapper.py": "fcf8a2e4f98891f1adc75db5069cb99588c334e0921965649dcbcf295c170506",
     }.items():

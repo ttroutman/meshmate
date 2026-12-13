@@ -211,6 +211,7 @@ class Subscription:
         self.visitor_tags = {}
         self.grants = RequestGrants()
         self.last_relayed_dm = None
+        self._ack_hook = None
         self.receptions = OrderedDict()
         self.answered = OrderedDict()
         # The same for a visitor's message, in a table of its own so that no number of
@@ -742,6 +743,49 @@ class Subscription:
             except queue.Full:
                 pass
 
+    def _ack_path(self, packet, pubkey, matched_contact, ack_hash, **_):
+        # The pinned native TXT handler checks the MAC and its ACK policy before
+        # building receipts, but publishes on_dm afterwards. Only plain DMs have
+        # a six-byte ACK. A one-byte sender hash alone cannot identify the peer.
+        capture = _receiving.get()
+        if (not self.last_relayed_dm or not capture or capture[0] is not self
+                or not capture[3] or not packet.is_route_direct() or len(ack_hash) != 6
+                or pubkey.hex() != self.peer or packet.calculate_packet_hash().hex() != capture[1]
+                or self.overflow.is_set() or not self.active() or self.bridge.get_public_key().hex() != self.station):
+            return ()
+        # All three encoded zero-hop widths are valid. Unknown paths and
+        # learned routes retain their native behavior.
+        n = matched_contact.out_path_len
+        if type(n) is not int or n not in (0, 64, 128) or matched_contact.out_path:
+            return ()
+        self.prune_receptions(time.monotonic())
+        return self.last_relayed_dm[1].path if self.last_relayed_dm else ()
+
+    def _install_ack_hook(self):
+        from openhop_core.protocol import PathUtils
+
+        handler = self.bridge._get_text_handler()
+        if "_build_ack_responses" in vars(handler):
+            return  # Leave another owner's hook alone.
+        native = handler._build_ack_responses
+
+        def build(**params):
+            scheduled = native(**params)
+            try:
+                relays = self._ack_path(**params)
+            except Exception:
+                return scheduled  # An optional route must never suppress an ACK.
+            if relays:
+                encoded = PathUtils.encode_path_len(len(relays[0]), len(relays))
+                for packet, _ in scheduled:
+                    packet.set_path(b"".join(relays), encoded)
+            return scheduled
+
+        # Only this subscription's companion. Keep the native count, hashes,
+        # timing and multi-ACK preference, without changing any saved contact.
+        handler._build_ack_responses = build
+        self._ack_hook = handler, build
+
     async def registered(self):
         self.prune_receptions(time.monotonic())
         return self.active() and self.bridge.get_public_key().hex() == self.station
@@ -759,12 +803,18 @@ class Subscription:
                     raise ValueError("pilot observation receiver already active")
                 self.bridge._edge_pilot_receiver = self.receive
                 self.dispatcher.add_raw_packet_subscriber(self.on_raw)
+                self._install_ack_hook()
         except Exception:
             await self.detach()
             raise
 
     async def detach(self):
         self.last_relayed_dm = None
+        if self._ack_hook:
+            handler, build = self._ack_hook
+            if handler._build_ack_responses is build:
+                del handler._build_ack_responses
+            self._ack_hook = None
         if self.bot:
             self.bot.close()
         if self.visitors is not None:

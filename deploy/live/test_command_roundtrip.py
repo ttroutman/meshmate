@@ -277,7 +277,7 @@ class PilotHarness(unittest.TestCase):
                 return
             await asyncio.sleep(0.005)
 
-    def request(self, text, *, await_protocol_ack=True, timeout=5, advance=61):
+    def request(self, text, *, await_protocol_ack=True, timeout=5, advance=61, ack_path=None):
         self.now += advance
         outgoing, expected_tag = PacketBuilder.create_text_message(
             contact=self.phone.contacts.get_proxy_by_key(self.native.sender),
@@ -300,6 +300,13 @@ class PilotHarness(unittest.TestCase):
             self.run_async(
                 asyncio.wait_for(self.wait_for_request_ack(wire_index, expected_tag), 5)
             )
+        if ack_path is not None:
+            (wire,) = self.native.radio.wires[wire_index:]
+            ack = Packet()
+            ack.read_from(wire)
+            self.assertEqual(ack.get_payload_type(), AckHandler.payload_type())
+            self.assertTrue(ack.is_route_direct())
+            self.assertEqual(ack.get_path_hashes(), ack_path)
         return event
 
     def receive_relayed_dm(self, handset, text, hashes):
@@ -518,7 +525,7 @@ class LiveLinkTestRoundTrip(PilotHarness):
         # directed request arrives with all its relay hashes consumed.
         self.assertTrue(send_reply(repath).is_route_flood())
         self.assertEqual(self.sub.last_relayed_dm[2], 600)
-        ping = self.request("PING", advance=123)
+        ping = self.request("PING", advance=123, ack_path=hashes[::-1])
         self.assertNotIn(repath["request_id"], self.sub.bot_dm_grants.entries)
         self.assertEqual(ping["observation"]["route"], "unknown")
         reply = send_reply(ping)
@@ -532,7 +539,7 @@ class LiveLinkTestRoundTrip(PilotHarness):
 
         # The directed PING did not restart the original ten-minute window
         # or change the contact. A further PING must not trigger a flood.
-        later = self.request("PING", advance=600 - 123)
+        later = self.request("PING", advance=600 - 123, ack_path=[])
         self.assertNotIn("short_ping", later)
         expired = send_reply(later)
         self.assertTrue(expired.is_route_direct())
@@ -824,8 +831,8 @@ class CommandRoundTrip(PilotHarness):
                 self.assertEqual((saved.out_path_len, bytes(saved.out_path)), (0, b""))
 
         # A directed command consumes the path. Use the last observed flood
-        # briefly, without changing the contact or the reported measurements.
-        event = self.request("HELP")
+        # briefly for both ACK and reply without changing contact or measurements.
+        event = self.request("HELP", ack_path=hashes[::-1])
         self.assertEqual(event["observation"]["route"], "unknown")
         start = len(self.native.radio.wires)
         self.assertEqual(self.responder.handle(event), "IN_FLIGHT")
@@ -837,7 +844,7 @@ class CommandRoundTrip(PilotHarness):
         self.assertEqual(lifetime, 60)
         self.sub.last_relayed_dm = stamp - 61, route, lifetime
         self.now += 601  # Leave the synthetic handset's three-reply quota window.
-        event = self.request("HELP")
+        event = self.request("HELP", ack_path=[])
         start = len(self.native.radio.wires)
         self.assertEqual(self.responder.handle(event), "IN_FLIGHT")
         (reply,) = self.text_frames(start)

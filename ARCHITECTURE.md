@@ -41,7 +41,9 @@ Live operation requires a scoped credential, a matching connection and authoriza
 
 Ordinary replies use the contact’s saved route. If it says zero hops and the authenticated DM arrived as a relayed flood, the station can reverse the relay IDs for the reply and its authorized follow-ups. Before quoting the packet it can compare copies of that DM received within three seconds. It favors paths without repeated IDs, then fewer hops, then a clearer final signal. The original signal report stays tied to the first reception. A relay list never proves identity.
 
-A directed DM carries no history of the relays it traversed. On the approved handset’s connection, G3 can reuse the last relayed DM’s path for a directed request received within 60 seconds. This hint stays in memory and leaves the contact unchanged. A directly heard flood clears it.
+A directed DM carries no history of the relays it traversed. If the approved handset’s saved route says zero hops, G3 can reuse the last relayed DM’s path for 60 seconds, or up to ten minutes after a relayed `REPATH`. This hint stays in memory and leaves the contact unchanged. A directly heard flood clears it.
+
+The delivery receipt for a directed DM and the application reply are separate packets. The station can use the same temporary path for both. The receipt hook runs on this companion only, after openHop authenticates the full sender key and applies its acknowledgment policy. It preserves the receipt count, timing and tags. Detaching the subscription removes the hook.
 
 Only a literal `REPATH` DM from the approved handset can authorize a flood-routed reply. The native plugin binds the request to the fixed encrypted route check. The worker records a ten-minute cooldown before handoff. No visitor, channel, welcome page or automatic retry can request this route check.
 

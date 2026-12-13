@@ -3,9 +3,13 @@
 import asyncio
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from openhop_core.companion.models import Contact
 from openhop_core.protocol import LocalIdentity, Packet, PacketBuilder
+from openhop_core.protocol.constants import (
+    PAYLOAD_TYPE_ACK, PAYLOAD_TYPE_MULTIPART, PAYLOAD_TYPE_PATH, TXT_TYPE_CLI_DATA, TXT_TYPE_SIGNED_PLAIN,
+)
 from repeater.companion.bridge import RepeaterCompanionBridge
 from repeater.packet_router import _deliver_received as deliver_received
 from repeater.web.pilot_events import Subscription
@@ -788,6 +792,76 @@ class ReceiveTests(unittest.IsolatedAsyncioTestCase):
         await self.dispatcher._process_received_packet(bytes(self.dm("LINK ADVICE").write_to()))
         await asyncio.sleep(0.005)
         self.assertNotIn("observation", self.sub.queue.get_nowait())
+
+    async def planned_acks(self, packet, *, marked=True):
+        # Inspect exactly what the native handler schedules, including delay.
+        handler = self.bridge._get_text_handler()
+        with patch.object(handler, "_send_delayed_ack") as send:
+            await self.arrive(packet, metrics=(-92, 2) if marked else None)
+            return [(call.args[0], call.args[1]) for call in send.await_args_list]
+
+    async def test_ack_hint_requires_a_physical_dm_from_the_authenticated_handset(self):
+        await self.visitors("open")
+        phone = (self.peer, self.origin)
+        (path,) = await self.planned_acks(self.dm_from(phone, "HELP", flood=b"AB"))
+        self.assertEqual(path[0].get_payload_type(), PAYLOAD_TYPE_PATH)
+        self.assertIsNotNone(self.sub.last_relayed_dm)
+        # A synthetic contact whose one-byte address matches the approved one.
+        other = LocalIdentity((569).to_bytes(32, "little"))
+        key = other.get_public_key()
+        self.assertEqual(key[:1], self.peer.get_public_key()[:1])
+        self.assertNotEqual(key, self.peer.get_public_key())
+        self.bridge.contacts.add(Contact(public_key=key, out_path_len=0))
+        for stranger in (self.person(64), (other, self.origin)):
+            (receipt,) = await self.planned_acks(self.dm_from(stranger, "HELP"))
+            self.assertEqual(receipt[0].get_path_hashes(), [])
+        tampered = self.dm("HELP")
+        tampered.payload[2] ^= 1
+        self.assertEqual(await self.planned_acks(tampered), [])
+        (unmarked,) = await self.planned_acks(self.dm("HELP"), marked=False)
+        self.assertEqual(unmarked[0].get_path_hashes(), [])
+        with patch.object(self.sub, "active", return_value=False):
+            (inactive,) = await self.planned_acks(self.dm("HELP"))
+            self.assertEqual(inactive[0].get_path_hashes(), [])
+        (directed,) = await self.planned_acks(self.dm("HELP"))
+        self.assertEqual(directed[0].get_path_hashes(), [b"B", b"A"])
+        await self.sub.detach()
+        self.assertNotIn("_build_ack_responses", vars(self.bridge._get_text_handler()))
+        (detached,) = await self.planned_acks(self.dm("HELP"))
+        self.assertEqual(detached[0].get_path_hashes(), [])
+
+    async def test_ack_hint_preserves_native_policy_routes_and_multi_ack_timing(self):
+        handler = self.bridge._get_text_handler()
+        original = self.dm_from((self.peer, self.origin), "HELP", flood=b"ABCDEF")
+        original.set_path(b"ABCDEF", 0x82)  # Two three-byte relay hashes.
+        await self.planned_acks(original)
+        key = self.peer.get_public_key()
+        for n, raw in ((-1, b""), (0x41, b"xy"), (0, b""), (64, b""), (128, b"")):
+            self.bridge.contacts.update(Contact(public_key=key, out_path_len=n, out_path=raw))
+            (receipt,) = await self.planned_acks(self.dm("HELP"))
+            ack, delay = receipt
+            self.assertEqual((ack.get_payload_type(), delay), (PAYLOAD_TYPE_ACK, 0.2))
+            self.assertEqual(ack.is_route_flood(), n == -1)
+            self.assertEqual(ack.get_path_hashes(), [] if n == -1 else [raw] if raw else [b"DEF", b"ABC"])
+            saved = self.bridge.contacts.get_by_key(key)
+            self.assertEqual((saved.out_path_len, bytes(saved.out_path)), (n, raw))
+        with patch.object(handler, "_should_ack", return_value=False):
+            self.assertEqual(await self.planned_acks(self.dm("HELP")), [])
+        for kind in (TXT_TYPE_CLI_DATA, TXT_TYPE_SIGNED_PLAIN):
+            self.counter += 1
+            packet, _ = PacketBuilder.create_text_message(
+                self.origin.contacts.get_proxy_by_key(self.station.get_public_key()),
+                self.peer, "HELP", txt_type=kind, timestamp=self.counter)
+            scheduled = await self.planned_acks(packet)
+            self.assertEqual([ack.get_path_hashes() for ack, _ in scheduled],
+                             [] if kind == TXT_TYPE_CLI_DATA else [[]])
+        handler.set_multi_acks(1)
+        (multi, first), (ack, second) = await self.planned_acks(self.dm("HELP"))
+        self.assertEqual((multi.get_payload_type(), first), (PAYLOAD_TYPE_MULTIPART, 0.2))
+        self.assertEqual((ack.get_payload_type(), second), (PAYLOAD_TYPE_ACK, 0.5))
+        self.assertEqual(multi.payload[1:], ack.payload)
+        self.assertEqual(multi.get_path_hashes(), ack.get_path_hashes())
+        self.assertEqual(ack.get_path_hashes(), [b"DEF", b"ABC"])
 
     async def test_only_a_literal_approved_repath_dm_grants_one_route_check(self):
         await self.visitors("open")
