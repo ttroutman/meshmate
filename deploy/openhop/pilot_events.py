@@ -604,7 +604,7 @@ class Subscription:
             if count:
                 event["follow_ups"] = count
 
-    def offer_dm(self, grants, digest, observation, *, repath=False):
+    def offer_dm(self, grants, digest, observation, *, repath=False, ping=False):
         """Only for the approved key on this stream, after native authentication."""
         capture = _receiving.get()
         matching = (capture and len(capture) == 5 and capture[0] is self and capture[1] == digest
@@ -616,7 +616,7 @@ class Subscription:
             self.prune_receptions(time.monotonic())
             if self.last_relayed_dm:
                 recent_path = self.last_relayed_dm[1].path
-        if not grants.offer(digest, observation, repath=repath, recent_path=recent_path):
+        if not grants.offer(digest, observation, repath=repath, recent_path=recent_path, ping=ping and matching):
             return False
         if matching and not capture[3]:
             # A queued REPATH and the handset's next DM can be minutes apart.
@@ -648,6 +648,8 @@ class Subscription:
         if not isinstance(packet_hash, str) or not KEY.fullmatch(packet_hash.lower()):
             return
         digest = packet_hash.lower()
+        if not self.bot_dm_grants.is_ping(digest):
+            self.bot_dm_grants.drop_ping()
         capture = _receiving.get()
         observation = None
         if capture and capture[0] is self and capture[1] == digest and isinstance(capture[2], dict):
@@ -725,6 +727,10 @@ class Subscription:
     def on_ack(self, tag, trip_ms=0):
         if type(tag) is not int or not 0 < tag <= 0xFFFFFFFF:
             return
+        # Even if the worker queue is full, a matching ACK cancels route recovery.
+        self.bot_dm_grants.acknowledge_ping(tag)
+        if self.visitors is not None:
+            self.visitors.acknowledge_ping(tag)
         with _lock:
             expiry = self.tags.pop(tag, None)
             visitor = expiry is None

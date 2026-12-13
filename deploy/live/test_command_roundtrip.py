@@ -1330,6 +1330,109 @@ class VisitorHarness(PilotHarness):
                            for table in tables}, default=str)
 
 
+class PingFallbackRoundTrip(VisitorHarness):
+    """An approved handset and a visitor share the same station and fallback budget."""
+
+    def setUp(self):
+        super().setUp()
+        from repeater import directed_reply
+        from repeater.web import pilot_requests, visitor_events
+
+        # Advance the station and the worker together without changing asyncio's clock.
+        clock = self.enterContext(patch.object(pilot_events, "time", wraps=time))
+        for module in (pilot_requests, directed_reply, visitor_events):
+            self.enterContext(patch.object(module, "time", clock))
+        offset = time.monotonic() - self.now
+        clock.monotonic.side_effect = lambda: self.now + offset
+        self.native.daemon.path_helper = None
+        self.native.engine.tx_delay_factor = 0
+        feature = LiveLinkTestRoundTrip.live_feature(self)
+        self.session.linktest_live = feature.answer
+        self.session.linktest_admitted = feature.admitted
+
+    def approved_ping(self, advance=61):
+        event = self.request("PING", advance=advance)
+        self.assertEqual(event["text"], "LLM PING")
+        arrived = time.monotonic() - REQUEST_GRACE_SECONDS
+        self.session.events.put_nowait((self.session.generation, arrived, event))
+        return self.after(0)
+
+    def read_flood(self, packet, reader):
+        self.assertTrue(packet.is_route_flood())
+        self.assertEqual(packet.get_path_hash_count(), 0)
+        self.assertNotIn(b"Pong.", packet.write_to())
+        # The receiving radio's PATH both carries its receipt and teaches the
+        # station the route the encrypted Pong took to reach that radio.
+        learned = [b"AB", b"CD", b"EF", b"GH"]
+        packet.set_path(b"".join(learned), PathUtils.encode_path_len(2, len(learned)))
+        received = asyncio.Event()
+
+        async def return_path(response, **kwargs):
+            self.assertEqual(response.get_payload_type(), PAYLOAD_TYPE_PATH)
+            await self.native.bridge.process_received_packet(response)
+            received.set()
+            return True
+
+        handler = self.native.bridge._protocol_response_handler
+        # The memory radio has only one copy. Skip waiting for better copies.
+        with patch.object(reader, "_packet_injector", return_path), patch.object(handler.return_path_teacher, "_settle_s", 0):
+            self.run_async(reader.process_received_packet(packet))
+            self.run_async(asyncio.wait_for(received.wait(), 4))
+            self.run_async(handler.wait_for_pending_reciprocals())
+            self.run_async(handler.return_path_teacher.wait_for_pending())
+        self.assertEqual(packet.decrypted["text"], "Pong.")
+        self.assertEqual(self.pump(), ["visitor_ack" if reader is self.visitor else "ack"])
+        self.session.drain()
+        contact = self.native.bridge.contacts.get_by_key(reader._identity.get_public_key())
+        self.assertEqual((contact.out_path_len, bytes(contact.out_path)), (packet.path_len, b"".join(learned)))
+        return learned
+
+    def test_visitor_missed_direct_reply_gets_one_flood_and_learns_next_direct_route(self):
+        self.says("PING")
+        (direct,) = self.after(2)
+        self.assertTrue(direct.is_route_direct())
+        self.assertEqual(self.after(19), [])
+        (fallback,) = self.after(1)
+        learned = self.read_flood(fallback, self.visitor)
+        self.assertEqual([row[0] for row in self.db.execute("SELECT state FROM visitor_replies ORDER BY created")],
+                         ["UNKNOWN_DELIVERY", "ACKNOWLEDGED"])
+        self.assertEqual(self.after(60), [])  # No welcome pages follow the fallback.
+        self.says("PING")
+        (reply,) = self.after(2)
+        self.assertTrue(reply.is_route_direct())
+        self.assertEqual(reply.get_path_hashes(), learned)
+
+    def test_approved_ping_without_ack_gets_one_flood_after_timeout(self):
+        (direct,) = self.approved_ping()
+        self.assertTrue(direct.is_route_direct())
+        self.assertEqual(self.after(19), [])
+        (fallback,) = self.after(1)
+        self.read_flood(fallback, self.phone)
+        self.assertEqual(self.responder.status()["acknowledged_24h"], 1)
+        self.assertEqual(self.after(60), [])
+
+    def test_unknown_routes_share_one_flood_per_ten_minutes(self):
+        for key in (self.visitor_key, self.native.peer):
+            self.native.bridge.contacts.update(Contact(public_key=key, out_path_len=-1, out_path=b""))
+        self.says("PING")
+        (fallback,) = self.after(2)
+        self.assertTrue(fallback.is_route_flood())
+        self.assertEqual(self.after(21), [])  # Losing the flood's ACK never starts another attempt.
+        self.assertEqual(self.approved_ping(advance=599 - 21), [])
+        (approved,) = self.approved_ping(advance=1)
+        self.assertTrue(approved.is_route_flood())
+        self.assertEqual(self.after(90), [])
+
+    def test_native_ack_cancels_fallback_even_when_worker_misses_receipt(self):
+        (direct,) = self.approved_ping()
+        self.assertTrue(direct.is_route_direct())
+        self.run_async(self.phone.process_received_packet(direct))
+        self.run_async(asyncio.wait_for(self.received_ack.wait(), 3))
+        self.assertEqual(self.frame()["type"], "ack")  # Drop it before the worker sees it.
+        self.assertEqual(self.after(20), [])
+        self.assertEqual(self.after(60), [])
+
+
 class VisitorInboxRoundTrip(VisitorHarness):
     """A contact opts in over encrypted DMs, receives a mention and leaves."""
 
@@ -1651,7 +1754,7 @@ class VisitorRoundTrip(VisitorHarness):
         (page,) = self.after(60)
         self.assertEqual(self.reads(page), features.visitor_pages(self.governor.config, welcome=True)[0])
 
-    def test_a_visitors_reply_waits_for_the_route_and_is_never_flooded(self):
+    def test_visitor_help_and_mesh_wait_for_a_route_and_are_never_flooded(self):
         from mesh_edge import features
         from mesh_edge.visitors import RETRY_SECONDS, WAIT_SECONDS
         native = self.native

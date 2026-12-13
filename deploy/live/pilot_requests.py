@@ -1,15 +1,14 @@
 """One expiring reply opportunity per authenticated inbound command on a live stream.
 
-Two kinds of message may be answered with more than one reply: the TOUR command, and the
-first message of a handset the worker has not welcomed yet. For those the station adds up
-to four follow-up opportunities, each for one reply, so one message is answered with five
-transmissions at most. Any newer message from the same person withdraws the ones that are
-still open.
+TOUR and a first welcome can get up to four follow-ups. An authenticated DM PING
+can get one fixed flood reply when a directed route is unavailable or a sent reply
+goes unacknowledged. A newer message from that key withdraws these opportunities.
 """
 
 import hashlib
 import re
 import time
+from dataclasses import dataclass
 from typing import NamedTuple
 
 
@@ -19,6 +18,8 @@ from typing import NamedTuple
 GRANT_SECONDS = 90
 REPATH_REPLY = "Route check. Send PING."
 REPATH_SECONDS = 600
+PING_FALLBACK_REPLY = "Pong."
+PING_FALLBACK_SECONDS = 600
 # How many more replies one message may get, and for how long. The worker sends them one
 # at a time, each after the last was acknowledged, and the station admits one only while
 # the repeater has transmit time to spare (FOLLOW_UP_SHARE in directed_reply.py), so a
@@ -38,6 +39,10 @@ def valid_request(request_id):
 def follow_up_id(request_id, n):
     """The request id of the n-th follow-up reply to a message. It names no other message."""
     return hashlib.sha256(f"{request_id}:follow-up:{n}".encode("ascii")).hexdigest()
+
+
+def ping_fallback_id(request_id):
+    return hashlib.sha256(f"{request_id}:ping-fallback".encode("ascii")).hexdigest()
 
 
 def reverse_path(observation):
@@ -93,6 +98,14 @@ class Grant(NamedTuple):
     repath: bool = False
 
 
+@dataclass
+class Ping:
+    source: str
+    fallback: str
+    ack: int | None = None
+    ready: float = 0
+
+
 class RequestGrants:
     """All mutating calls run on the openHop daemon loop. No payload is retained."""
 
@@ -100,8 +113,9 @@ class RequestGrants:
         self.entries = {}
         self.follow_ups = set()
         self.repath_until = 0
+        self.ping = None
 
-    def offer(self, request_id, observation=None, *, repath=False, recent_path=()):
+    def offer(self, request_id, observation=None, *, repath=False, recent_path=(), ping=False):
         if not valid_request(request_id):
             return False
         now = time.monotonic()
@@ -109,13 +123,50 @@ class RequestGrants:
         self.follow_ups.intersection_update(self.entries)
         if request_id in self.entries or len(self.entries) >= 128:
             return False
+        self.drop_ping()
         if repath and now < self.repath_until:
             return False
         route = ReturnPath(observation, now)
         if recent_path and not route.path:
             route.path, route.until = recent_path, 0
         self.entries[request_id] = Grant(now + GRANT_SECONDS, False, route, repath)
+        if ping and not repath:
+            self.ping = Ping(request_id, ping_fallback_id(request_id))
         return True
+
+    def drop_ping(self):
+        if self.ping:
+            self.entries.pop(self.ping.fallback, None)
+            self.ping = None
+
+    def acknowledge_ping(self, tag):
+        if self.ping and self.ping.ack == tag:
+            self.drop_ping()
+
+    def is_ping(self, request_id):
+        return self.ping is not None and self.ping.source == request_id
+
+    def is_ping_fallback(self, request_id):
+        return self.ping is not None and self.ping.fallback == request_id
+
+    def offer_ping_fallback(self, request_id, *, timeout_ms=None):
+        """Only after a missing route or a confirmed handoff. Retain the original expiry."""
+        if not self.is_ping(request_id) or len(self.entries) >= 128:
+            return
+        source = self.entries.get(request_id)
+        now = time.monotonic()
+        if source is None or source.deadline <= now or self.ping.fallback in self.entries:
+            return
+        if timeout_ms is None:
+            if source.claimed or source.route.path:
+                return
+            self.ping.ready = now
+        else:
+            if not source.claimed or self.ping.ack is None:
+                return
+            # Same ACK window as mesh_edge.live_help.ack_wait, from actual handoff.
+            self.ping.ready = now + min(120, max(20, timeout_ms / 1000))
+        self.entries[self.ping.fallback] = source._replace(claimed=False)
 
     def is_repath(self, request_id):
         entry = self.entries.get(request_id)
@@ -146,7 +197,7 @@ class RequestGrants:
         accepted = self if accepted_by is None else accepted_by
         entry = accepted.entries.get(request_id) if valid_request(request_id) else None
         now = time.monotonic()
-        if entry is None or entry.repath or entry.deadline <= now:
+        if entry is None or entry.repath or entry.deadline <= now or accepted.is_ping_fallback(request_id):
             return 0
         added = 0
         for n in range(1, count + 1):
@@ -175,6 +226,8 @@ class RequestGrants:
         if entry is None:
             return None
         now = time.monotonic()
+        if self.is_ping_fallback(request_id) and now < self.ping.ready:
+            return None
         if entry.claimed or entry.deadline <= now or (entry.repath and now < self.repath_until):
             return None
         return entry.deadline
@@ -184,6 +237,13 @@ class RequestGrants:
         if deadline is not None:
             if self.entries[request_id].repath:
                 self.repath_until = time.monotonic() + REPATH_SECONDS
+            if self.is_ping(request_id):
+                # A route arrived after the initial refusal. Try it before any flood.
+                self.entries.pop(self.ping.fallback, None)
+                self.ping.ack = None
+            elif self.is_ping_fallback(request_id):
+                original = self.ping.source
+                self.entries[original] = self.entries[original]._replace(claimed=True)
             self.entries[request_id].route.until = 0
             self.entries[request_id] = self.entries[request_id]._replace(claimed=True)
         return deadline
@@ -205,5 +265,8 @@ class RequestGrants:
             return False
         if entry.repath:
             self.repath_until = 0
+        if self.is_ping_fallback(request_id) and self.ping.ack is None:
+            original = self.ping.source
+            self.entries[original] = self.entries[original]._replace(claimed=False)
         self.entries[request_id] = entry._replace(claimed=False)
         return True

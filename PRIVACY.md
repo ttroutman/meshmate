@@ -78,7 +78,9 @@ If the saved route says zero hops, MeshMate can reuse the repeaters that carried
 
 The route is available in memory for 60 seconds after an ordinary relayed DM. Only the operator’s approved handset can request up to ten minutes with a relayed [`REPATH` request](LINKTEST.md#repair-a-route). Directed messages do not extend that window. A newer flood replaces the route. A direct zero-hop flood, `LEAVE` or a disconnect clears it for future requests.
 
-`REPATH` sends one fixed encrypted reply using flood routing. More listeners may see its timing, addresses and route than with a directed reply. Its text contains no inbox items or chat history. The radio can save the route it learns from an acknowledgment separately from MeshMate’s temporary relay list.
+A DM `PING` can trigger one encrypted **“Pong.”** by flood if a route is missing or a directed reply goes unacknowledged. The operator’s `REPATH` has its own fixed encrypted reply. Floods can expose the packet’s timing, short addresses and relay path to more listeners. Neither flood contains measurements, inbox items or chat history. A returning `PATH` packet can update the route in G3’s companion contact table, which has no fixed expiry.
+
+Each attempt uses the normal reply records. The station also stores the time of its most recent automatic flood reservation to enforce one per ten minutes across all radios, even after a restart. That single timestamp contains no sender identifier and stays until the next reservation replaces it.
 
 If you're using the community service, MeshMate treats you as a visitor even after you register. It stores a keyed hash of your public key alongside reply timing, type, a request fingerprint, airtime and delivery state. This record omits the DM text. The station can match a known key to the hash using a secret in the same database. That lets the operator link replies to your radio.
 

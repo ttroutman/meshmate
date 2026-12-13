@@ -174,6 +174,10 @@ class VisitorIngress:
         person = self.people.get(key)
         return person["grants"] if person else None
 
+    def acknowledge_ping(self, tag):
+        for person in self.people.values():
+            person["grants"].acknowledge_ping(tag)
+
     def recent_path(self, key):
         """Read only the matching visitor's original grant. Never refresh it."""
         person = self.people.get(key) if self.listed(key) else None
@@ -224,6 +228,8 @@ class VisitorIngress:
             return
         text = event.text
         person = self.people.get(sender)
+        if person:
+            person["grants"].drop_ping()
         observation = None
         if capture and capture[0] is sub and capture[1] == digest and isinstance(capture[2], dict):
             observation = dict(capture[2])
@@ -268,7 +274,8 @@ class VisitorIngress:
             grants = person["grants"]
             # Anything new from a person withdraws what was left of their welcome.
             grants.drop_follow_ups()
-            if not grants.offer(digest, observation, recent_path=recent_path):
+            if not grants.offer(digest, observation, recent_path=recent_path,
+                                ping=physical and fields.get("text") == "LLM PING"):
                 return
             self.recent[digest] = (now + 60, grants)
             if physical and not capture[3] and command != "LEAVE" and grants.return_path(digest):

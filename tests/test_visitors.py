@@ -61,21 +61,23 @@ class VisitorTransport(RequestTransport):
         return self.visitors_negotiated == "open" or (
             self.visitors_negotiated == "named" and key in self.visitor_keys)
 
-    def quote(self, key, text, timestamp, *, request_id, visitor=False):
+    def quote(self, key, text, timestamp, *, request_id, visitor=False, ping_fallback=False):
         if not visitor:
             return super().quote(key, text, timestamp, request_id=request_id)
         self.asked.append((key, text, request_id))
         if self.refusals:
             return {"learned_directed": False, "refusal": self.refusals.pop(0)}
         self.tag += 1
-        return {"estimated_ms": 460, "local_tx_pct": 3.0, "learned_directed": True, "resources_ok": True,
+        return {"estimated_ms": 460, "local_tx_pct": 3.0, "learned_directed": not ping_fallback, "resources_ok": True,
+                "is_flood": ping_fallback, "ping_fallback": ping_fallback,
                 "queue_clear": True, "expected_ack": self.tag, "observed_at": self.clock(), **self.overrides}
 
-    def send_directed(self, key, text, timestamp, quote, *, request_id, visitor=False):
+    def send_directed(self, key, text, timestamp, quote, *, request_id, visitor=False, ping_fallback=False):
         if not visitor:
             return super().send_directed(key, text, timestamp, quote, request_id=request_id)
         self.sent.append((key, text, request_id, quote["expected_ack"]))
-        return {"sent": True, "expected_ack": quote["expected_ack"], "is_flood": False, **self.result}
+        return {"sent": True, "expected_ack": quote["expected_ack"], "is_flood": ping_fallback,
+                "ping_fallback": ping_fallback, **self.result}
 
 
 class Settings(unittest.TestCase):
@@ -398,6 +400,97 @@ class DeskCase(unittest.TestCase):
 
 
 class Desk(DeskCase):
+    def test_ping_fallback_uses_both_budgets_and_one_shared_cooldown(self):
+        self.assertEqual(self.say("LLM PING", follow_ups=2)[0], "IN_FLIGHT")
+        original = self.transport.sent[-1][2]
+        self.now += 19
+        self.assertIsNone(self.desk.step())
+        self.now += 1
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertEqual(self.transport.sent[-1][:3], (VISITOR, "Pong.", pilot_requests.ping_fallback_id(original)))
+        self.assertFalse(self.desk.runs)
+        self.assertEqual(self.desk.ledger.own(self.desk._ref(VISITOR), self.now), (2, 2))
+        self.assertEqual(self.desk.ledger.pool(self.now)[:3], (2, 2, 920))
+        self.now += 25
+        self.assertIsNone(self.desk.step())
+        self.assertFalse(self.desk.busy())
+        self.transport.refusals = [visitors.NO_ROUTE]
+        self.assertEqual(self.say("LLM PING", SECOND), (WAIT, None))
+        self.assertEqual(len(self.transport.sent), 2)
+        self.assertEqual(self.counts()["ping_floods"], 1)
+        self.assertNotIn(VISITOR, self.stored())
+
+    def test_missing_route_ping_has_only_the_fixed_reply_and_no_welcome(self):
+        self.transport.refusals = [visitors.NO_ROUTE]
+        self.assertEqual(self.say("LLM PING", follow_ups=2), ("IN_FLIGHT", "Pong."))
+        self.assertEqual(len(self.transport.sent), 1)
+        self.assertTrue(self.ack())
+        self.now += 30
+        self.assertIsNone(self.desk.step())
+        self.assertFalse(self.desk.busy())
+        self.assertEqual(self.desk.ledger.pool(self.now)[:3], (1, 1, 460))
+
+    def test_route_learned_during_missing_route_quote_still_goes_direct(self):
+        self.transport.refusals = [visitors.NO_ROUTE, "direct route available"]
+        self.assertEqual(self.say("LLM PING"), (WAIT, None))
+        self.now += visitors.RETRY_SECONDS
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertTrue(self.ack())
+        self.assertEqual(len(self.transport.sent), 1)
+        self.assertEqual(self.transport.sent[0][2], self.transport.asked[0][2])
+        self.assertNotIn("ping_floods", self.counts())
+
+    def test_slow_ping_quote_cannot_extend_the_deadline(self):
+        received = self.now
+        self.assertEqual(self.say("LLM PING")[0], "IN_FLIGHT")
+        self.now = received + WAIT_SECONDS - 0.25
+        original = self.transport.quote
+
+        def slow_quote(*args, **kwargs):
+            self.now += 0.5
+            return original(*args, **kwargs)
+
+        with patch.object(self.transport, "quote", side_effect=slow_quote):
+            self.assertEqual(self.desk.step(), "expired before reply")
+        self.assertEqual(len(self.transport.sent), 1)
+        self.assertTrue(visitors.ping_flood_allowed(self.db, self.now))
+
+    def test_ping_fallback_cancelled_even_by_late_ack_after_busy_quote(self):
+        self.assertEqual(self.say("LLM PING")[0], "IN_FLIGHT")
+        self.now += 22
+        self.transport.refusals = [BUSY]
+        self.assertEqual(self.desk.step(), WAIT)
+        self.assertFalse(self.ack())
+        self.now += visitors.RETRY_SECONDS
+        self.assertIsNone(self.desk.step())
+        self.assertEqual(len(self.transport.sent), 1)
+
+    def test_unconfirmed_handoff_and_newer_dm_do_not_trigger_floods(self):
+        self.transport.result = {"sent": False}
+        self.assertEqual(self.say("LLM PING")[0], "UNKNOWN_DELIVERY")
+        self.now += 30
+        self.assertIsNone(self.desk.step())
+        self.transport.result = {}
+        self.assertEqual(self.say("LLM PING")[0], "IN_FLIGHT")
+        self.assertEqual(self.say("HELP")[0], WAIT)
+        self.now += 23
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertTrue(self.ack())
+        self.assertFalse(self.desk.busy())
+        self.assertNotIn("ping_floods", self.counts())
+
+    def test_ping_fallback_obeys_per_person_limit_and_disconnect(self):
+        for _ in range(2):
+            self.answered("LLM PING")
+        self.assertEqual(self.say("LLM PING")[0], "IN_FLIGHT")
+        self.now += 21
+        self.assertEqual(self.desk.step(), "visitor limit")
+        self.assertEqual(self.say("LLM PING", SECOND)[0], "IN_FLIGHT")
+        self.desk.disconnected()
+        self.now += 21
+        self.assertIsNone(self.desk.step())
+        self.assertNotIn("ping_floods", self.counts())
+
     def test_a_visitors_ping_is_answered_from_that_message_and_nothing_names_them_on_disk(self):
         decision, reply = self.say("LLM PING")
         self.assertEqual(decision, "IN_FLIGHT")
@@ -672,8 +765,8 @@ class Desk(DeskCase):
         self.now += 60
         self.assertIsNone(self.desk.step())
         self.assertEqual(len(self.transport.sent), 2)
-        # An acknowledgement that does not come: nothing more is sent to a handset that may not hear.
-        self.welcome(key=SECOND)
+        # An unacknowledged HELP never triggers a retry or the rest of a welcome.
+        self.welcome("HELP", key=SECOND)
         self.now += 21
         self.assertIsNone(self.desk.step())
         self.assertEqual(self.desk.status()["welcomes_under_way"], 0)

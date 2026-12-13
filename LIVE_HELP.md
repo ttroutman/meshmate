@@ -56,7 +56,7 @@ Every inbox has room for 20 posts. When full, it skips additional posts until sp
 - `PATH` asks which route information reached the station.
 - `MESH` asks how much activity the station has heard locally.
 
-The station counts replies on a rolling basis. `REG` and `YES` each use one reply. Extra welcome pages count only against the shared pool. If you’re signing up, finish that exchange before trying other commands.
+The station counts replies on a rolling basis. `REG` and `YES` each use one reply. A `PING` can use two if G3 tries a directed reply and then [one encrypted fallback](LINKTEST.md#repair-a-route). Each transmission counts, even when a receipt gets lost. Extra welcome pages count only against the shared pool. If you’re signing up, finish that exchange before trying other commands.
 
 | G3-Console reply limits | Per visitor | All visitors combined |
 | --- | ---: | ---: |

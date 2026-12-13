@@ -273,6 +273,8 @@ class PilotSession:
             self.linktest_admitted(event, value)
         if decision == "IN_FLIGHT":
             self.last_linktest_request = request_digest(event["public_key"], event["request_id"])
+            # A directed PING may have an ACK deadline in the deferred slot.
+            self.retrying = self.responder.governor.deferred is not None
 
     def _resume(self):
         """Give a reply the radio refused a moment ago its next try."""
@@ -288,6 +290,11 @@ class PilotSession:
         if not job["linktest"]:
             self.last_decision = decision
             self._follow(job["event"], decision)
+            return
+        if job.get("ping_fallback"):
+            # An alternate route for one Pong, never another welcome or command.
+            self.last_linktest_decision = decision
+            self.last_linktest_request = job["request"]
             return
         try:
             self._linktest_decided(job["event"], job["reply"].text, decision)
@@ -471,6 +478,7 @@ class PilotSession:
                 # The person sent something new. Nothing more of a tour is sent, whether or
                 # not this message is still fresh enough to be answered.
                 follow.cancel("superseded by a newer request")
+                self.responder.governor.cancel_ping_fallback()
             with self.lock:
                 valid = self.connected and epoch == self.generation == generation
             if not valid or time.monotonic() - arrived > 5:

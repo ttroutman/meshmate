@@ -136,7 +136,8 @@ class BotIngress:
             return
         if event["via"] == "dm":
             repath = event["text"] == "LLM REPATH"
-            if not self.sub.offer_dm(self.sub.bot_dm_grants, event["request_id"], event["observation"], repath=repath):
+            if not self.sub.offer_dm(self.sub.bot_dm_grants, event["request_id"], event["observation"],
+                                     repath=repath, ping=event["text"] == "LLM PING"):
                 return
             # A directed PING has no incoming relay list. Tell the formatter
             # only whether a recent relay path is available for this reply.

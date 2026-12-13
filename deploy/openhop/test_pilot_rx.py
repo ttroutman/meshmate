@@ -932,6 +932,23 @@ class ReceiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(grants.return_path(request), best)
         self.assertEqual(self.sub.grants.return_path(page), best)
 
+    async def test_ping_fallback_belongs_to_one_received_dm_and_ends_on_a_new_one(self):
+        visitors = await self.visitors("open")
+        alice, bob = self.person(64, "Same"), self.person(65, "Same")
+        first = await self.receive(self.dm_from(alice, "PING"))
+        grants = visitors.grants_for(first["public_key"])
+        request = first["request_id"]
+        self.assertTrue(grants.is_ping(request))
+        other = await self.receive(self.dm_from(bob, "HELP PING"))
+        self.assertFalse(visitors.grants_for(other["public_key"]).is_ping(other["request_id"]))
+        self.assertTrue(grants.is_ping(request))
+        await self.receive(self.dm_from(alice, "LEAVE"))
+        self.assertFalse(grants.is_ping(request))
+        owner = await self.receive(self.dm("PING"))
+        self.assertTrue(self.sub.bot_dm_grants.is_ping(owner["request_id"]))
+        await self.receive(self.dm("HELP"))
+        self.assertFalse(self.sub.bot_dm_grants.is_ping(owner["request_id"]))
+
     async def test_visitor_copy_stays_with_the_original_grant(self):
         await self.visitors("open")
         person = self.person(64)

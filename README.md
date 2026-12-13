@@ -108,7 +108,9 @@ The 72-hour limit applies only to the inbox copy. The original post can remain o
 
 **No reply?** On a busy mesh, G3-Console can wait up to 75 seconds for a chance to transmit. Give it that time before sending another DM. A new message can replace a pending reply. Check that you picked G3-Console and advertised your radio.
 
-**Did replies stop after you moved?** In MeshCore, choose **Reset Path** for G3-Console, then send one `PING`. If G3 still thinks it can reach you directly, it can try the [repeaters that carried your message](LINKTEST.md#follow-your-route) in reverse order. A route can work better in one direction than the other.
+**Did replies stop after you moved?** In MeshCore, choose **Reset Path** for G3-Console, then send one `PING`. Wait up to 75 seconds for an incoming **Pong**. “Delivered” on your outgoing message only confirms that G3 heard you.
+
+G3 tries a directed reply first. If the route is missing or your radio’s acknowledgment doesn’t come back, G3 can [try one encrypted “Pong.” by flood](LINKTEST.md#repair-a-route). This can teach G3 a new route. All radios share one such attempt every ten minutes, so give your first `PING` time to work.
 
 If you’re using the **operator’s approved handset**, you can also [request a route check with `REPATH`](LINKTEST.md#repair-a-route). This option is reserved for the approved radio.
 

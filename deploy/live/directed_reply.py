@@ -1,4 +1,4 @@
-"""Single-use DM quotes, directed except for the approved handset's explicit REPATH."""
+"""Single-use DM quotes with narrow exceptions for REPATH and PING recovery."""
 
 import math
 import secrets
@@ -11,7 +11,7 @@ from openhop_core.protocol import PacketBuilder, PathUtils
 from openhop_core.protocol.constants import PAYLOAD_TYPE_TXT_MSG, ROUTE_TYPE_DIRECT
 from openhop_core.companion.timing import calc_direct_timeout_ms_for_hops, calc_flood_timeout_ms
 
-from .web.pilot_requests import REPATH_REPLY, valid_request
+from .web.pilot_requests import PING_FALLBACK_REPLY, PING_FALLBACK_SECONDS, REPATH_REPLY, valid_request
 
 
 # Count all local transmissions in the last minute, including the proposed reply.
@@ -129,6 +129,7 @@ class DirectedReplies:
 
     def __init__(self):
         self.quote = None
+        self.ping_flood_until = 0
 
     async def process(self, daemon, bridge, body, sender, peer, *, request_bound=True):
         try:
@@ -184,6 +185,8 @@ class DirectedReplies:
             if op == "quote":
                 # Look only. The opportunity is spent below, on a usable quote, so
                 # a radio that was busy for a moment can be asked again.
+                if grants.is_ping_fallback(request_id) and time.monotonic() < grants.ping.ready:
+                    raise Refused("PING ACK pending")
                 request_deadline = grants.available(request_id)
                 if request_deadline is None:
                     raise Refused("authenticated command consumed or expired")
@@ -205,24 +208,38 @@ class DirectedReplies:
         # Only the station can grant an encrypted route check. The request body
         # cannot select flood routing, a different message or a different peer.
         repath = request_bound and grants.is_repath(request_id)
-        if repath and (not linktest or text != REPATH_REPLY or grants.is_follow_up(request_id)
-                       or not getattr(daemon.repeater_handler, "repath_single_attempt", False)):
+        ping = (visitor or linktest) and grants.is_ping(request_id)
+        fallback = request_bound and grants.is_ping_fallback(request_id)
+        flood = repath or fallback
+        if flood and (grants.is_follow_up(request_id)
+                      or not getattr(daemon.repeater_handler, "repath_single_attempt", False)):
             raise Refused("invalid route check")
+        if repath and (not linktest or text != REPATH_REPLY):
+            raise Refused("invalid route check")
+        if fallback and (not (visitor or linktest) or text != PING_FALLBACK_REPLY
+                         or time.monotonic() < self.ping_flood_until):
+            raise Refused("PING fallback unavailable")
         # A new visitor may reach us through relays before openHop has learned
         # a return route. Only the station's grant can supply that missing path.
-        relays = grants.return_path(request_id) if request_bound and not repath else ()
-        allow_unknown = repath or (visitor and bool(relays))
+        relays = grants.return_path(request_id) if request_bound and not flood else ()
+        allow_unknown = flood or ping or (visitor and bool(relays))
         proxy, n, path = contact_route(bridge, peer, allow_unknown=allow_unknown)
+        if ping and n in (-1, 255) and not relays:
+            if op == "quote":
+                grants.offer_ping_fallback(request_id)
+            raise Refused("unknown route")
+        if fallback and grants.ping.ack is None and (n not in (-1, 255) or grants.return_path(request_id)):
+            raise Refused("direct route available")
         pkt, ack = PacketBuilder.create_text_message(
             contact=proxy, local_identity=bridge._identity, message=text, attempt=0,
-            message_type="flood" if repath else "direct", out_path=[] if repath else None,
+            message_type="flood" if flood else "direct", out_path=[] if flood else None,
             txt_type=0, timestamp=stamp,
         )
         # A moving handset can still have a zero-hop contact after leaving range.
         # Keep that contact for revalidation. Only the quoted wire uses the return
         # path from this request, never a route supplied by the worker.
         reply_n, reply_path = n, path
-        if repath:
+        if flood:
             # Resolve the companion's configured region before quoting the wire.
             bridge._apply_flood_scope(pkt)
             reply_n, reply_path = 0, b""
@@ -232,7 +249,7 @@ class DirectedReplies:
             pkt.set_path(reply_path, reply_n)
         bridge._apply_path_hash_mode(pkt)
         wire = pkt.write_to()
-        route_ok = pkt.is_route_flood() if repath else pkt.get_route_type() == ROUTE_TYPE_DIRECT
+        route_ok = pkt.is_route_flood() if flood else pkt.get_route_type() == ROUTE_TYPE_DIRECT
         if (not route_ok or pkt.get_payload_type() != PAYLOAD_TYPE_TXT_MSG
                 or getattr(pkt, "_dest_pubkey", None) != peer
                 or bytes(pkt.payload[:2]) != peer[:1] + sender[:1] or bytes(pkt.path) != reply_path
@@ -265,14 +282,16 @@ class DirectedReplies:
         elif pct > quote.local_tx_pct:
             raise reopen("local airtime changed")
         hops = pkt.get_path_hash_count()
-        timeout = calc_flood_timeout_ms(cost) if repath else calc_direct_timeout_ms_for_hops(cost, hops)
+        timeout = calc_flood_timeout_ms(cost) if flood else calc_direct_timeout_ms_for_hops(cost, hops)
         data = dict(sent=False, quote_token=quote.token, expected_ack=ack,
-                    estimated_ms=cost, encoded_bytes=len(wire), is_flood=repath,
+                    estimated_ms=cost, encoded_bytes=len(wire), is_flood=flood,
                     recipient_public_key=peer.hex(), sender_public_key=sender.hex(),
                     route_hops=hops, timeout_ms=timeout,
                     queue_clear=True, local_tx_pct=pct, observed_at=time.time())
         if repath:
             data["repath"] = True
+        if fallback:
+            data["ping_fallback"] = True
         if op == "quote":
             return data
 
@@ -286,6 +305,8 @@ class DirectedReplies:
                     or (request_bound and opportunities() is not grants)
                     or (request_bound and not grants.claimed(request_id))
                     or (repath and not grants.is_repath(request_id))
+                    or (fallback and (not grants.is_ping_fallback(request_id)
+                                      or time.monotonic() < self.ping_flood_until))
                     or not active_bridge(daemon, bridge, sender, name)):
                 return False
             try:
@@ -299,12 +320,18 @@ class DirectedReplies:
             except (Refused, AttributeError, ValueError):
                 return False
             if ok:
+                if fallback:
+                    # Reserve across all keys before the single physical attempt.
+                    self.ping_flood_until = time.monotonic() + PING_FALLBACK_SECONDS
+                elif ping and grants.is_ping(request_id):
+                    # A fast ACK may arrive while the injector is still awaiting TX.
+                    grants.ping.ack = ack
                 admitted.append(True)
             return ok
 
         bridge._track_pending_ack(ack)
         try:
-            guard = {"repath_guard": admit} if repath else {"directed_guard": admit}
+            guard = {"repath_guard": admit} if flood else {"directed_guard": admit}
             sent = await bridge._packet_injector(pkt, wait_for_ack=False, **guard)
         except Exception:
             bridge.stats.record_tx_error()
@@ -315,6 +342,8 @@ class DirectedReplies:
                 raise reopen("declined before transmit")
             bridge.stats.record_tx_error()
             raise Refused("handoff unconfirmed")
-        bridge.stats.record_tx(is_flood=repath)
+        if ping and admitted:
+            grants.offer_ping_fallback(request_id, timeout_ms=timeout)
+        bridge.stats.record_tx(is_flood=flood)
         data["sent"] = True
         return data

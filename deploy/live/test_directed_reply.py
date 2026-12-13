@@ -22,7 +22,7 @@ from openhop_core.protocol.constants import (
 
 from repeater.companion.bridge import RepeaterCompanionBridge
 from repeater.directed_reply import DirectedReplies
-from repeater.web.pilot_requests import REPATH_REPLY, RequestGrants
+from repeater.web.pilot_requests import REPATH_REPLY, RequestGrants, ping_fallback_id
 from repeater.engine import RepeaterHandler
 from repeater.identity_manager import IdentityManager
 from repeater.packet_router import PacketRouter
@@ -200,6 +200,94 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(grants.claimed(args["request_id"]))
         self.assertFalse(grants.offer("a6"*32, repath=True))
         self.assertEqual(len(self.radio.wires), 1)
+
+    def ping_request(self, observation=None):
+        request_id, grants = "e1" * 32, RequestGrants()
+        self.assertTrue(grants.offer(request_id, observation, ping=True))
+        self.enterContext(patch("repeater.web.pilot_events.request_grants", return_value=grants))
+        self.engine.tx_delay_factor = 0
+        direct = dict(request_bound=True, linktest=True, request_id=request_id, text="Pong, relayed.")
+        fallback = dict(direct, request_id=ping_fallback_id(request_id), text="Pong.", timestamp=1900000030)
+        return grants, direct, fallback
+
+    async def test_ping_fallback_requires_real_unknown_route_and_yields_to_new_path(self):
+        grants, direct, fallback = self.ping_request()
+        self.set_route(255, b"")
+        self.assertNotIn("quote_token", await self.request("quote", **fallback))
+        self.assertEqual((await self.request("quote", **direct))["reason"], "unknown route")
+        self.assertEqual(grants.available(direct["request_id"]), grants.available(fallback["request_id"]))
+        self.assertNotIn("quote_token", await self.request("quote", **dict(fallback, text="Inbox")))
+        self.set_route(1, b"A")
+        self.assertEqual((await self.request("quote", **fallback))["reason"], "direct route available")
+        quote = await self.request("quote", **direct)
+        self.assertFalse(quote["is_flood"])
+        self.assertNotIn("quote_token", await self.request("quote", **fallback))
+        self.assertFalse(self.radio.wires)
+
+    async def test_visitor_ping_fallback_spends_one_opportunity_and_shares_operator_cooldown(self):
+        (a, b), table, _ = self.visitors(64, 128)
+        grants, direct, fallback = self.ping_request()
+        self.set_route(-1, b"")
+        self.assertEqual((await self.request("quote", **direct))["reason"], "unknown route")
+        rid = "cb" * 32
+        self.assertTrue(table[a.hex()].offer(rid, ping=True))
+        self.bridge.contacts.update(Contact(public_key=a, out_path_len=-1))
+        args = dict(request_id=ping_fallback_id(rid), text="Pong.")
+        self.assertEqual((await self.visitor_request("quote", a, request_id=rid))["reason"], "unknown route")
+        self.assertNotIn("quote_token", await self.visitor_request("quote", b, **args))
+        q = await self.visitor_request("quote", a, **args)
+        self.assertTrue(q["is_flood"] and q["ping_fallback"])
+        self.assertNotIn("repath", q)
+        self.assertIsNone(table[a.hex()].available(rid))
+        result = await self.visitor_request("send", a, **args, quote_token=q["quote_token"])
+        self.assertTrue(result["sent"] and result["ping_fallback"], result)
+        self.assertNotIn("quote_token", await self.visitor_request("quote", a, **args))
+        self.assertEqual((await self.request("quote", **fallback))["reason"], "PING fallback unavailable")
+        self.assertGreater(self.worker.ping_flood_until - time.monotonic(), 590)
+        self.assertEqual(len(self.radio.wires), 1)
+
+    async def test_approved_ping_uses_available_relays_and_late_ack_cancels_fallback_at_handoff(self):
+        grants, direct, fallback = self.ping_request(dict(route="relayed", hops=2, path_hashes=["12", "34"]))
+        self.set_route(-1, b"")
+        q = await self.request("quote", **direct)
+        self.assertEqual((q["is_flood"], q["route_hops"]), (False, 2))
+        self.assertTrue((await self.request("send", **direct, quote_token=q["quote_token"]))["sent"])
+        await self.settled()
+        self.assertEqual((await self.request("quote", **fallback))["reason"], "PING ACK pending")
+        schedule = self.engine.schedule_retransmit
+
+        async def late_ack(*pos, **kwargs):
+            grants.acknowledge_ping(q["expected_ack"])
+            return await schedule(*pos, **kwargs)
+
+        with patch("repeater.web.pilot_requests.time") as clock, patch("repeater.directed_reply.time", clock):
+            clock.monotonic.return_value = grants.ping.ready
+            clock.time.side_effect = time.time
+            quote = await self.request("quote", **fallback)
+            self.assertTrue(quote["is_flood"] and quote["ping_fallback"])
+            with patch.object(self.engine, "schedule_retransmit", late_ack):
+                result = await self.request("send", **fallback, quote_token=quote["quote_token"])
+        self.assertTrue(result.get("untransmitted"), result)
+        self.assertEqual(self.worker.ping_flood_until, 0)
+        self.assertEqual(len(self.radio.wires), 1)
+
+    async def test_uncertain_direct_handoff_never_authorizes_ping_fallback(self):
+        grants, direct, fallback = self.ping_request()
+        self.radio.reply = None
+        q = await self.request("quote", **direct)
+        result = await self.request("send", **direct, quote_token=q["quote_token"])
+        self.assertFalse(result["sent"])
+        self.assertNotIn(fallback["request_id"], grants.entries)
+        self.assertEqual(len(self.radio.wires), 1)
+
+    async def test_new_dm_revokes_even_a_quoted_ping_fallback(self):
+        grants, direct, fallback = self.ping_request()
+        self.set_route(-1, b"")
+        self.assertEqual((await self.request("quote", **direct))["reason"], "unknown route")
+        q = await self.request("quote", **fallback)
+        self.assertTrue(grants.offer("ef" * 32))
+        self.assertFalse((await self.request("send", **fallback, quote_token=q["quote_token"]))["sent"])
+        self.assertFalse(self.radio.wires)
 
     async def test_repath_router_rejects_channel_packets_even_with_permissive_guard(self):
         from repeater.web.bot_events import BOT_KEY

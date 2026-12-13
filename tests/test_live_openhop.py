@@ -661,6 +661,32 @@ class PilotClientTests(unittest.TestCase):
             self.assertEqual([call.args[0] for call in post.call_args_list],
                              [common | dict(operation="quote"), common | dict(operation="send", quote_token="abc")])
 
+    def test_ping_fallback_is_fixed_private_and_has_no_http_routing_flag(self):
+        self.connect_repath()
+        for key, role in ((PEER, "linktest"), ("ab" * 32, "visitor")):
+            scope = dict(request_id=PACKET, ping_fallback=True, **{role: True})
+            args = (key, "Pong.", 12)
+            native = self.quote_fields() | dict(recipient_public_key=key, is_flood=True, ping_fallback=True)
+            with patch.object(self.client, "_post", side_effect=[native, native | dict(sent=True)]) as post:
+                for bad in (dict(repath=True), dict(ping_fallback=1), {role: False}):
+                    with self.assertRaises(ValueError):
+                        self.client.quote(*args, **(scope | bad))
+                with self.assertRaises(ValueError):
+                    self.client.quote(key, "Pong. More text", 12, **scope)
+                post.assert_not_called()
+                quote = self.client.quote(*args, **scope)
+                result = self.client.send_directed(*args, quote, **scope)
+                self.assertEqual(result, dict(sent=True, expected_ack=123, is_flood=True, ping_fallback=True))
+                for call in post.call_args_list:
+                    self.assertFalse({"is_flood", "repath", "ping_fallback"} & call.args[0].keys())
+            for flags in (dict(is_flood=False), dict(repath=True), dict(ping_fallback=False)):
+                with patch.object(self.client, "_post", side_effect=[native | flags, native, native | flags | dict(sent=True)]):
+                    with self.assertRaises(ValueError):
+                        self.client.quote(*args, **scope)
+                    quote = self.client.quote(*args, **scope)
+                    with self.assertRaises(ValueError):
+                        self.client.send_directed(*args, quote, **scope)
+
     def test_native_routing_flags_must_match_both_quote_and_handoff(self):
         self.connect_repath()
         args = (PEER, "Route check. Send PING.", 12)

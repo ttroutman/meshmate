@@ -17,15 +17,14 @@ registration by DM and saving public mentions. No visitor reply uses the model.
 What bounds it, all in code:
 
 - The approved handset comes first. A visitor's reply is offered to the radio only while
-  the approved handset is waiting for nothing (mesh_edge/pilot.py), and the two never share
-  a limit: a visitor's reply is counted in its own tables and never against the station's
-  reply limits for the approved handset.
+  the approved handset is waiting for nothing (mesh_edge/pilot.py). Each has its own
+  reply limits. Automatic PING floods share a single ten-minute cooldown.
 - The limits (VISITOR_LIMITS in mesh_edge/config.py): per visitor in ten minutes and a day,
   all visitors together in ten minutes and a day, people answered for the first time in an
   hour and a day, welcomes started in an hour and a day. Over a limit there is no reply.
 - The station leaves at least a quarter of the repeater's transmit allowance unused for an
-  initial reply and half for follow-ups (deploy/live/directed_reply.py). Replies stay directed.
-  With a zero-hop contact, a relayed flood can supply its own return path.
+  initial reply and half for follow-ups (deploy/live/directed_reply.py). A relayed DM
+  can supply its own return path. Only a PING can get one fixed fallback flood.
 - One reply waits per visitor, and one is in flight per visitor. A reply that cannot go out
   yet is tried again for WAIT_SECONDS and then dropped.
 - The stop switch, re-arming and a disconnect end everything that waits. `visitors pause`
@@ -65,7 +64,10 @@ from .chat import CONTROLS
 from .commands import is_privacy_command
 from .community_wywo import CommunityWYWO, pairing_text
 from .linkiq import correlate
-from .live_help import ACK_WINDOW, BUSY, STRAINED, ack_wait, fresh, quote_reason, send_reason
+from .live_help import (
+    ACK_WINDOW, BUSY, PING_FALLBACK_REPLY, STRAINED, ack_wait, fresh, mark_ping_flood,
+    ping_fallback_id, ping_flood_allowed, quote_reason, send_reason,
+)
 from .storage import immediate
 from .tour import GAP_SECONDS, TOUR_SECONDS, follow_up_id
 from .wywo import pack, printable
@@ -276,6 +278,7 @@ class VisitorDesk:
         self.db, self.clock = governor.db, governor.clock
         self.linktest, self.context, self.mesh_summary, self.reference = linktest, context, mesh_summary, reference
         self.jobs = OrderedDict()       # visitor key -> the one reply waiting for them
+        self.pings = {}                # confirmed directed handoffs eligible for one fallback
         self.runs = OrderedDict()       # visitor key -> their welcome under way
         if visitor_wywo is None:
             visitor_wywo = self.config.visitor_wywo
@@ -497,6 +500,7 @@ class VisitorDesk:
         if not shadow:
             # Anything new from a person takes the place of what waited for them and ends
             # their welcome. The station has withdrawn the welcome's opportunities already.
+            self.pings.pop(key, None)
             if self.jobs.pop(key, None) is not None:
                 self._count("refused:superseded by a newer message")
             self._end_run(key)
@@ -568,6 +572,7 @@ class VisitorDesk:
             ledger.see(ref, now)
         self.jobs[key] = dict(key=key, ref=ref, request_id=event["request_id"], received_at=event["received_at"],
                               text=text, kind="reply", pages=pages, anonymous=False, wywo=reply,
+                              ping=command == "LLM PING" and not personal and event.get("verified") is True,
                               due=max(now, event["received_at"] + GRACE_SECONDS),
                               generation=self.governor.tx_generation)
         self.last = "QUEUED"
@@ -590,6 +595,7 @@ class VisitorDesk:
             self.revoke_wywo(key)
         with self.shadow.db:
             self.shadow.forget(ref)
+        self.pings.pop(key, None)
         if self.jobs.pop(key, None) is not None:
             self._count("refused:superseded by a newer message")
         self._end_run(key)
@@ -760,7 +766,7 @@ class VisitorDesk:
     # ------------------------------------------------------------------ handing over
 
     def busy(self):
-        return bool(self.jobs or self.runs)
+        return bool(self.jobs or self.runs or self.pings)
 
     def step(self):
         """Hand over at most one reply that is due. Called while the approved handset waits for nothing."""
@@ -785,6 +791,22 @@ class VisitorDesk:
                 self.jobs.pop(key, None)
             self.last = decision
             return decision
+        # Give fresh requests priority. Receipts and newer requests have
+        # already cancelled their own pending fallbacks.
+        for key, ping in list(self.pings.items()):
+            if now < ping["due"]:
+                continue
+            if self.ledger.state(ping["token"]) != "UNKNOWN_DELIVERY":
+                self.pings.pop(key)
+                continue
+            self._end_run(key)
+            decision = self._attempt(ping, now)
+            if decision == WAIT:
+                ping["due"] = now + RETRY_SECONDS
+            else:
+                self.pings.pop(key)
+            self.last = decision
+            return decision
         for key in list(self.runs):
             decision = self._advance(key, self.runs[key], now)
             if decision is not None:
@@ -803,6 +825,12 @@ class VisitorDesk:
             return self._refused("WYWO reply expired")
         decision, token = self._send(job["key"], None if job["anonymous"] else job["ref"], job["request_id"],
                                      job["text"], job["kind"], now, job)
+        if (decision == WAIT and job.get("ping") and job.get("cause") == NO_ROUTE
+                and ping_flood_allowed(self.db, now)):
+            # Keep the original job if the radio is busy. A PATH may arrive
+            # while it waits, in which case the next quote can go direct.
+            now = self.clock()
+            return self._attempt(self._ping_job(job, now), now)
         if decision == "IN_FLIGHT":
             if reply and (reply.consent or reply.held_id is not None):
                 self.receipts[token] = (job["key"], reply)
@@ -814,6 +842,13 @@ class VisitorDesk:
                                              generation=job["generation"])
                 self._count("welcomes")
         return decision
+
+    @staticmethod
+    def _ping_job(job, due):
+        return dict(key=job["key"], ref=job["ref"], request_id=ping_fallback_id(job["request_id"]),
+                    received_at=job["received_at"], generation=job["generation"], due=due,
+                    text=PING_FALLBACK_REPLY, kind="reply", pages=[], anonymous=False, ping=False,
+                    ping_fallback=True, cause=None)
 
     def _send(self, key, ref, request_id, text, kind, now, holder):
         """One reply through the limits, the station's quote and the ledger. Returns (decision, token)."""
@@ -832,14 +867,27 @@ class VisitorDesk:
         reason = self.ledger.refusal(ref, kind, now, config, request=request, approved_ms=approved, carried=carried)
         if reason:
             return self._refused(reason), None
+        fallback = holder.get("ping_fallback") is True
+        scope = dict(request_id=request_id, visitor=True)
+        if fallback:
+            if not ping_flood_allowed(db, now):
+                return self._refused("PING flood limit"), None
+            scope["ping_fallback"] = True
         timestamp = int(now)
         try:
-            quote = transport.quote(key, text, timestamp, request_id=request_id, visitor=True)
+            quote = transport.quote(key, text, timestamp, **scope)
         except (http.client.HTTPException, OSError, ValueError, RuntimeError):
             return self._refused("quote unavailable"), None
         now = self.clock()
-        reason = quote_reason(quote, config, now)
-        if reason in (BUSY, AIRTIME, STRAINED, NO_ROUTE, AMBIGUOUS):
+        if fallback:
+            if self.paused or holder["generation"] != governor.tx_generation:
+                return self._refused("kill switch"), None
+            if not fresh(holder["received_at"], now, WAIT_SECONDS):
+                return self._refused("expired before reply"), None
+        reason = quote_reason(quote, config, now, ping_fallback=fallback)
+        if fallback and reason == "direct route available" and "token" not in holder:
+            return WAIT, None
+        if reason in (BUSY, AIRTIME, STRAINED, NO_ROUTE, AMBIGUOUS) or (fallback and reason == "PING ACK pending"):
             # The station issued no quote and left the request open. Each of these passes:
             # a busy radio, a full transmit minute, a board under load, a route not learned yet,
             # and the same line due to two people in the same second.
@@ -862,6 +910,11 @@ class VisitorDesk:
                        SELECT 1 FROM live_help_receipts r JOIN delivery_transactions t USING(token)
                        WHERE r.ack_tag=? AND t.state='IN_FLIGHT'""", (tag, tag)).fetchone():
                 reason = "ambiguous ACK tag"
+            if not reason and fallback:
+                if not ping_flood_allowed(db, now):
+                    reason = "PING flood limit"
+                else:
+                    mark_ping_flood(db, now)
             if not reason:
                 self.ledger.record(token, ref, request, now, "IN_FLIGHT", cost, tag, kind)
         if reason:
@@ -870,12 +923,20 @@ class VisitorDesk:
         # The record and its airtime are on disk before the handoff. An uncertain handoff
         # keeps them and is never repeated.
         try:
-            result = transport.send_directed(key, text, timestamp, quote, request_id=request_id, visitor=True)
+            result = transport.send_directed(key, text, timestamp, quote, **scope)
         except (http.client.HTTPException, OSError, ValueError, RuntimeError):
             result = None
-        if (isinstance(result, dict) and result.get("sent") is True and result.get("is_flood") is False
+        if (isinstance(result, dict) and result.get("sent") is True and result.get("is_flood") is fallback
                 and result.get("repath", False) is False
+                and result.get("ping_fallback", False) is fallback
                 and result.get("expected_ack") == tag):
+            if fallback:
+                self._count("ping_floods")
+            elif holder.get("ping") and token in self.waits:
+                due = self.clock() + self.waits[token]
+                self.waits[token] = due - now
+                if due <= holder["received_at"] + WAIT_SECONDS and ping_flood_allowed(db, self.clock()):
+                    self.pings[key] = dict(self._ping_job(holder, due), token=token, tag=tag)
             self._count("welcome_messages" if kind == "welcome" else "answered")
             return "IN_FLIGHT", token
         self.waits.pop(token, None)
@@ -883,6 +944,8 @@ class VisitorDesk:
             # The station vouches that nothing reached the radio and has reopened the request.
             with db:
                 db.execute("DELETE FROM visitor_replies WHERE token=? AND state='IN_FLIGHT'", (token,))
+            if fallback:
+                return self._refused(send_reason(result)), None
             holder["cause"] = send_reason(result)
             return WAIT, None
         with db:
@@ -903,6 +966,9 @@ class VisitorDesk:
 
     def _sweep(self, now):
         """End the welcomes that can send nothing more: out of time, or stopped or re-armed since they began."""
+        for key, ping in list(self.pings.items()):
+            if ping["generation"] != self.governor.tx_generation or not fresh(ping["received_at"], now, WAIT_SECONDS):
+                self.pings.pop(key)
         for key in list(self.runs):
             run = self.runs[key]
             if run["generation"] != self.governor.tx_generation or not run["started"] <= now <= run["deadline"]:
@@ -952,6 +1018,10 @@ class VisitorDesk:
         """Settle the visitor reply this acknowledgement belongs to. True when there was one in time."""
         if type(tag) is not int or not 0 <= tag <= 0xFFFFFFFF:
             return False
+        # Even a late ACK can cancel a fallback while it waits for airtime.
+        for key, ping in list(self.pings.items()):
+            if ping["tag"] == tag:
+                self.pings.pop(key)
         now = self.clock()
         with immediate(self.db):
             row = self.db.execute("SELECT token,created FROM visitor_replies WHERE ack_tag=? AND state='IN_FLIGHT'",
@@ -1007,6 +1077,7 @@ class VisitorDesk:
         with immediate(self.db):
             self.db.execute("UPDATE visitor_replies SET state='UNKNOWN_DELIVERY' WHERE state='IN_FLIGHT'")
         self.waits.clear()
+        self.pings.clear()
         self.receipts.clear()
         if self.community is not None:
             self.community.pending.clear()
@@ -1022,6 +1093,7 @@ class VisitorDesk:
                 self.db.execute("DELETE FROM settings WHERE key='visitors_paused'")
         self.paused = bool(paused)
         if self.paused:
+            self.pings.clear()
             if self.community is not None:
                 self.community.pending.clear()
                 self.community.invite = None

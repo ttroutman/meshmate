@@ -20,6 +20,30 @@ BUSY = "queue busy or unsupported radio mode"
 # station for a quote (OpenHopPilot.quote in mesh_edge/live_openhop.py). Such a moment passes,
 # so the reply waits for it like it waits for a busy radio.
 STRAINED = "board under load"
+PING_FALLBACK_REPLY = "Pong."
+PING_FLOOD_SECONDS = 600
+
+
+def ping_fallback_id(request_id):
+    """The same single-use opportunity as on the radio, separate from the directed send."""
+    return hashlib.sha256(f"{request_id}:ping-fallback".encode("ascii")).hexdigest()
+
+
+def ping_flood_allowed(db, now):
+    """One shared cooldown, including after a worker restart. A backwards clock keeps it closed."""
+    row = db.execute("SELECT value FROM settings WHERE key='last_ping_flood'").fetchone()
+    if row is None:
+        return True
+    try:
+        last = float(row[0])
+    except (ValueError, TypeError):
+        return False
+    return math.isfinite(last) and now - last >= PING_FLOOD_SECONDS
+
+
+def mark_ping_flood(db, now):
+    """Write only a timestamp in the same transaction as the transmission debit."""
+    db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('last_ping_flood',?)", (str(now),))
 
 
 def binding(config, companion_key):
@@ -90,13 +114,16 @@ def valid_tag(value):
     return type(value) is int and 0 <= value <= 0xFFFFFFFF
 
 
-def quote_reason(quote, config, now, *, repath=False):
+def quote_reason(quote, config, now, *, repath=False, ping_fallback=False):
     if isinstance(quote, dict) and "refusal" in quote:
         # Keep aggregate suppression reasons bounded and free of untrusted text.
         refusal = quote["refusal"]
         known = (
             "unknown contact",
             "unknown route",
+            "PING ACK pending",
+            "direct route available",
+            "PING fallback unavailable",
             "inconsistent contact route",
             "single radio required",
             "radio unavailable",
@@ -112,9 +139,11 @@ def quote_reason(quote, config, now, *, repath=False):
             "packet or ACK ambiguity",
         )
         return refusal if refusal in known else "transport declined quote"
-    directed = not repath
-    if (not isinstance(quote, dict) or quote.get("learned_directed") is not directed
-            or quote.get("is_flood", False) is not repath or quote.get("repath", False) is not repath):
+    flood = repath or ping_fallback
+    if (not isinstance(quote, dict) or (repath and ping_fallback)
+            or quote.get("learned_directed") is not (not flood)
+            or quote.get("is_flood", False) is not flood or quote.get("repath", False) is not repath
+            or quote.get("ping_fallback", False) is not ping_fallback):
         return "unknown outbound route"
     reason = load_reason(quote, config, now)
     if reason:
@@ -203,6 +232,7 @@ class LiveHelp:
     def acknowledge(self, tag):
         if not valid_tag(tag):
             return False
+        self.governor.cancel_ping_fallback(tag=tag)
         db, now = self.governor.db, self.governor.clock()
         with immediate(db):
             row = db.execute(

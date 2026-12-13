@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from mesh_edge.commands import Commands
 from mesh_edge.config import Config
 from mesh_edge.governor import Governor
-from mesh_edge.live_help import LiveHelp
+from mesh_edge.live_help import LiveHelp, ping_fallback_id, ping_flood_allowed
 from mesh_edge.live_openhop import BOT_REPLY, DIRECTED, OpenHopPilot
 from mesh_edge.pilot import PilotSession
 from mesh_edge.storage import connect
@@ -86,6 +86,137 @@ class LinkTestEgress(unittest.TestCase):
         self.now += seconds
         self.tick += seconds
         self.transport._last_event = self.tick
+
+    def ping(self, *, refusal=None, timeout_ms=5000, verb="LLM PING"):
+        self.cfg.dm_cooldown_seconds = 0
+        event = self.transport._event(self.raw("dm", verb))
+        fallback = ping_fallback_id(event["request_id"])
+
+        def post(body, endpoint=DIRECTED):
+            self.assertEqual(endpoint, DIRECTED)
+            self.assertNotIn("ping_fallback", body)
+            reply = self.post(body, endpoint)
+            if body["request_id"] == fallback:
+                self.assertEqual(body["text"], "Pong.")
+                return reply | {"is_flood": True, "ping_fallback": True}
+            self.assertEqual(body["request_id"], event["request_id"])
+            if refusal:
+                return {"sent": False, "reason": refusal}
+            return reply | {"timeout_ms": timeout_ms}
+
+        self.transport._post = post
+        return event
+
+    def test_private_ping_without_a_route_uses_just_the_short_flood(self):
+        event = self.ping(refusal="unknown route")
+        event["follow_ups"] = 2
+        live = LiveHelp(self.g, self.transport, STATION)
+        session = PilotSession(self.transport, live, linktest_live=lambda e: "Pong. SNR -4 dB.")
+        session.connected, session.generation = True, 1
+        session.events.put((1, self.tick, event))
+        session.drain()
+        self.advance(1)
+        session.drain()
+        self.assertEqual(session.status()["last_linktest_decision"], "IN_FLIGHT")
+        self.assertEqual([(b["operation"], b["text"]) for _, b in self.calls], [
+            ("quote", "Pong. SNR -4 dB."), ("quote", "Pong."), ("send", "Pong.")])
+        self.assertIsNone(live.follow.run)
+        self.assertTrue(live.acknowledge(self.now))
+        self.assertEqual(session.status()["last_linktest_decision"], "ACKNOWLEDGED")
+        self.assertEqual(self.g.reply_budget()["used"], 1)
+        self.assertEqual(self.send(event), "duplicate request")
+        self.boot()
+        self.assertFalse(ping_flood_allowed(self.db, self.now + 599))
+        self.assertTrue(ping_flood_allowed(self.db, self.now + 600))
+
+    def test_private_ping_gets_its_whole_ack_timeout_after_radio_handoff(self):
+        event = self.ping(timeout_ms=31_000)
+        admitted = Mock()
+        live = LiveHelp(self.g, self.transport, STATION)
+        session = PilotSession(self.transport, live, linktest_live=lambda e: "Pong. SNR -4 dB.",
+                               linktest_admitted=admitted)
+        session.connected, session.generation = True, 1
+        self.before_result = lambda b: self.advance(2) if b["operation"] == "send" else None
+        session.events.put((1, self.tick, event))
+        session.drain()
+        self.advance(1)
+        session.drain()
+        self.before_result = None
+        self.advance(30)
+        self.g.prune()
+        session.drain()
+        self.assertEqual(session.status()["last_linktest_decision"], "IN_FLIGHT")
+        self.assertEqual(len(self.calls), 2)
+        self.advance(1)
+        session.drain()
+        self.assertEqual([b["text"] for _, b in self.calls if b["operation"] == "send"],
+                         ["Pong. SNR -4 dB.", "Pong."])
+        admitted.assert_called_once_with(event, "Pong. SNR -4 dB.")
+        self.assertTrue(live.acknowledge(self.now))
+        self.assertEqual(session.status()["last_linktest_decision"], "ACKNOWLEDGED")
+        self.advance(60)
+        session.drain()
+        self.assertEqual(len(self.calls), 4)
+        rows = self.db.execute("SELECT state,estimated_ms FROM delivery_transactions ORDER BY created")
+        self.assertEqual([tuple(row) for row in rows], [("UNKNOWN_DELIVERY", 315.5), ("ACKNOWLEDGED", 315.5)])
+
+    def test_matching_ack_even_after_timeout_cancels_a_queued_ping_flood(self):
+        for delay in (3, 21):
+            event = self.ping()
+            self.assertEqual(self.send(event, "Pong."), "IN_FLIGHT")
+            tag = self.now
+            self.advance(delay)
+            self.g.prune()
+            self.assertEqual(LiveHelp(self.g, self.transport, STATION).acknowledge(tag), delay == 3)
+            self.advance(20)
+            self.assertIsNone(self.g.resume())
+        self.assertEqual(len(self.calls), 4)
+        self.assertTrue(ping_flood_allowed(self.db, self.now))
+
+    def test_ping_fallback_obeys_budget_disconnect_and_change_of_generation(self):
+        self.cfg.global_per_day = 1
+        self.assertEqual(self.send(self.ping(), "Pong."), "IN_FLIGHT")
+        self.advance(21)
+        self.assertEqual(self.g.resume()[1], "response quota")
+        self.assertEqual(len(self.calls), 2)
+        self.cfg.global_per_day = 10
+        self.assertEqual(self.send(self.ping(refusal="unknown route"), "Pong."), "DEFERRED")
+        self.g.kill()
+        self.g.arm_help(STATION)
+        self.assertEqual(self.g.resume()[1], "kill switch")
+        self.assertEqual(self.send(self.ping(refusal="unknown route"), "Pong."), "DEFERRED")
+        self.transport._session = object()
+        self.assertEqual(self.g.resume()[1], "disconnected before reply")
+        self.assertEqual(len(self.calls), 4)
+        self.assertTrue(ping_flood_allowed(self.db, self.now))
+
+    def test_no_ping_rescue_after_other_commands_or_an_uncertain_handoff(self):
+        self.assertEqual(self.send(self.ping(verb="LLM PATH", refusal="unknown route")), "unknown route")
+        self.assertEqual(self.send(self.ping(refusal="unknown contact")), "unknown contact")
+        self.assertIsNone(self.g.deferred)
+        self.transport.send_directed = Mock(side_effect=TimeoutError())
+        self.assertEqual(self.send(self.ping(), "Pong."), "UNKNOWN_DELIVERY")
+        self.advance(21)
+        self.assertIsNone(self.g.resume())
+        self.assertTrue(ping_flood_allowed(self.db, self.now))
+
+    def test_even_a_silent_new_dm_cancels_ping_recovery(self):
+        event = self.ping()
+        live = LiveHelp(self.g, self.transport, STATION)
+        session = PilotSession(self.transport, live, linktest_live=lambda e: "Pong." if e is event else None)
+        session.connected, session.generation = True, 1
+        session.events.put((1, self.tick, event))
+        session.drain()
+        self.advance(1)
+        session.drain()
+        self.assertIsNotNone(self.g.deferred)
+        self.advance(1)
+        session.events.put((1, self.tick, self.transport._event(self.raw("dm", "LLM PATH"))))
+        session.drain()
+        self.advance(20)
+        session.drain()
+        self.assertIsNone(self.g.deferred)
+        self.assertEqual(len(self.calls), 2)
 
     def test_verified_public_request_quotes_exact_address_no_keys_or_ack_history(self):
         event = self.transport._event(self.raw())
