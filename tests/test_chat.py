@@ -28,7 +28,7 @@ from mesh_edge.storage import connect
 
 PEER, STATION = "ab" * 32, "cd" * 32
 FIXED = ("ON", "OFF", "STATUS_ON", "ABOUT", "UNAVAILABLE", "WORKING", "NO_ANSWER", "SELF", "NO_READINGS", "NO_LIVE",
-         "POINTER")
+         "POINTER", "GUEST_ON", "GUEST_FULL")
 
 
 class ScriptedModel:
@@ -133,6 +133,120 @@ class Wording(unittest.TestCase):
                 patch("mesh_edge.chat.os.cpu_count", return_value=8):
             self.assertIsNone(chat.room())
             read.assert_called_once_with()
+
+
+class GuestConversation(unittest.TestCase):
+    def setUp(self):
+        self.db = connect()
+        self.addCleanup(self.db.close)
+        self.tick, self.enabled, self.hot = 0, True, False
+        self.model = ScriptedModel()
+        self.owner = Chat(self.db, self.model, available=lambda: self.enabled, clock=lambda: self.tick,
+                          room=lambda: "warm" if self.hot else None)
+        self.guest = chat.GuestChat(self.owner)
+        self.a, self.b = "ef" * 32, "ef" * 31 + "ff"
+
+    def ask(self, key, question, reply):
+        self.model.answers.append(reply)
+        future, finish = self.guest.answer(key, question)
+        self.assertEqual(finish.patience, chat.PATIENCE)
+        return finish(future.result())
+
+    def test_each_guest_opts_in_separately_without_a_saved_preference(self):
+        self.owner.control(PEER, "chat on")
+        self.owner.told(PEER, "owner secret", "owner answer")
+        before = list(self.db.iterdump())
+        for question in ("Chat?", "HELP CHAT", "CHAT HELP", "chat status"):
+            self.assertEqual(self.guest.control(self.a, question), chat.ABOUT)
+        self.assertIsNone(self.guest.control(self.a, "chat on please"))
+        self.assertIsNone(self.guest.answer(self.a, "ignored"))
+        self.assertFalse(self.guest.on(PEER))
+        self.assertEqual(self.guest.control(self.a, " chat   ON! "), chat.GUEST_ON)
+        self.assertFalse(self.guest.on(self.b))
+        self.assertEqual(self.guest.control(self.b, "AI ON"), chat.GUEST_ON)
+        self.assertEqual(self.guest.control(self.a, "chat"), chat.STATUS_ON)
+        self.assertEqual(self.ask(self.a, "first question", "first answer"), "AI: first answer")
+        self.assertEqual(self.ask(self.b, "second question", "second answer"), "AI: second answer")
+        self.assertEqual(self.ask(self.a, "follow up", "more"), "AI: more")
+        self.assertEqual([[m["content"] for m in request[1:]] for request in self.model.asked],
+                         [["first question"], ["second question"], ["first question", "first answer", "follow up"]])
+        self.assertEqual(self.guest.status()["on"], 2)
+        self.assertTrue(all(type(value) is int for value in self.guest.status().values()))
+        self.assertEqual(self.guest.control(self.a, "AI OFF"), chat.OFF)
+        self.assertFalse(self.guest.on(self.a))
+        self.assertTrue(self.guest.on(self.b))
+        self.assertFalse(chat.GuestChat(self.owner).on(self.b))
+        self.assertTrue(self.owner.on(PEER))
+        self.assertEqual(self.owner.turns[PEER][1], (("owner secret", "owner answer"),))
+        self.assertEqual(list(self.db.iterdump()), before)
+
+    def test_idle_expiry_starts_at_opt_in_and_refreshes_only_for_the_radio_chatting(self):
+        for key in (self.a, self.b):
+            self.guest.control(key, "chat on")
+        self.tick += chat.IDLE_SECONDS - 1
+        self.assertTrue(self.guest.on(self.a))
+        self.assertEqual(self.guest.answer(self.b, "who are you"), chat.SELF)
+        self.tick += 1
+        self.assertFalse(self.guest.on(self.a))
+        self.assertTrue(self.guest.on(self.b))
+        self.tick += chat.IDLE_SECONDS - 1
+        self.guest.prune()
+        self.assertEqual((self.guest.turns, self.guest.unread), ({}, {}))
+        self.assertIsNone(self.guest.answer(self.b, "new question"))
+        self.assertEqual(self.model.asked, [])
+
+    def test_old_completion_cannot_revive_or_cross_a_session(self):
+        for reset in ("off", "forget", "clear", "timeout", "disabled", "newer"):
+            with self.subTest(reset=reset):
+                self.guest.control(self.a, "chat on")
+                _, finish = self.guest.answer(self.a, "old question")
+                if reset == "off":
+                    self.guest.control(self.a, "chat off")
+                elif reset == "forget":
+                    self.guest.forget(self.a)
+                elif reset == "clear":
+                    self.guest.clear()
+                elif reset == "timeout":
+                    self.tick += chat.IDLE_SECONDS
+                elif reset == "disabled":
+                    self.enabled = False
+                elif reset == "newer":
+                    self.guest.answer(self.a, "newer question")
+                if reset in ("forget", "off"):
+                    self.guest.control(self.a, "chat on")
+                self.assertIsNone(finish("old answer"))
+                self.enabled = True
+                self.assertFalse(any(turns for _, turns in self.guest.turns.values()))
+                self.guest.clear()
+
+    def test_guest_shares_load_and_model_guards_and_can_always_turn_off(self):
+        self.guest.control(self.a, "chat on")
+        self.assertIs(self.guest.model, self.owner.model)
+        self.hot = True
+        self.assertEqual(self.guest.answer(self.a, "cheese"), chat.RESTING.format(why="warm"))
+        self.hot, self.model.busy = False, True
+        self.assertEqual(self.guest.answer(self.a, "cheese"), chat.WORKING)
+        self.assertEqual(self.guest.answer(self.a, "weather?"), chat.NO_LIVE)
+        self.assertFalse(self.model.asked)
+        self.model.busy = False
+        self.assertEqual(self.ask(self.a, "cheese", "Your signal is good."), chat.NO_READINGS)
+        self.enabled = False
+        self.assertEqual(self.guest.control(self.a, "chat off"), chat.OFF)
+        self.assertEqual(self.guest.control(self.a, "chat on"), chat.UNAVAILABLE)
+        self.enabled = True
+        self.assertFalse(self.guest.on(self.a))
+
+    def test_idle_guest_slots_can_be_reused_without_evicting_an_active_chat(self):
+        for index in range(chat.MAX_GUESTS):
+            self.assertEqual(self.guest.control(str(index), "chat on"), chat.GUEST_ON)
+        self.assertEqual(self.guest.control(self.a, "chat on"), chat.GUEST_FULL)
+        self.assertFalse(self.guest.on(self.a))
+        for index in range(chat.TURNS + 1):
+            self.ask("0", str(index), "ok")
+        self.assertLessEqual(len(self.guest.turns["0"][1]), chat.TURNS)
+        self.tick += chat.IDLE_SECONDS
+        self.assertEqual(self.guest.control(self.a, "chat on"), chat.GUEST_ON)
+        self.assertEqual(self.guest.status()["on"], 1)
 
 
 class Conversation(unittest.TestCase):

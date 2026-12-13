@@ -108,6 +108,28 @@ class Wording(unittest.TestCase):
         self.assertEqual(features.tour_pages(station, limit_phrase(station), True)[1:],
                          features.tour_pages(station, limit_phrase(station))[1:])
 
+    def test_guest_chat_help_fits_with_or_without_wywo(self):
+        for stage, wywo, ai in itertools.product(("named", "open"), (True, False), (True, False)):
+            with self.subTest(stage=stage, wywo=wywo, ai=ai):
+                cfg = config(visitors=stage, visitor_keys=(OTHER,) if stage == "named" else (),
+                             visitor_review="test fixture" if stage == "open" else "",
+                             visitor_wywo=wywo, ai=ai, pilot_companion_name="R" * 32,
+                             visitor_limits={"per_10m": 12, "all_per_10m": 20, "per_day": 20})
+                pages = features.visitor_pages(cfg, welcome=True)
+                self.assertEqual(len(pages), 2)
+                self.assertIn("12 replies per 10 min", pages[-1])
+                self.assertEqual("REG" in pages[-1], wywo)
+                for line in (features.visitor_help(cfg), features.visitor_overview(cfg), pages[0],
+                             features.visitor_pointer(cfg), features.visitor_alive(cfg)):
+                    self.assertLessEqual(len(line.encode()), 120)
+                    self.assertEqual("CHAT ON" in line, ai)
+                if ai:
+                    kind, text = features.visitor_describe("How do I turn on chat?", cfg)
+                    self.assertEqual(kind, "fact")
+                    self.assertIn("CHAT ON", text)
+                    self.assertIn("CHAT OFF", text)
+                    self.assertNotIn("approval", text)
+
     def test_help_ping_is_the_link_test_bots_own_help_line(self):
         self.assertEqual(features.HELP_PING, prompt.DM_HELP)
 

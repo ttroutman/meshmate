@@ -194,6 +194,7 @@ class Platform:
             if config.visitors != "off" and self.visitor_linktest is not None and self.linktest is not None:
                 # Station facts only: no key is given, so nothing kept about a person is read.
                 extra["visitors"] = {"linktest": self.visitor_linktest,
+                                     "chat": self.chat if config.visitors in ("open", "named") else None,
                                      "context": lambda ts: self.linktest.context(ts),
                                      "reference": lambda: self.config.snr_reference}
             return create_session(config, self.governor, station_channels=self.base.channels,
@@ -333,6 +334,8 @@ class Platform:
         ) = self.governor.config = config
         self.model.enabled = config.ai and config.mode != "OFF"
         if not self.model.enabled:
+            if self.pilot and self.pilot.visitors:
+                self.pilot.visitors.stop_chats()
             self.model.guard.paused = True
             self.finding_id = self.interpretation = None
             if self.analysis:

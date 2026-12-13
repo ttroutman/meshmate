@@ -6,6 +6,7 @@ import os
 import tempfile
 import time
 import unittest
+from concurrent.futures import Future
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -14,7 +15,7 @@ from deploy.live import pilot_requests
 from deploy.live.check_command_policy import validate_config
 from deploy.live.check_runtime import ready
 from deploy.openhop import visitor_events
-from mesh_edge import features, visitors
+from mesh_edge import chat, features, visitors
 from mesh_edge import live_openhop as client
 from mesh_edge.commands import Commands
 from mesh_edge.config import VISITOR_LIMITS, VISITOR_STAGES, Config
@@ -400,6 +401,139 @@ class DeskCase(unittest.TestCase):
                            for table in tables}, default=str)
 
 
+class GuestChatDesk(DeskCase):
+    def settings(self, **changes):
+        return config(ai=True, visitor_limits={"per_10m": 12, "all_per_10m": 20, "per_day": 20}, **changes)
+
+    def setUp(self):
+        super().setUp()
+        self.model = MagicMock()
+        self.enabled = True
+        self.approved = chat.Chat(self.db, self.model, available=lambda: self.enabled, room=lambda: None,
+                                  clock=self.clock, stamp=self.clock)
+        self.desk = self.new_desk(chat=self.approved)
+
+    def test_opt_in_is_local_to_one_guest_without_registration_or_welcome(self):
+        self.assertIn("off", self.answered("HELP CHAT"))
+        self.assertIn("CHAT ON", self.answered(question="CHAT"))
+        self.assertEqual(self.answered(question="CHAT ON", follow_ups=2), chat.GUEST_ON)
+        self.assertFalse(self.desk.runs)
+        self.assertEqual(self.answered(question="chat status"), chat.STATUS_ON)
+        self.assertIn("CHAT ON", self.answered(key=SECOND, question="CHAT"))
+        self.assertIn("approval", self.answered("LINK ON"))
+        self.assertIn("approval", self.answered("LLM HEALTH"))
+        self.assertEqual(self.answered(question="tell me a story", key=SECOND), features.visitor_pointer(self.cfg))
+        self.assertFalse(self.approved.on(VISITOR))
+        self.model.submit.assert_not_called()
+        self.assertEqual(self.db.execute("SELECT count(*) FROM registrations").fetchone()[0], 0)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM chat_optin").fetchone()[0], 0)
+
+    def test_waiting_does_not_block_others_and_radio_retry_reuses_the_model_answer(self):
+        self.answered(question="chat on")
+        future = self.model.submit.return_value = Future()
+        self.assertEqual(self.say(question="Imagine a purple horse", follow_ups=2), (None, None))
+        self.assertIn("PING", self.answered("HELP", key=SECOND))
+        self.assertEqual(self.desk.status()["waiting"], 1)
+        future.set_result("It dances on the moon.")
+        self.transport.refusals = [BUSY]
+        self.assertEqual(self.desk.step(), WAIT)
+        self.now += visitors.RETRY_SECONDS
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertEqual(self.transport.sent[-1][:2], (VISITOR, "AI: It dances on the moon."))
+        self.assertTrue(self.ack())
+        self.assertFalse(self.desk.runs)
+        self.model.submit.assert_called_once()
+        for secret in (VISITOR, "purple horse", "dances on the moon"):
+            self.assertNotIn(secret, self.stored())
+            self.assertNotIn(secret, json.dumps(self.desk.status()))
+
+    def test_privacy_and_station_commands_bypass_the_model(self):
+        self.answered(question="chat on")
+        for question in ("any messages for me?", "WYWO PAIR 123456abcdef", "abcdef345678", "WYWO UNPAIR",
+                         "what can you do?", "can you hear me?"):
+            self.assertFalse(self.answered(question=question).startswith("AI:"), question)
+        self.model.submit.assert_not_called()
+        self.assertEqual(self.answered(question="AI OFF"), chat.OFF)
+        self.assertIn("off", self.answered(question="chat"))
+
+    def test_stop_while_answering_prevents_delivery_and_history_even_at_a_limit(self):
+        self.answered(question="chat on")
+        pending = self.model.submit.return_value = Future()
+        pending.set_running_or_notify_cancel()
+        self.assertEqual(self.say(question="Tell me a tiny space story"), (None, None))
+        self.set_limits(per_10m=1)
+        self.assertEqual(self.say(question="chat off"), ("visitor limit", None))
+        pending.set_result("too late")
+        self.now += 3
+        self.assertIsNone(self.desk.step())
+        self.assertEqual(len(self.transport.sent), 1)
+        self.assertFalse(self.desk.chat.turns)
+
+    def test_disable_pause_disconnect_and_leave_end_guest_chat(self):
+        for action in ("off", "pause", "disconnect", "leave", "forget", "expire"):
+            with self.subTest(action=action):
+                self.answered(question="CHAT ON")
+                pending = self.model.submit.return_value = Future()
+                self.assertEqual(self.say(question="what about Mars?"), (None, None))
+                if action == "off":
+                    self.enabled = False
+                    self.desk.step()
+                    self.enabled = True
+                elif action == "pause":
+                    self.desk.pause(True)
+                    self.desk.pause(False)
+                elif action == "disconnect":
+                    self.desk.disconnected()
+                elif action == "leave":
+                    self.answered("LEAVE")
+                elif action == "forget":
+                    self.desk.forget(VISITOR)
+                else:
+                    self.now += 601
+                    self.desk.step()
+                self.assertTrue(pending.cancelled())
+                self.assertFalse(self.desk.chat.turns)
+                self.assertFalse(self.desk.busy())
+                self.now += 700
+
+    def test_queued_and_disallowed_guests_never_start_inference(self):
+        shadow = self.message(None, question="CHAT ON", shadow=True)
+        self.assertEqual(self.desk.offer(shadow), "SHADOW")
+        self.assertFalse(self.desk.chat.turns)
+        self.answered(question="CHAT ON")
+        self.set_limits(per_10m=1)
+        self.assertEqual(self.say(question="tell me a story"), ("visitor limit", None))
+        self.set_limits(per_10m=6)
+        self.assertEqual(self.desk.offer(self.message(None, question="tell me a story")), "QUEUED")
+        self.transport.visitors_negotiated = "shadow"
+        self.now += 3
+        self.assertEqual(self.desk.step(), "disconnected before reply")
+        self.model.submit.assert_not_called()
+
+    def test_no_model_prompt_on_chat_replay_or_expired_opt_in(self):
+        begin = self.message(None, question="chat on")
+        self.assertEqual(self.desk.offer(begin), "QUEUED")
+        self.desk.stale(self.message(None, question="chat off"))
+        self.assertFalse(self.desk.chat.turns)
+        self.assertFalse(self.desk.jobs)
+        self.assertEqual(self.desk.offer(begin), "duplicate request")
+        self.answered(question="chat on")
+        self.now += 601
+        self.assertEqual(self.answered(question="tell me a joke"), features.visitor_pointer(self.cfg))
+        self.model.submit.assert_not_called()
+
+    def test_inference_timeout_and_last_permitted_reply(self):
+        self.set_limits(per_10m=2)
+        self.answered(question="CHAT ON")
+        future = self.model.submit.return_value = Future()
+        self.assertEqual(self.say(question="knock knock"), (None, None))
+        self.now += 13
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertTrue(future.cancelled())
+        self.assertIn(chat.NO_ANSWER, self.transport.sent[-1][1])
+        self.assertIn("limit reached", self.transport.sent[-1][1])
+
+
 class Desk(DeskCase):
     def test_g3_last_reply_gives_the_rolling_wait_without_an_extra_packet(self):
         self.set_limits(per_10m=12, all_per_10m=20, per_day=20, all_per_day=120)
@@ -663,7 +797,8 @@ class Desk(DeskCase):
             *((command, approval) for command in (
                 "REG", "?", "M", "YES", "PAUSE", "RESUME", "CLEAR", "LINK", "LINK ON", "LINK OFF", "LINK HIST",
                 "LINK PATH", "LINK ADVICE", "WYWO TEST", "WYWO ALL", "WYWO ADD #austin", "WYWO CHANNELS",
-                "HELP LINK", "HELP WYWO", "HELP CHAT", "LLM MULTI", "LLM HEALTH", "LLM TRACE")),
+                "HELP LINK", "HELP WYWO", "LLM MULTI", "LLM HEALTH", "LLM TRACE")),
+            ("HELP CHAT", chat.UNAVAILABLE),
         )
         before = self.stored_tables()
         for number, (command, expected) in enumerate(cases):
@@ -703,9 +838,7 @@ class Desk(DeskCase):
         self.assertEqual(self.say(question="tell me another"), ("no_reply", None))
         self.now += 601
         self.assertEqual(self.say(question="and another")[1], features.visitor_pointer(self.cfg))
-        # The desk has no model to ask: nothing it is built from can reach one.
-        self.assertFalse(hasattr(self.desk, "model"))
-        self.assertFalse(hasattr(self.desk, "chat"))
+        self.assertIsNone(self.desk.chat)
 
     def test_a_first_reply_points_to_help_once(self):
         self.assertTrue(self.answered("LLM PING").endswith(prompt.DM_HINT))
@@ -1719,6 +1852,17 @@ class Service(unittest.TestCase):
         if platform.linktest_model is not None:
             self.addCleanup(platform.linktest_model.close)
         return platform
+
+    def test_open_chat_uses_the_shared_model_without_approved_history(self):
+        platform = self.platform(ai=True)
+        guest = platform.pilot.visitors.chat
+        self.assertIs(guest.model, platform.chat.model)
+        self.assertIsNot(guest.turns, platform.chat.turns)
+        guest.control(VISITOR, "CHAT ON")
+        platform.admin("configure", {"ai": False})
+        platform.admin("configure", {"ai": True})
+        self.assertFalse(guest.on(VISITOR))
+        self.assertIsNone(self.platform(ai=True, visitors="shadow", visitor_review="").pilot.visitors.chat)
 
     def test_a_kept_decision_to_arm_at_boot_outlives_this_option_and_ends_when_a_stage_is_commissioned(self):
         import hashlib

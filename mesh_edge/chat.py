@@ -1,19 +1,19 @@
-"""Free-form chat with the on-board model: one approved person, a private DM, their own choice.
+"""Free-form chat with the on-board model, enabled separately by each radio over DM.
 
 Everywhere else in this project the model writes nothing a person reads. Here it does, so
 each of these is held in code:
 
-- Only a verified DM from the commissioned handset can reach it, and only after that person
-  sent CHAT ON. CHAT OFF ends it, and so does LEAVE.
+- Only verified DMs from an eligible radio can reach it, and only after that radio sent
+  CHAT ON. CHAT OFF ends it, and so does LEAVE.
 - Every answer starts with "AI: " and goes back to that person alone, as one reply of at
-  most 150 bytes. The governor hands it over, under the same limits as any other reply.
+  most 150 bytes. The normal reply limits for that radio still apply.
 - A measured answer still comes first for a message that names what it asks the station
   about (meshdiag_prompt.pointed). The model is never asked about itself, for the time, or
   for the weather, the news, a score or a price: those get a fixed line. An answer that
   claims a reading of the person's own signal is replaced by one.
-- Nothing is written to disk except that chat is on. The conversation stays in memory, so
+- This module saves only the approved handset's opt-in. Conversations stay in memory, so
   that each message is read in the light of the ones before it: up to eight exchanges, as
-  many as fit the request. It is dropped after ten quiet minutes.
+  many as fit the request. Ten quiet minutes also end a guest's opt-in.
 - The conversation is what the person was sent, not only what the model wrote. A plain
   message that code answered with a line that is the same for everyone (what the station
   offers, what a word means, the clock, "I have no internet") is kept with its answer, so
@@ -55,6 +55,7 @@ HISTORY_TOKENS = 240
 # reading. Without it, four lines in a row would be 7 s and more before the answer starts.
 UNREAD_TOKENS = 130
 IDLE_SECONDS = 600      # a conversation is forgotten after this long without a message
+MAX_GUESTS = 64         # same bound as the station's visitor table
 # Free memory the board must have. It is the level the link-test model's guard accepts once
 # it is running (mesh_edge/inference.py). Measured on the Station G3 on 2026-12-10: an answer
 # takes 1 to 3 s on the two cores reserved for the model and leaves free memory unchanged.
@@ -66,6 +67,9 @@ MAX_TEMP_C = 60
 
 ON = ("AI chat is on. A small on-board model answers your plain messages, one at a time. "
       "It can be wrong. CHAT OFF ends it.")
+GUEST_ON = ("AI chat is on. Send a plain DM. The local AI can be wrong. CHAT OFF ends it, "
+            "or it ends after 10 idle minutes.")
+GUEST_FULL = "All AI chats are busy. Try CHAT ON again in a few minutes."
 OFF = "AI chat is off. CHAT ON turns it back on."
 STATUS_ON = "AI chat is on. Plain messages get an answer marked AI:. It can be wrong. CHAT OFF ends it."
 ABOUT = ("AI chat is off. CHAT ON: a small on-board model answers your plain messages, marked AI:. "
@@ -85,7 +89,8 @@ NO_READINGS = LABEL + "I can't see your signal or route. Send ping or path for t
 POINTER = ("Not sure what you asked. CHAT ON lets a small on-board AI answer plain messages. "
            "Or send ping, path, health or HELP.")
 CONTROLS = {"chat on": "on", "ai on": "on", "chat off": "off", "ai off": "off",
-            "chat": "status", "chat help": "status", "chat status": "status"}
+            "chat": "status", "chat help": "status", "chat status": "status",
+            "help chat": "status", "help ai": "status"}
 
 # It has no way to know these, and with the instruction below it answers as if it had.
 NO_LIVE = LABEL + "I have no internet, so I can't know the weather, news, scores or prices. Ask me something else."
@@ -102,6 +107,12 @@ SYSTEM = ("You are a friendly AI chatting by text message over a slow radio link
           "earlier reply. Play along with jokes, games and stories. Every reply is short: one or two plain "
           "sentences, 25 words at most. No lists, no markdown, no emoji. You have no internet and cannot look "
           "anything up. If you do not know, say so.")
+
+
+def control_action(question):
+    """Recognize the same exact controls for approved and guest DMs."""
+    if isinstance(question, str):
+        return CONTROLS.get(" ".join(question.casefold().split()).strip(" .!?"))
 
 
 def _number(value):
@@ -270,48 +281,19 @@ class ChatModel:
         self.pool.shutdown(wait=False, cancel_futures=True)
 
 
-class Chat:
-    """Who has chat on, what was just said, and whether the board has room for an answer.
+class _Conversation:
+    """The session thread owns chat history. Only the model call runs elsewhere."""
 
-    Every method runs on the session thread, which owns the database. Only the model call
-    itself runs elsewhere.
-    """
-
-    def __init__(self, db, model, *, available=lambda: True, clock=time.monotonic, stamp=time.time, room=room):
-        self.db, self.model, self.available, self.clock, self.stamp, self.room = db, model, available, clock, stamp, room
+    def __init__(self, model, available, clock, stamp, room):
+        self.model, self.available, self.clock, self.stamp, self.room = model, available, clock, stamp, room
         self.system = SYSTEM
-        self.turns = {}     # public key -> (when last used, the exchanges kept)
-        self.unread = {}    # public key -> how many of the newest exchanges the model has not been shown
+        self.turns = {}     # radio -> (when last used, the exchanges kept)
+        self.unread = {}    # radio -> how many of the newest exchanges the model has not been shown
         self.refused = self.answered = self.replaced = 0
-        with db:
-            db.execute("CREATE TABLE IF NOT EXISTS chat_optin(public_key TEXT PRIMARY KEY, since REAL NOT NULL)")
-
-    def on(self, key):
-        return bool(self.available() and self.db.execute(
-            "SELECT 1 FROM chat_optin WHERE public_key=?", (key,)).fetchone())
 
     def forget(self, key):
-        """Chat off and the conversation gone. The caller owns the transaction."""
-        self.db.execute("DELETE FROM chat_optin WHERE public_key=?", (key,))
         self.turns.pop(key, None)
         self.unread.pop(key, None)
-
-    def control(self, key, question):
-        """The fixed reply to CHAT, CHAT ON or CHAT OFF, or None for any other message."""
-        action = CONTROLS.get(" ".join(question.casefold().split()).strip(" .!?"))
-        if action is None:
-            return None
-        if action == "off":
-            with self.db:
-                self.forget(key)
-            return OFF
-        if not self.available():
-            return UNAVAILABLE
-        if action == "on":
-            with self.db:
-                self.db.execute("INSERT OR IGNORE INTO chat_optin VALUES(?,?)", (key, self.stamp()))
-            return ON
-        return STATUS_ON if self.on(key) else ABOUT
 
     def _conversation(self, key):
         """(when it was last added to, its exchanges). No exchanges once it has been quiet too long."""
@@ -392,6 +374,42 @@ class Chat:
         finish.patience = PATIENCE
         return future, finish
 
+
+class Chat(_Conversation):
+    """The approved radio's preference survives a worker restart."""
+
+    def __init__(self, db, model, *, available=lambda: True, clock=time.monotonic, stamp=time.time, room=room):
+        super().__init__(model, available, clock, stamp, room)
+        self.db = db
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS chat_optin(public_key TEXT PRIMARY KEY, since REAL NOT NULL)")
+
+    def on(self, key):
+        return bool(self.available() and self.db.execute(
+            "SELECT 1 FROM chat_optin WHERE public_key=?", (key,)).fetchone())
+
+    def forget(self, key):
+        """Chat off and the conversation gone. The caller owns the transaction."""
+        self.db.execute("DELETE FROM chat_optin WHERE public_key=?", (key,))
+        super().forget(key)
+
+    def control(self, key, question):
+        """The fixed reply to CHAT, CHAT ON or CHAT OFF, or None for any other message."""
+        action = control_action(question)
+        if action is None:
+            return None
+        if action == "off":
+            with self.db:
+                self.forget(key)
+            return OFF
+        if not self.available():
+            return UNAVAILABLE
+        if action == "on":
+            with self.db:
+                self.db.execute("INSERT OR IGNORE INTO chat_optin VALUES(?,?)", (key, self.stamp()))
+            return ON
+        return STATUS_ON if self.on(key) else ABOUT
+
     def status(self):
         return {"available": bool(self.available()),
                 "on": self.db.execute("SELECT count(*) FROM chat_optin").fetchone()[0],
@@ -400,3 +418,71 @@ class Chat:
 
     def close(self):
         self.model.close()
+
+
+class GuestChat(_Conversation):
+    """A guest opts in for this session only. Each key has its own in-memory history."""
+
+    def __init__(self, chat):
+        # Share the same nonblocking model and host checks. Never access chat_optin.
+        super().__init__(chat.model, chat.available, chat.clock, chat.stamp, chat.room)
+
+    def clear(self):
+        self.turns.clear()
+        self.unread.clear()
+
+    def prune(self):
+        if not self.available():
+            self.clear()
+            return
+        now = self.clock()
+        for key, (when, _) in tuple(self.turns.items()):
+            if not 0 <= now - when < IDLE_SECONDS:
+                self.forget(key)
+
+    def on(self, key):
+        self.prune()
+        return key in self.turns
+
+    def control(self, key, question):
+        action = control_action(question)
+        if action is None:
+            return None
+        if action == "off":
+            self.forget(key)
+            return OFF
+        self.prune()
+        if not self.available():
+            return UNAVAILABLE
+        if action == "on":
+            if key not in self.turns and len(self.turns) >= MAX_GUESTS:
+                return GUEST_FULL
+            self.turns[key] = (self.clock(), self.turns.get(key, (None, ()))[1])
+            return GUEST_ON
+        return STATUS_ON if key in self.turns else ABOUT
+
+    def told(self, key, question, said):
+        return super().told(key, question, said) if self.on(key) else said
+
+    def answer(self, key, question, *, about_bot=False):
+        if not self.on(key):
+            return None
+        # Identity distinguishes a new chat even if the same radio turns chat
+        # off and back on while the previous model call is still running.
+        session = self.turns[key] = (self.clock(), self.turns[key][1])
+        result = super().answer(key, question, about_bot=about_bot)
+        if not isinstance(result, tuple):
+            return result
+        future, finish = result
+
+        def complete(raw):
+            if self.on(key) and self.turns[key] is session:
+                return finish(raw)
+            return None
+
+        complete.patience = finish.patience
+        return future, complete
+
+    def status(self):
+        self.prune()
+        return {"on": len(self.turns), "answered": self.answered, "refused": self.refused, "replaced": self.replaced}

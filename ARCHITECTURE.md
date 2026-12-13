@@ -65,7 +65,7 @@ Visitor replies yield to the approved handset. They have separate per-person and
 
 ## Personal inboxes
 
-The station plugin and worker must both enable community WYWO. `named` limits replies to a short list of keys. `open` permits authenticated contacts. The approved handset keeps its own permissions in either case. Community registration does not grant AI chat, link history or all-post collection.
+The station plugin and worker must both enable community WYWO. `named` limits replies to a short list of keys. `open` permits authenticated contacts. The approved handset keeps its own permissions in either case. Guests opt into chat independently of WYWO. Link history and all-post collection remain restricted to the approved handset.
 
 The worker synchronizes active watches with the station for each connection. The plugin verifies public channel slots and keys, checks the current contact name and filters out ambiguous mentions. It sends a separate event for each eligible visitor mention, even when the approved handset also watches all posts on that channel. The worker rechecks the recipient, consent, watch, timestamp, hold policy and duplicate digest before saving.
 
@@ -79,7 +79,9 @@ The repeater already sends mentions of the approved name. The worker requests th
 
 MeshDiag combines Linux metrics, station counters and optional archive metadata. Its time buckets preserve measurement source and distinguish missing readings from zero. A separate archive helper can project selected data under the archive owner's account. LinkIQ keeps consenting users' signal statistics apart from station diagnostics.
 
-Explicit commands and measurements take priority over free-form chat. A local model can classify an unresolved question when chat is off or generate a short DM during an opted-in conversation. The TF-IDF classifier can compare topic choices in memory without selecting the reply. The model has no direct radio, administrative or database interface.
+Explicit commands and measurements take priority over free-form chat. When local AI is enabled, a visitor eligible for replies can send `CHAT ON` by DM. The worker holds [guest sessions](PRIVACY.md#link-measurements-and-chat) in memory, separate for each radio. Model replies use the same directed delivery and airtime limits as other visitor replies.
+
+Only the approved handset can use the local model to classify an unresolved question with chat off. The TF-IDF classifier can compare topic choices in memory without selecting the reply. The model has no direct radio, administrative or database interface.
 
 ## Development boundaries
 

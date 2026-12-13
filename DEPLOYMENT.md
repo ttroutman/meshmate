@@ -76,6 +76,8 @@ sudo bash deploy/live/update_commands.sh --visitor-wywo on --visitors open /root
 
 Visitors also get basic help, tours, link tests and mesh reports. Ordinary registration requires a unique contact name and an acknowledged prompt. The approved handset can [pair a second radio by DM](LIVE_HELP.md#pair-a-second-radio) when live DM link tests and community WYWO are available. The second key must be eligible for visitor replies. The community service holds up to 20 public mentions for each of 64 subscribers for up to the configured retention, capped at 72 hours. The station's `!hold` policy still applies. See the [DM guide](LIVE_HELP.md) and [privacy rules](PRIVACY.md).
 
+With local AI enabled, visitors eligible for replies in `named` or `open` can DM `CHAT ON` without individual approval or community WYWO. To check this on a guest radio, send `CHAT ON`, wait for confirmation, try [a short conversation](LINKTEST.md#chat-with-the-on-board-model) and send `CHAT OFF`. Pausing visitor service ends guest sessions.
+
 Verify `visitors.negotiated` matches the selected audience, `visitors.wywo_negotiated` is true and `wywo_watches.synced` is true. After arming, test with a second handset using `REG`, wait for the terms, reply `YES`, then check `WYWO CHANNELS`. After a matching public mention, send `?` by DM. Use `M` for more.
 
 For a temporary stop use `python3 -m mesh_edge visitors pause` from the active release as the service user. Use `visitors resume` to continue and `visitors status` for counts. **Decommissioning deletes affected inboxes.** This includes `--visitor-wywo off`, changing to visitor stage `off`, `count` or `shadow`, and removing keys from the permitted audience.

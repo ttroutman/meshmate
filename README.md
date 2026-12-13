@@ -44,6 +44,8 @@ If you missed the reply, send `WYWO CHANNELS` from the same radio. A list of you
 
 **Just saying hello?** DM `Hi` to G3-Console. You can also send `PING` to [check your signal](LINKTEST.md#check-your-signal). Both work without signing up or turning on chat.
 
+**Want to chat with the local AI?** Anyone who can DM G3-Console can send `CHAT ON` without operator approval or WYWO signup. Wait for confirmation, then try [a two-choice moon base adventure](LINKTEST.md#chat-with-the-on-board-model). Send `CHAT` to check your session or `CHAT OFF` to end it. Guest sessions end after ten idle minutes.
+
 ## Pair a second radio
 
 You can keep the same name on both radios. Only the station’s **approved handset** with an existing WYWO inbox can issue a pairing code. A community signup alone doesn’t grant that permission.
@@ -103,7 +105,7 @@ The 72-hour limit applies only to the inbox copy. The original post can remain o
 | `WYWO ADD #testing` or `WYWO DEL #testing` | Start or stop watching a public channel the station carries. |
 | `PAUSE` or `RESUME` | Stop or restart collection. |
 | `CLEAR` | Empty your inbox and keep your channel choices. |
-| `LEAVE` | Delete your MeshMate inbox, watches and registration. [What remains?](PRIVACY.md#reply-records) |
+| `LEAVE` | End chat and delete your MeshMate inbox, watches and registration. [What remains?](PRIVACY.md#reply-records) |
 | `HELP` | See what’s available to your radio. |
 
 **No reply?** On a busy mesh, G3-Console can wait up to 75 seconds for a chance to transmit. Give it that time before sending another DM. A new message can replace a pending reply. Check that you picked G3-Console and advertised your radio.
@@ -134,8 +136,9 @@ Once you’ve [added G3-Console](#add-g3-console) and advertised your radio, ope
 | Which repeaters carried my message? | `PATH` | [Follow a message through two repeaters](LINKTEST.md#follow-your-route) |
 | Is the mesh busy around here? | `MESH` | [Make sense of a ten-minute MeshDiag report](DIAGNOSTICS.md#read-a-traffic-report) |
 | What do the numbers mean? | `What is SNR?` | [Try a few questions in plain English](LINKTEST.md#plain-questions) |
+| Can we play a game? | `CHAT ON` | [Play a text adventure with the local AI](LINKTEST.md#chat-with-the-on-board-model) |
 
-The **operator’s approved handset** can also [compare signal readings over time with LinkIQ](LINKTEST.md#compare-signals-with-linkiq), [check for multiple routes](LINKTEST.md#more-tests-for-the-approved-handset) and [play a text adventure with the local AI](LINKTEST.md#chat-with-the-on-board-model). See the [full DM guide](LIVE_HELP.md#approved-handset) for commands and permissions.
+The **operator’s approved handset** can also [compare signal readings over time with LinkIQ](LINKTEST.md#compare-signals-with-linkiq) and [check for multiple routes](LINKTEST.md#more-tests-for-the-approved-handset). See the [full DM guide](LIVE_HELP.md#approved-handset) for commands and permissions.
 
 ## About MeshMate
 

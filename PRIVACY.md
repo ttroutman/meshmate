@@ -46,7 +46,8 @@ Community inboxes only collect mentions. An approved handset can separately cons
 | `WYWO MENTIONS` | Switch future saves to mentions. Earlier posts remain. |
 | `PAUSE` or `RESUME` | Stop or restart collection. Existing posts continue to age. |
 | `CLEAR` | Delete your held posts and duplicate fingerprints. Keep your registration and watches. |
-| `LEAVE` | Delete your registration, watches, pending consent and inbox. Remove personal reply links and welcome records. For the approved handset this also clears chat and personal link histories. The operator's access list stays in place. |
+| `CHAT OFF` | End the conversation on this radio and clear its chat preference. The separate dashboard archive can still hold incoming DMs. |
+| `LEAVE` | End chat, delete your registration, watches, pending consent and inbox, and remove personal reply links and welcome records. For the approved handset this also clears personal link histories. The operator's access list stays in place. |
 
 ### Paired radios
 
@@ -98,9 +99,11 @@ If you're using the community service, MeshMate treats you as a visitor even aft
 
 Detailed ping history requires separate operator action and participant consent. It can hold the newest **1,024 pings per key for up to 30 days**, including time, signal, hops, path prefixes and packet, profile and route fingerprints. `LINK OFF` deletes both histories. Their consent settings otherwise persist until revoked.
 
-**Local chat.** Visitor questions bypass the model. `CHAT ON` saves the approved key and activation time. The worker keeps up to eight exchanges in memory and stops using them after ten idle minutes. A restart loses the conversation but keeps the preference. `CHAT OFF` clears both. Neither a timeout nor a restart guarantees erasure from memory, the model server's cache or the GUI.
+**Guest chat.** Guest questions bypass the model until you DM `CHAT ON`. This works independently of WYWO registration. The worker keeps the guest opt-in and up to eight exchanges in memory for that radio. Two radios with the same display name still have separate sessions. `CHAT OFF` or `LEAVE` ends the session. It also ends after ten idle minutes, a worker disconnect or restart, or an operator pause of visitor service.
 
-The local model receives the question and relevant conversation. MeshMate doesn't automatically include contacts, link history or inbox contents in chat prompts. It can still send an unfamiliar approved-handset question to the local model for topic selection with chat off. The separate TF-IDF comparison keeps aggregate timing and counts in memory. [More on the model](LINKTEST.md#chat-with-the-on-board-model).
+**Approved handset.** `CHAT ON` saves the approved key and activation time in the worker’s database. A restart loses the conversation but keeps the preference. The worker stops using earlier exchanges after ten idle minutes. With chat off, MeshMate can still send an unfamiliar approved-handset question to the local model for topic selection. The separate TF-IDF comparison keeps aggregate timing and counts in memory.
+
+**What the model sees.** The local model receives your question and relevant conversation. MeshMate leaves contacts, radio measurements and inbox contents out of chat prompts unless you type them yourself. The operator can read your DMs. Ending chat doesn’t erase [reply records](#reply-records), the separate dashboard archive or the model server’s cache. [Try local chat](LINKTEST.md#chat-with-the-on-board-model).
 
 ### Station diagnostics
 

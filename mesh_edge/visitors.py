@@ -12,7 +12,8 @@ else, and it is off unless the operator commissions a stage (`visitors` in mesh_
 
 What a visitor can use: HELP and its topics, TOUR, PING, PATH, MESH, and the plain questions
 the keyword table recognizes. A separately commissioned option allows personal WYWO
-registration by DM and saving public mentions. No visitor reply uses the model.
+registration by DM and saving public mentions. CHAT ON starts a separate, in-memory
+conversation for this radio when the station has AI enabled.
 
 What bounds it, all in code:
 
@@ -52,6 +53,7 @@ visitor_marks holds bare times, and visitor_counts holds daily numbers for the o
 
 import hmac
 import http.client
+import re
 import secrets
 import sqlite3
 import time
@@ -61,7 +63,7 @@ from hashlib import sha256
 import meshdiag_prompt as prompt
 
 from . import features
-from .chat import CONTROLS
+from .chat import GuestChat, UNAVAILABLE, control_action
 from .commands import is_privacy_command
 from .community_wywo import PROMPT_SECONDS, CommunityWYWO, pairing_text
 from .linkiq import correlate
@@ -101,6 +103,8 @@ NO_ROUTE = "unknown route"
 # gives it another.
 AMBIGUOUS = "packet or ACK ambiguity"
 WAIT = "WAIT"
+_ASK_MODEL = object()
+_THINKING = object()
 # The commands a visitor's welcome may follow. Any plain message may carry one too. The
 # station plugin holds the same set (deploy/openhop/visitor_events.py). Tests keep them equal.
 WELCOME_AFTER = frozenset(("HELP", "HELP PING", "HELP MESH", "MESH", "TOUR"))
@@ -168,6 +172,13 @@ def forget(db, key):
 
 def request_digest(ref, request_id):
     return sha256((ref + ":" + request_id).encode("ascii")).hexdigest()
+
+
+def _chat_control(event):
+    if event["text"] == "HELP CHAT":
+        return "HELP CHAT"
+    if event["text"] == "LLM ASK" and control_action(event.get("question")):
+        return event["question"]
 
 
 class Ledger:
@@ -299,7 +310,7 @@ class VisitorDesk:
     """Decides and hands over the replies to visitors. Runs on the session thread, like the governor."""
 
     def __init__(self, governor, transport, companion_key, *, linktest=None, context=None, mesh_summary=None,
-                 reference=None, visitor_wywo=None):
+                 reference=None, visitor_wywo=None, chat=None):
         # linktest: a LinkTest of the visitors' own (mesh_edge/linktest.py), so that their hint
         # and pointer rations never touch the approved handset's. context(ts) gives the station
         # facts a reading is set against. mesh_summary() gives the MESH line. reference() gives
@@ -307,6 +318,7 @@ class VisitorDesk:
         self.governor, self.transport, self.companion_key = governor, transport, companion_key
         self.db, self.clock = governor.db, governor.clock
         self.linktest, self.context, self.mesh_summary, self.reference = linktest, context, mesh_summary, reference
+        self.chat = GuestChat(chat) if chat is not None else None
         self.jobs = OrderedDict()       # visitor key -> the one reply waiting for them
         self.pings = {}                # confirmed directed handoffs eligible for one fallback
         self.runs = OrderedDict()       # visitor key -> their welcome under way
@@ -450,10 +462,13 @@ class VisitorDesk:
         # A second copy can arrive after the native packet cache has expired.
         # Some commands change storage even if no reply can be sent. Remember
         # the digest independently of the RF ledger, including after LEAVE.
-        if self.community is None or event.get("shadow"):
+        if event.get("shadow"):
             return False
         command = event["text"]
-        if command != "LEAVE" and not self.community.handles(command):
+        changes_inbox = self.community and (command == "LEAVE" or self.community.handles(command))
+        changes_chat = self.chat and (command == "LEAVE" or _chat_control(event) or
+                                      (command == "LLM ASK" and self.chat.on(self._ref(event["public_key"]))))
+        if not (changes_inbox or changes_chat):
             return False
         now = self.clock()
         self._expire_requests(now)
@@ -476,6 +491,8 @@ class VisitorDesk:
                 return self._refused("duplicate request")
             if event is not None and event.get("text") == "LEAVE":
                 self._forget(event["public_key"], self._ref(event["public_key"]), self.clock())
+            elif event and self.chat and not event.get("shadow") and control_action(_chat_control(event)) == "off":
+                self._stop_chat(event["public_key"])
             elif (event is not None and self.community is not None and is_privacy_command(event.get("text"))
                   and self.community.handles(event["text"])):
                 self.community.handle(event, self.clock())
@@ -507,6 +524,10 @@ class VisitorDesk:
         key, command = event["public_key"], event["text"]
         shadow = event.get("shadow") is True
         ref = self._ref(key)
+        control = _chat_control(event)
+        if not shadow and control_action(control) == "off" and self.chat:
+            # As with LEAVE, stopping does not depend on room for a reply.
+            self._stop_chat(key)
         personal = (not shadow and self.wywo_ready() and self.transport.answers_visitor(key)
                     and self.community.handles(command))
         reply = None
@@ -531,16 +552,24 @@ class VisitorDesk:
             # Anything new from a person takes the place of what waited for them and ends
             # their welcome. The station has withdrawn the welcome's opportunities already.
             self.pings.pop(key, None)
-            if self.jobs.pop(key, None) is not None:
+            if self._drop_job(key):
                 self._count("refused:superseded by a newer message")
             self._end_run(key)
         if command == "LEAVE":
             return self._leave(event, key, ref, shadow, now)
+        chat_dm = (not shadow and (control or command == "LLM ASK") and self.chat is not None
+                   and event.get("verified") is True and event.get("recipient_key") == self.companion_key
+                   and self.transport.answers_visitor(key))
+        chatting = bool(chat_dm and self.chat.on(ref))
         tour = command == "TOUR"
-        welcome = self._welcome_due(event, ref, ledger, now, tour, shadow)
+        welcome = not (control or chatting) and self._welcome_due(event, ref, ledger, now, tour, shadow)
         # Defer opt-in, new watches and reading mail until the request has
         # passed the visitor budgets, duplicate filter and operator switch.
-        text = None if personal else self._compose(event, ref, welcome=welcome)
+        if control:
+            # CHAT ON is applied only after checking the original request, quotas and arm switch.
+            text = UNAVAILABLE
+        else:
+            text = None if personal else self._compose(event, ref, welcome=welcome, chatting=chatting)
         if welcome and text:
             # The welcome that follows says where the help is. No pointer to it on this reply.
             text = text.removesuffix(prompt.DM_HINT)
@@ -556,7 +585,7 @@ class VisitorDesk:
         request_until = event["received_at"] + event.get("request_retry_after", 0)
         if not personal and not text and request_until <= now:
             return self._note("no_reply", shadow)
-        if not personal and text and not printable(text, 150):
+        if not personal and text and text is not _ASK_MODEL and not printable(text, 150):
             return self._refused("payload limit", shadow)
         request = request_digest(ref, event["request_id"])
         reason = ledger.refusal(ref, "reply", now, config, request=request, approved_ms=self._approved_ms(now),
@@ -589,7 +618,9 @@ class VisitorDesk:
             return self._refused("kill switch")
         if len(self.jobs) >= MAX_WAITING:
             return self._refused("visitor queue full")
-        if personal:
+        if control and chat_dm:
+            text = self.chat.control(ref, control)
+        elif personal:
             if reply is None:
                 reply = self.community.handle(event, now)
             if reply is None:
@@ -607,8 +638,31 @@ class VisitorDesk:
                               ping=command == "LLM PING" and not personal and event.get("verified") is True,
                               due=max(now, event["received_at"] + GRACE_SECONDS),
                               generation=self.governor.tx_generation)
+        if text is _ASK_MODEL:
+            self.jobs[key]["question"] = event["question"]
+        if control:
+            self.jobs[key]["chat_control"] = True
         self.last = "QUEUED"
         return "QUEUED"
+
+    def _drop_job(self, key):
+        job = self.jobs.pop(key, None)
+        if job and "inference" in job:
+            job["inference"][0].cancel()
+        return job
+
+    def _stop_chat(self, key):
+        self.chat.forget(self._ref(key))
+        job = self.jobs.get(key, {})
+        if "question" in job or job.get("chat_control"):
+            self._drop_job(key)
+
+    def stop_chats(self):
+        """Switching off local AI ends guest opt-ins and withdraws their queued chat replies."""
+        if self.chat:
+            self.chat.clear()
+            for key in list(self.jobs):
+                self._stop_chat(key)
 
     def _forget(self, key, ref, now):
         """Delete what is kept about one person, and drop what waits for them.
@@ -628,7 +682,9 @@ class VisitorDesk:
         with self.shadow.db:
             self.shadow.forget(ref)
         self.pings.pop(key, None)
-        if self.jobs.pop(key, None) is not None:
+        if self.chat:
+            self.chat.forget(ref)
+        if self._drop_job(key):
             self._count("refused:superseded by a newer message")
         self._end_run(key)
         if self.linktest is not None:
@@ -720,7 +776,7 @@ class VisitorDesk:
 
     # ------------------------------------------------------------------ what to say
 
-    def _compose(self, event, ref, *, welcome):
+    def _compose(self, event, ref, *, welcome, chatting=False):
         """The reply to a visitor's message, or None when there is nothing to say. Stores nothing.
 
         The formatter knows the person by the keyed hash, as the tables do, so the worker
@@ -741,7 +797,6 @@ class VisitorDesk:
         if command == "LLM ALIVE":
             return features.visitor_alive(config)
         if command not in OPEN_VERBS:
-            # Every other command stores something, asks for consent or uses the model.
             return features.visitor_approval(config)
         identity = "dm:" + ref
         router = self.linktest.router
@@ -752,12 +807,16 @@ class VisitorDesk:
             return None
         if question.casefold().strip(" ?!.,:") in ("hi", "high"):
             return features.visitor_greeting(welcome=welcome)
-        if question.strip().casefold() in CONTROLS:
-            return features.visitor_approval(config)
+        # Pairing codes, including one pasted on its own, never enter a model prompt.
+        if pairing_text(question) is not None or re.fullmatch(r"[a-fA-F0-9]{12}", question.strip()):
+            return ("Send WYWO PAIR followed by the code on your second radio."
+                    if self.wywo_ready() else features.visitor_approval(config))
         explained = prompt.explain(question)
         if explained == prompt.DM_HELP:
             return features.VISITOR_HELP_PING
         placed = None if explained else prompt.topic(question)
+        if chatting and placed and not prompt.pointed(question):
+            placed = None
         if explained or placed in OPEN_TOPICS:
             answers = {}
             if placed == "mesh" and config.meshdiag and self.mesh_summary:
@@ -774,7 +833,9 @@ class VisitorDesk:
         _, text = features.visitor_describe(question, config, placed)
         if text:
             return text
-        # Not placed. The model is never asked for a visitor. One pointer in ten minutes.
+        if chatting:
+            return _ASK_MODEL
+        # Without an active chat, give one pointer in ten minutes.
         return features.visitor_pointer(config) if router.fallback(identity, commit=False) else None
 
     def _preview(self, event, ref, text, **more):
@@ -817,11 +878,14 @@ class VisitorDesk:
             if now < job["due"]:
                 continue
             decision = self._attempt(job, now)
+            if decision is _THINKING:
+                # A pending model call cannot hold up another radio's ordinary reply.
+                continue
             if decision == WAIT:
                 job["due"] = now + RETRY_SECONDS
                 self.jobs.move_to_end(key)
             else:
-                self.jobs.pop(key, None)
+                self._drop_job(key)
             self.last = decision
             return decision
         # Give fresh requests priority. Receipts and newer requests have
@@ -846,6 +910,32 @@ class VisitorDesk:
                 self.last = decision
                 return decision
         return None
+
+    def _chat_reply(self, job, now):
+        """Poll a single model job without blocking radio receipts or repeating inference on a retry."""
+        ref = job["ref"]
+        if not self.chat.on(ref):
+            return None
+        if "inference" not in job:
+            question = job["question"]
+            result = self.chat.answer(ref, question, about_bot=prompt.steering(question))
+            if not isinstance(result, tuple):
+                return result
+            future, finish = result
+            job["inference"] = future, finish, now + finish.patience
+        future, finish, deadline = job["inference"]
+        raw = None
+        if now < deadline:
+            if not future.done():
+                return _THINKING
+            try:
+                raw = future.result()
+            except Exception:
+                pass  # The chat formatter supplies the fixed timeout message.
+        else:
+            future.cancel()
+        del job["inference"]
+        return finish(raw)
 
     def _attempt(self, job, now):
         if job["generation"] != self.governor.tx_generation:
@@ -928,6 +1018,16 @@ class VisitorDesk:
         reason = self.ledger.refusal(ref, kind, now, config, request=request, approved_ms=approved, carried=carried)
         if reason:
             return self._refused(reason), None
+        if "question" in holder:
+            if text is _ASK_MODEL:
+                text = self._chat_reply(holder, now)
+                if text is _THINKING:
+                    return _THINKING, None
+                if not text or not printable(text, 150):
+                    return self._refused("chat ended"), None
+                holder["text"] = text
+            elif not self.chat.on(ref):
+                return self._refused("chat ended"), None
         fallback = holder.get("ping_fallback") is True
         scope = dict(request_id=request_id, visitor=True)
         if fallback:
@@ -1135,7 +1235,9 @@ class VisitorDesk:
         if self.maintained is None or not 0 <= now - self.maintained < 60:
             if self.community is not None:
                 self.community.prune(now)
-                self._expire_requests(now)
+            if self.chat:
+                self.chat.prune()
+            self._expire_requests(now)
             self.maintained = now
             day = time.strftime("%Y-%m-%d", time.gmtime(now - COUNT_DAYS * 86400))
             with self.db:
@@ -1149,9 +1251,12 @@ class VisitorDesk:
 
     def disconnected(self):
         """The connection that issued the reply opportunities is gone. Nothing waits past it."""
+        if self.chat:
+            self.chat.clear()
         if self.jobs:
             self._count("refused:disconnected before reply", len(self.jobs))
-            self.jobs.clear()
+            for key in list(self.jobs):
+                self._drop_job(key)
         for key in list(self.runs):
             self._end_run(key)
         with immediate(self.db):
@@ -1174,12 +1279,15 @@ class VisitorDesk:
         self.paused = bool(paused)
         if self.paused:
             self.pings.clear()
+            if self.chat:
+                self.chat.clear()
             if self.community is not None:
                 self.community.pending.clear()
                 self.community.invite = None
             if self.jobs:
                 self._count("refused:paused", len(self.jobs))
-                self.jobs.clear()
+                for key in list(self.jobs):
+                    self._drop_job(key)
             for key in list(self.runs):
                 self._end_run(key)
         self.flush()
@@ -1198,6 +1306,7 @@ class VisitorDesk:
             "stage": config.visitors,
             "negotiated": getattr(self.transport, "visitors_negotiated", None),
             "wywo_negotiated": self.wywo_ready(),
+            "chat": self.chat.status() if self.chat else None,
             "paused": self.paused,
             "limits": {name: config.visitor_limit(name) for name in VISITOR_LIMITS},
             "waiting": len(self.jobs),

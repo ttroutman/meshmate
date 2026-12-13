@@ -58,7 +58,7 @@ class VisitorMail(DeskCase):
         self.assertIn("?", self.answered(question="any messages for me"))
         self.now += 601
         self.assertIn("approval", self.answered("LINK ON"))
-        self.assertIn("approval", self.answered(question="chat on"))
+        self.assertIn("switched off", self.answered(question="chat on"))
         self.assertIn("only", self.answered("WYWO ALL"))
         self.assertFalse(self.desk.watches())
 

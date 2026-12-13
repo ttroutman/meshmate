@@ -399,7 +399,7 @@ def fact(name, config, limit=150):
 # ---------------------------------------------------------------- people not approved here
 #
 # What a person the station has not approved ("a visitor") is told (mesh_edge/visitors.py).
-# Community WYWO is a separate permission. Link history and AI stay private.
+# Community WYWO and guest chat are independent. Link history stays private.
 # Each line is fixed text and fits one reply of 120 bytes. A visitor is never welcomed with
 # the approved handset's tour, which names commands a visitor cannot use.
 
@@ -407,7 +407,7 @@ def fact(name, config, limit=150):
 # visitor two follow-ups (VISITOR_FOLLOW_UPS in deploy/live/pilot_requests.py).
 VISITOR_PAGES = 2
 # The facts above that are true of a visitor as they stand.
-_VISITOR_FACTS = frozenset(("ping", "path", "mesh"))
+_VISITOR_FACTS = frozenset(("ping", "path", "mesh", "chat"))
 VISITOR_HELP_PING = "PING = how well I hear you. PATH = the route your message took. Or ask: can you hear me?"
 # Says what was done. For ten minutes the worker still remembers, in memory, that this
 # person left (mesh_edge/visitors.py), so the line does not claim that nothing is known.
@@ -419,11 +419,18 @@ VISITOR_LEAVE = "Send LEAVE and I delete what I keep about you: that I welcomed 
 VISITOR_UNSURE_LEAD = "Not sure what you asked."
 
 
+def _visitor_services(config):
+    on = services(config)
+    on["chat"] = on["chat"] and config.visitors in ("named", "open")
+    return on
+
+
 def visitor_commands(config):
     """The commands a visitor can use here, as the lines name them."""
-    on = services(config)
+    on = _visitor_services(config)
     return [name for name, enabled in (("PING", on["ping"]), ("PATH", on["ping"]), ("MESH", on["mesh"]),
-                                       ("REG", config.visitor_wywo and on["wywo"]), ("HELP", True)) if enabled]
+                                       ("REG", config.visitor_wywo and on["wywo"]), ("CHAT ON", on["chat"]),
+                                       ("HELP", True)) if enabled]
 
 
 def _named(names, last="and"):
@@ -454,15 +461,18 @@ def visitor_limit_notice(reason, seconds, room=150):
 
 def visitor_help(config, tour=True):
     """The reply to HELP from a visitor: the topics a visitor has, and TOUR while one can be given."""
-    on = services(config)
+    on = _visitor_services(config)
     topics = [(name, purpose) for name, purpose, enabled in (
         ("PING", "link test", on["ping"]), ("MESH", "traffic", on["mesh"]),
         ("WYWO", "mentions", config.visitor_wywo and on["wywo"])) if enabled]
     if not topics:
         return "Nothing is switched on for visitors at this station right now."
+    more = " Or send TOUR." if tour and visitor_pages(config) else ""
+    if on["chat"]:
+        commands = _named([f"HELP {name}" for name, _ in topics], "or")
+        return f"Send {commands}. CHAT ON starts AI chat. CHAT OFF ends it.{more} {visitor_limit_phrase(config)}."
     lead = "Send HELP and a topic: " if len(topics) > 1 else "Send HELP "
     labelled = lead + ", ".join(f"{name} ({purpose})" for name, purpose in topics) + "."
-    more = " Or send TOUR." if tour and visitor_pages(config) else ""
     return _fits(f"{labelled}{more} Limit: {visitor_limit_phrase(config)}.", f"{labelled}{more}", labelled)
 
 
@@ -472,7 +482,7 @@ def visitor_pages(config, welcome=False):
     welcome: these follow an ordinary answer to a first message, so the first one greets.
     Empty when a line does not fit, and then no welcome is given.
     """
-    on = services(config)
+    on = _visitor_services(config)
     name = config.pilot_companion_name or "this station's bot"
     tests = ("PING tells you how well I hear you. PATH shows the route your message took."
              if on["ping"] else "HELP lists what I answer here.")
@@ -489,6 +499,9 @@ def visitor_pages(config, welcome=False):
          f"{mesh}HELP lists commands. LEAVE deletes what I keep about you.",
          "HELP lists commands. LEAVE deletes what I keep about you."),
     )
+    if on["chat"]:
+        tests = "PING checks signal. PATH shows your route. CHAT ON starts AI chat."
+        pages = ((f"I'm {name}. {tests}", tests), pages[1])
     if config.visitor_wywo and on["wywo"]:
         pages = (pages[0], (f"{brief}REG starts WYWO signup. ? reads mentions. LEAVE deletes your data. {limit}.",))
     texts = []
@@ -518,11 +531,13 @@ def visitor_intro(config):
 
 def visitor_overview(config):
     """One line on what a visitor can use, for "what can you do?" and for TOUR when none can be given."""
-    on = services(config)
+    on = _visitor_services(config)
     parts = [text for text, enabled in (("test your signal (PING)", on["ping"]), ("show your route (PATH)", on["ping"]),
                                         ("show mesh traffic (MESH)", on["mesh"])) if enabled]
     if config.visitor_wywo and on["wywo"]:
         parts.append("save mentions (REG)")
+    if on["chat"]:
+        parts.append("chat (CHAT ON)")
     if not parts:
         return "Nothing is switched on for visitors at this station right now."
     return _fits(f"I can {_named(parts)}. Send HELP for more.", f"I can {_named(parts)}.")
@@ -561,7 +576,7 @@ def visitor_describe(question, config, topic=None):
     empty text for any other question. topic is the keyword table's reading of the question
     (meshdiag_prompt.py), when it has one.
     """
-    on = services(config)
+    on = _visitor_services(config)
     on.update(help=True, privacy=True)
     chosen = next((fact for fact in FACTS if on[fact.service] and fact.asks.search(question)), None)
     if chosen is not None and config.visitor_wywo and chosen.name == "leave":

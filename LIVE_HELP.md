@@ -26,7 +26,7 @@ If you own the station’s **approved handset** and a second radio, both can col
 3. On the **second radio**, DM the full `WYWO PAIR` command with the code to G3-Console within **10 minutes**. Skip `REG` on this radio. Wait for the terms, check the name and reply `YES` within **10 minutes** if you agree.
 4. Wait for **“Paired for future mentions.”** A new inbox watches only `Public`. Add channels on each radio separately. Ask a friend to post a new mention on a channel both watch, then DM `?` from each.
 
-The radios get separate copies. Reading, clearing or pausing one inbox leaves the other alone. Pairing never copies old posts, all-post watches, chat access or operator privileges.
+The radios get separate copies. Reading, clearing or pausing one inbox leaves the other alone. Pairing never copies old posts, all-post watches, chat sessions or operator privileges.
 
 Only one second radio can be paired at a time. Sending `WYWO PAIR` again replaces an outstanding invitation. On the approved handset, `WYWO UNPAIR` cancels a pending invitation or stops future copies. Either radio can send `LEAVE` to delete its own inbox and end the pairing. The other inbox keeps any existing posts until read, cleared or expired. [What the station stores](PRIVACY.md#paired-radios).
 
@@ -44,7 +44,7 @@ Registering again keeps your choices, even if you’ve removed every channel. If
 | `WYWO DEL #trail` | Stop watching that channel. Previously saved items remain readable. |
 | `PAUSE` and `RESUME` | Stop and restart collection. Posts from the gap are skipped. |
 | `CLEAR` | Remove held posts while keeping your registration and watches. |
-| `LEAVE` | Delete your registration, subscriptions and inbox. [Separate archives and public copies remain](PRIVACY.md#what-else-does-the-station-keep). |
+| `LEAVE` | End chat and delete your registration, subscriptions and inbox. [Separate archives and public copies remain](PRIVACY.md#what-else-does-the-station-keep). |
 
 Every inbox has room for 20 posts. When full, it skips additional posts until space opens. Expiry is set by the station, with a 72-hour maximum. Community access supports up to 64 subscribers. Your registration stays active after the messages expire.
 
@@ -55,6 +55,8 @@ Every inbox has room for 20 posts. When full, it skips additional posts until sp
 - `PING` or `can you hear me?` checks the signal of your incoming message.
 - `PATH` asks which route information reached the station.
 - `MESH` asks how much activity the station has heard locally.
+- `CHAT ON` starts a [conversation with G3’s local AI](LINKTEST.md#chat-with-the-on-board-model). Guests can start one without operator approval or `REG`. Wait for confirmation before sending your first question.
+- `CHAT` checks the setting for this radio. `CHAT OFF` ends the session and leaves your inbox alone. After ten idle minutes, send `CHAT ON` to start a new guest session.
 
 G3-Console counts incoming requests and outgoing replies separately. All limits use rolling windows. A reply sent at noon counts toward the daily limit until noon the next day.
 
@@ -64,7 +66,7 @@ G3-Console counts incoming requests and outgoing replies separately. All limits 
 | Replies in the last ten minutes | 12 | 20 |
 | Replies in the last 24 hours | 20 | 120 |
 
-`REG` and `YES` each use one reply. A `PING` can use two if G3 tries a directed reply and then [one encrypted fallback](LINKTEST.md#repair-a-route). Each transmission counts, even when a receipt gets lost. Extra welcome pages count only against the shared pool.
+`REG` and `YES` each use one reply. Chat controls and AI answers count toward the same limits. A `PING` can use two if G3 tries a directed reply and then [one encrypted fallback](LINKTEST.md#repair-a-route). Each transmission counts, even when a receipt gets lost. Extra welcome pages count only against the shared pool.
 
 The last allowed directed reply can include a warning such as `Reply limit reached. Wait 7m.` G3 rounds the longest wait up to the next minute, or to the next second for waits under a minute. If your radio can get another reply in two minutes but the shared pool needs seven, wait seven minutes. Another visitor can use that shared slot first. G3 sends no separate warning once a limit is full. The fixed `Pong.` sent by flood never carries a warning.
 
@@ -87,6 +89,5 @@ The approved handset has a separate set of permissions and reply limits. Some fu
 | `REPATH` | [Request one encrypted route check](LINKTEST.md#repair-a-route) from the approved handset. Limited to one per ten minutes. |
 | `LINK ON`, then `YES` after the terms | Opt into LinkIQ history. `LINK HIST` reads it. `LINK OFF` stops and deletes it. |
 | `MULTI`, `HEALTH` | Inspect repeated receptions or station health. |
-| `CHAT ON`, `CHAT`, `CHAT OFF` | Start, check or end a private conversation with the local model. |
 
 For more detail, see [signal interpretation and chat](LINKTEST.md), [retention and deletion](PRIVACY.md) and [operator controls](DEPLOYMENT.md).

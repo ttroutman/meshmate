@@ -1536,6 +1536,63 @@ class VisitorInboxRoundTrip(VisitorHarness):
 class VisitorRoundTrip(VisitorHarness):
     """Stage "open": a message from an unapproved handset, through the plugin, the desk, the reply guard and the radio."""
 
+    def test_guest_chat_uses_one_directed_reply_and_grants_no_operator_access(self):
+        from concurrent.futures import Future
+        from unittest.mock import Mock
+        from mesh_edge import features
+        from mesh_edge.chat import Chat, GuestChat
+        from mesh_edge.tour import GAP_SECONDS
+
+        config = self.governor.config.updated({"ai": True, "visitor_limits": {"per_10m": 6}})
+        self.governor.config = config
+        pending = Future()
+        model = Mock()
+        model.submit.return_value = pending
+        chat = Chat(self.db, model, clock=lambda: self.now, room=lambda: None)
+        self.desk.chat = GuestChat(chat)
+        relays = [b"AB", b"CD"]
+
+        def send_relayed(command):
+            self.receive_relayed_dm(self.visitor, command, relays)
+            self.assertEqual(self.pump(), ["visitors", "visitor"])
+            self.session.drain()
+
+        def read_reply():
+            (reply,) = self.after(2)
+            self.assertTrue(reply.is_route_direct())
+            self.assertEqual(reply.get_path_hashes(), relays[::-1])
+            reply.set_path(b"", PathUtils.encode_path_len(2, 0))  # Both relays forwarded it.
+            return self.reads(reply)
+
+        send_relayed("CHAT ON")
+        self.assertIn("chat is on", read_reply().lower())
+        self.assertEqual(self.after(GAP_SECONDS + 1), [])
+        self.assertFalse(chat.on(self.visitor_key.hex()))
+        self.assertEqual(self.commands.aggregates()["registrations"], 0)
+        model.submit.assert_not_called()
+
+        # Waiting for inference leaves the session free to process receipts.
+        # Once ready, the answer has only this visitor's directed reply grant.
+        question = "Invent a tiny moon adventure"
+        send_relayed(question)
+        self.assertEqual(self.after(2), [])
+        model.submit.assert_called_once()
+        self.assertEqual(model.submit.call_args.args[0][-1], {"role": "user", "content": question})
+        line = "A fox found a lighthouse on the moon."
+        pending.set_result(line)
+        self.assertEqual(read_reply(), "AI: " + line)
+        self.assertEqual(self.after(GAP_SECONDS + 1), [])
+
+        send_relayed("LINK ON")
+        self.assertEqual(read_reply(), features.visitor_approval(config))
+        send_relayed("CHAT OFF")
+        self.assertIn("chat is off", read_reply().lower())
+        model.submit.assert_called_once()
+        self.assertEqual(self.today()["acknowledged"], 4)
+        self.assertEqual(self.governor.reply_budget()["used"], 0)
+        for private in (self.visitor_key.hex(), question, line):
+            self.assertNotIn(private, self.stored())
+
     def test_saved_route_can_miss_twice_then_an_ordinary_help_uses_fresh_relays_once(self):
         from repeater.web import pilot_requests, visitor_events
         clock = self.enterContext(patch.object(pilot_events, "time", wraps=time))

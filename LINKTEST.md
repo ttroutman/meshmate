@@ -77,20 +77,22 @@ You don’t have to memorize the commands. Try one of these in a DM.
 - `How busy is the mesh?` asks for a [local traffic report](DIAGNOSTICS.md#read-a-traffic-report).
 - `What can you do?` asks which services are available to you.
 
-Visitor questions use measured data and prepared explanations. For inbox contents, use `?` and `M` explicitly.
+With chat off, visitor questions use measured data and prepared explanations. For inbox contents, use `?` and `M` explicitly.
 
 On the approved handset, even with chat off, a local model can help identify the topic of an unfamiliar question. MeshMate still writes the reply from its own rules. A separate TF-IDF classifier compares topic choices in memory for diagnostics. Its results never change the reply.
 
 ## Chat with the on-board model
 
-The approved handset can play a short game with the model running on the Radxa. Send `CHAT ON` and wait for confirmation. Then send the first line below. Once the model offers two choices, send the second line.
+Guests can play a short game with the model running on the Radxa. **No operator approval or WYWO signup is needed.** DM `CHAT ON` to G3-Console and wait for confirmation. Then send the first line below. Once the model offers two choices, send the second line.
 
 ```text
 Let's play a text adventure. I'm in an abandoned moon base. Give me 2 choices.
 I pick the second option. What happens next?
 ```
 
-Model replies start with `AI:`. Each reply fits a single radio message. The worker uses up to eight exchanges, fewer when messages are long, and stops using them after ten idle minutes. Restarting the worker or sending `CHAT OFF` clears that context. Use `CHAT` to check the setting.
+Model replies start with `AI:`. Each reply fits a single radio message and counts toward the [usual limits](LIVE_HELP.md#other-visitor-services). Send `CHAT` to check your session. Send `CHAT OFF` to stop chatting without changing your inbox.
+
+Each radio has a separate conversation, even if two radios have the same name. The worker uses up to eight exchanges, fewer when messages are long. A guest session ends after ten idle minutes, when the worker disconnects or restarts, or when the operator pauses visitor service. Send `CHAT ON` again to start fresh. The approved handset keeps its chat preference across restarts.
 
 The station operator can read your questions. G3’s dashboard can archive incoming chat DMs for 30 days, and the model server can cache prompts separately. [See what turning chat off does](PRIVACY.md#link-measurements-and-chat).
 
