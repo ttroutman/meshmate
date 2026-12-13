@@ -71,7 +71,9 @@ class PilotSourceTests(unittest.TestCase):
         pilot_events.track_quote(bridge, PEER, 3)
         bridge.callbacks["send_confirmed"](3)
         bridge.callbacks["send_confirmed"](3)
-        self.assertEqual(json.loads(next(stream)[6:]), {"type": "ack", "tag": 3})
+        ack = json.loads(next(stream)[6:])
+        self.assertAlmostEqual(ack.pop("received_at"), time.time(), delta=2)
+        self.assertEqual(ack, {"type": "ack", "tag": 3})
         self.assertTrue(current.queue.empty())
         stream.close()
         self.assertEqual(bridge.callbacks, {})
@@ -192,6 +194,14 @@ class PilotClientTests(unittest.TestCase):
             next(gen)
         with self.assertRaises(ValueError):
             self.client.quote(PEER, "A", 1)
+
+    def test_ack_receipt_timestamp_is_checked_and_preserved(self):
+        next(self.stream(self.handshake))
+        event = dict(type="ack", tag=71, received_at=time.time() - 8)
+        self.assertEqual(self.client._event(event), event)
+        for bad in (None, True, -1, "42", float("nan"), float("inf")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.client._event(event | {"received_at": bad})
 
     def test_rejects_foreign_frames_and_insecure_credentials(self):
         for frame in [
@@ -591,6 +601,8 @@ class PilotClientTests(unittest.TestCase):
         self.assertTrue(frozen["resources_ok"])
         result = self.client.send_directed(PEER, "hello", 12, frozen)
         self.assertEqual(result["expected_ack"], 123)
+        # On a busy channel a single handoff took five seconds in the field.
+        self.assertEqual([call.kwargs["timeout"] for call in self.connection.call_args_list[-2:]], [4, 12])
         with self.assertRaises(ValueError):
             self.client.send_directed(PEER, "hello", 12, frozen)
         posts = [c for c in self.conn.request.call_args_list if c.args[0] == "POST"]
@@ -598,6 +610,48 @@ class PilotClientTests(unittest.TestCase):
         self.assertEqual(
             [json.loads(c.kwargs["body"])["operation"] for c in posts], ["quote", "send"]
         )
+
+    def test_connection_refusal_is_distinct_from_losing_the_response_to_a_post(self):
+        next(self.stream(self.handshake))
+        self.enterContext(patch.object(client, "_resources_ok", return_value=True))
+        with patch.object(self.client, "_post", return_value=self.quote_fields()):
+            frozen = self.client.quote(PEER, "A", 1)
+        before = self.conn.request.call_count
+        self.conn.connect.side_effect = ConnectionRefusedError
+        result = self.client.send_directed(PEER, "A", 1, frozen)
+        self.assertEqual(result, {"sent": False, "untransmitted": True, "reason": "radio unavailable"})
+        self.assertEqual(self.conn.request.call_count, before)
+        self.conn.connect.side_effect = None
+        with patch.object(self.client, "_post", return_value=self.quote_fields()):
+            frozen = self.client.quote(PEER, "A", 2)
+        self.conn.getresponse.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            self.client.send_directed(PEER, "A", 2, frozen)
+        self.assertEqual(self.conn.request.call_count, before + 1)
+
+    def test_only_a_proven_local_cancellation_can_release_a_bound_quote(self):
+        next(self.stream(self.handshake))
+        post = self.enterContext(patch.object(self.client, "_post", return_value=self.quote_fields()))
+        resources = self.enterContext(patch.object(client, "_resources_ok", return_value=True))
+        frozen = self.client.quote(PEER, "A", 1)
+        resources.return_value = False
+        self.assertEqual(self.client.send_directed(PEER, "A", 1, frozen),
+                         {"sent": False, "untransmitted": True, "reason": client.STRAINED})
+        resources.return_value = True
+        with self.assertRaises(ValueError):
+            self.client.send_directed(PEER, "A", 1, frozen)
+        frozen = self.client.quote(PEER, "A", 1)
+        with patch.object(client.time, "monotonic", return_value=time.monotonic() + 6):
+            self.assertEqual(self.client.send_directed(PEER, "A", 1, frozen),
+                             {"sent": False, "untransmitted": True, "reason": "quote expired"})
+        self.assertEqual([call.args[0]["operation"] for call in post.call_args_list], ["quote", "quote"])
+        frozen = self.client.quote(PEER, "A", 2)
+        post.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            self.client.send_directed(PEER, "A", 2, frozen)
+        with self.assertRaises(ValueError):
+            self.client.send_directed(PEER, "A", 2, frozen)
+        self.assertEqual(post.call_count, 4)
 
     def connect_repath(self):
         self.client = client.OpenHopPilot(self.credential, "console", STATION, PEER, live_commands=True,

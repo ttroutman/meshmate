@@ -188,6 +188,7 @@ class VisitorIngress:
 
     def expire_paths(self, now):
         for person in self.people.values():
+            person["grants"].routes.prune(now)
             recent = person.get("last_flood")
             if recent and not 0 <= now - recent[0] < 60:
                 del person["last_flood"]
@@ -254,8 +255,11 @@ class VisitorIngress:
             if not fields:
                 return
         recent_path = self.recent_path(sender) if physical and capture[3] else ()
+        path_until = (person["last_flood"][0] + 60 if recent_path else
+                      capture[4] + 60 if physical else None)
         if person and command == "LEAVE":
             person.pop("last_flood", None)
+            person["grants"].routes.clear()
         times = [stamp for stamp in person["times"] if stamp > now - WINDOW] if person else []
         if (len(times) >= PER_KEY or len(self.passed) >= ALL_KEYS
                 or (person is None and len(self.people) >= MAX_KEYS)
@@ -274,7 +278,8 @@ class VisitorIngress:
             grants = person["grants"]
             # Anything new from a person withdraws what was left of their welcome.
             grants.drop_follow_ups()
-            if not grants.offer(digest, observation, recent_path=recent_path,
+            if not grants.offer(digest, observation, recent_path=recent_path, path_until=path_until,
+                                leaving=command == "LEAVE", observed_at=capture[4] if physical else None,
                                 ping=physical and fields.get("text") == "LLM PING"):
                 return
             # Warn on the last admitted request only. Both rolling windows

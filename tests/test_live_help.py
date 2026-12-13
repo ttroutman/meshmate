@@ -196,6 +196,49 @@ class LiveHelpTests(unittest.TestCase):
         self.assertEqual(self.help.status()["acknowledged_24h"], 1)
         self.assertEqual(self.help.status()["last_estimated_local_ms"], 415)
 
+    def test_help_gets_its_full_window_from_handoff_and_uses_ack_arrival_time(self):
+        self.help.arm()
+        tag = self.now
+
+        def delayed_handoff():
+            self.assertFalse(self.db.in_transaction)
+            self.assertEqual(self.help.status()["last_delivery_state"], "IN_FLIGHT")
+            self.now += 2
+
+        self.stub.on_send = delayed_handoff
+        self.assertEqual(self.help.handle(self.dm()), "IN_FLIGHT")
+        self.assertEqual(self.db.execute("SELECT created FROM delivery_transactions").fetchone()[0], tag)
+        self.now += 19
+        self.governor.prune()
+        self.assertEqual(self.help.status()["last_delivery_state"], "IN_FLIGHT")
+        arrived = self.now
+        self.now += 7
+        self.assertTrue(self.help.acknowledge(tag, received_at=arrived))
+        self.assertFalse(self.help.acknowledge(tag, arrived))
+        self.assertEqual(self.help.status()["acknowledged_24h"], 1)
+
+    def test_invalid_ack_times_leave_the_reservation_alone_and_the_deadline_is_exclusive(self):
+        self.help.arm()
+        tag = self.now
+        self.stub.overrides = {"timeout_ms": 27500}
+        self.assertEqual(self.help.handle(self.dm()), "IN_FLIGHT")
+        for stamp in (tag - 1, tag + 1, "bad", True, float("nan"), float("inf")):
+            self.assertFalse(self.help.acknowledge(tag, stamp))
+            self.assertEqual(self.help.status()["last_delivery_state"], "IN_FLIGHT")
+        self.now += 33
+        self.assertFalse(self.help.acknowledge(tag, tag + 27.5))
+        self.assertEqual(self.help.status()["last_delivery_state"], "UNKNOWN_DELIVERY")
+        self.assertFalse(self.help.acknowledge(tag, tag + 27))
+
+    def test_active_visitor_ack_tag_cannot_be_reassigned_to_the_approved_radio(self):
+        from mesh_edge.visitors import Ledger
+        self.help.arm()
+        with self.db:
+            Ledger(self.db).record("another", "visitor", "visitor request", self.now, "IN_FLIGHT", 300,
+                                   self.now, "reply")
+        self.assertEqual(self.help.handle(self.dm()), "ambiguous ACK tag")
+        self.assertFalse(self.stub.handoffs)
+
     def test_uncertain_post_is_charged_and_never_retried(self):
         self.help.arm()
         def lost_response():

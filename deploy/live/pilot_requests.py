@@ -64,12 +64,14 @@ def reverse_path(observation):
 
 
 class ReturnPath:
-    """One route shared by a DM and its pages, fixed at the first usable quote."""
+    """A DM and its pages share the same route and original observation expiry."""
 
-    def __init__(self, observation, now):
+    def __init__(self, observation, now, path_until=None):
         self.path = reverse_path(observation)
+        self.observed = now if self.path else None  # Borrowed paths cannot challenge a saved route.
         self.rank = self._rank(self.path, observation) if self.path else None
         self.until = now + 3  # Same collection window as openHop's return-path teacher.
+        self.expires = path_until if path_until is not None else now + 60
 
     @staticmethod
     def _rank(path, observation):
@@ -106,16 +108,57 @@ class Ping:
     ready: float = 0
 
 
+class SavedRoute:
+    """Two recent directed handoffs, scoped to one key on one subscription.
+
+    Keep a fingerprint of the saved contact route and the two receipt slots.
+    The slots contain only an expiry and an ACK flag. A fast or late native
+    ACK is evidence of a working path, even if the worker missed the event.
+    """
+
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self.fingerprint = None
+        self.attempts = []
+
+    def prune(self, now):
+        self.attempts = [item for item in self.attempts if 0 <= now - item[0] < 600]
+        if not self.attempts:
+            self.fingerprint = None
+
+    def select(self, n, path):
+        fingerprint = hashlib.sha256(bytes([n]) + path).digest() if path else None
+        if self.fingerprint != fingerprint:
+            self.clear()
+            self.fingerprint = fingerprint
+
+    def sent(self, n, path, slot, timeout_ms):
+        self.select(n, path)
+        now = time.monotonic()
+        deadline = now + min(120, max(20, timeout_ms / 1000))
+        self.attempts = self.attempts[-1:] + [(now, deadline, slot)]
+
+    def missed_twice(self, observed):
+        now = time.monotonic()
+        return (observed is not None and len(self.attempts) == 2
+                and all(not slot.acknowledged and deadline <= observed and 0 <= now - sent < 600
+                        for sent, deadline, slot in self.attempts))
+
+
 class RequestGrants:
     """All mutating calls run on the openHop daemon loop. No payload is retained."""
 
-    def __init__(self):
+    def __init__(self, routes=None):
+        self.routes = routes if routes is not None else SavedRoute()
         self.entries = {}
         self.follow_ups = set()
         self.repath_until = 0
         self.ping = None
 
-    def offer(self, request_id, observation=None, *, repath=False, recent_path=(), ping=False):
+    def offer(self, request_id, observation=None, *, repath=False, recent_path=(), path_until=None, ping=False,
+              leaving=False, observed_at=None):
         if not valid_request(request_id):
             return False
         now = time.monotonic()
@@ -126,7 +169,10 @@ class RequestGrants:
         self.drop_ping()
         if repath and now < self.repath_until:
             return False
-        route = ReturnPath(observation, now)
+        # MULTI collects copies for six seconds. A receipt window that
+        # closed during collection had not yet elapsed when this DM arrived.
+        route = ReturnPath(observation, now if observed_at is None else observed_at, path_until)
+        route.leaving = leaving
         if recent_path and not route.path:
             route.path, route.until = recent_path, 0
         self.entries[request_id] = Grant(now + GRANT_SECONDS, False, route, repath)
@@ -158,7 +204,7 @@ class RequestGrants:
         if source is None or source.deadline <= now or self.ping.fallback in self.entries:
             return
         if timeout_ms is None:
-            if source.claimed or source.route.path:
+            if source.claimed or self.return_path(request_id):
                 return
             self.ping.ready = now
         else:
@@ -181,7 +227,18 @@ class RequestGrants:
 
     def return_path(self, request_id):
         entry = self.entries.get(request_id)
-        return entry.route.path if entry and entry.deadline > time.monotonic() else ()
+        # A queued reply or tour page may outlive the relays it borrowed.
+        # Both the quote and the final transmit guard check this deadline.
+        return entry.route.path if entry and time.monotonic() < min(entry.deadline, entry.route.expires) else ()
+
+    def alternate(self, request_id, n, path):
+        """One different directed route, only from this fresh relayed DM."""
+        self.routes.select(n, path)
+        relays = self.return_path(request_id)
+        return bool(path and relays and not self.is_follow_up(request_id)
+                    and len(set(relays)) == len(relays)
+                    and (len(relays) != (n & 63) or b"".join(relays) != path)
+                    and self.routes.missed_twice(self.entries[request_id].route.observed))
 
     def offer_follow_ups(self, request_id, accepted_by=None, count=FOLLOW_UPS):
         """Add the follow-up opportunities for a message that has just been accepted.

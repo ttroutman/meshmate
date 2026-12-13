@@ -40,9 +40,10 @@ class PilotSession:
         # one that is dropped from when it is full instead of ending the connection.
         self.visitors = visitors
         self.visitor_events = queue.Queue(maxsize=8)
-        # Acknowledgements of replies to visitors. One that finds no place is dropped, and
-        # that reply ends unconfirmed. They never enter the approved handset's queue.
+        # Each audience gets its own receipt queue, independent of the request backlog.
+        self.acks = queue.Queue(maxsize=16)
         self.visitor_acks = queue.Queue(maxsize=16)
+        self.ack_drops = {"approved": 0, "visitor": 0}
         self.visitor_counts = {}
         self.last_visitor_error = None
         self.watch_state = None
@@ -101,7 +102,9 @@ class PilotSession:
                         # Keep the primary queue free and reserve visitor slots for DMs.
                         if self.visitors is not None and self.visitor_events.qsize() < 4:
                             self.visitor_events.put_nowait((self.generation, time.monotonic(), event))
-                    elif kind in ("dm", "ack", "channel"):
+                    elif kind in ("ack", "visitor_ack"):
+                        self.queue_receipt(event)
+                    elif kind in ("dm", "channel"):
                         # Never back up a radio send behind a backlog of old requests.
                         self.events.put_nowait((self.generation, time.monotonic(), event))
                     elif ((kind == "linktest_shadow" and self.linktest_shadow or
@@ -117,11 +120,6 @@ class PilotSession:
                         except queue.Full:
                             with self.lock:
                                 self.visitor_counts["limited"] = self.visitor_counts.get("limited", 0) + 1
-                    elif kind == "visitor_ack":
-                        try:
-                            self.visitor_acks.put_nowait((self.generation, event["tag"]))
-                        except queue.Full:
-                            pass
                     elif kind == "visitors" and self.visitors is not None:
                         # Numbers only. This thread never touches the database.
                         with self.lock:
@@ -138,6 +136,39 @@ class PilotSession:
                     self.connected = False
             self.stop.wait(3)
 
+    def queue_receipt(self, event):
+        """Listener thread. A full receipt queue must never disconnect the session."""
+        visitor = event["type"] == "visitor_ack"
+        target = self.visitor_acks if visitor else self.acks
+        try:
+            target.put_nowait((self.generation, event))
+        except queue.Full:
+            self.ack_drops["visitor" if visitor else "approved"] += 1
+
+    def _receipt(self, event):
+        tag, received = event["tag"], event.get("received_at")
+        if event["type"] == "ack":
+            if self.responder.acknowledge(tag, received):
+                return
+            # Older station streams can lack both an audience and a time.
+            if received is not None:
+                return
+        if self.visitors is not None:
+            self._visitors(self.visitors.acknowledge, tag, received)
+
+    def drain_receipts(self):
+        """Settle matching receipts before expiring transactions or starting a send."""
+        for target in (self.acks, self.visitor_acks):
+            for _ in range(target.maxsize):
+                try:
+                    epoch, event = target.get_nowait()
+                except queue.Empty:
+                    break
+                with self.lock:
+                    valid = self.connected and epoch == self.generation == self.active_generation
+                if valid:
+                    self._receipt(event)
+
     def close(self):
         """End this subscription and discard outbound work from its generation."""
         self.stop.set()
@@ -151,8 +182,9 @@ class PilotSession:
             if (self.visitors is not None and epoch == self.generation and event["type"] == "visitor"
                     and is_privacy_command(event.get("text"))):
                 self._visitors(self.visitors.stale, event)
-        while not self.visitor_acks.empty():
-            self.visitor_acks.get_nowait()
+        for target in (self.acks, self.visitor_acks):
+            while not target.empty():
+                target.get_nowait()
         if self.visitors is not None:
             self._visitors(self.visitors.disconnected)
         while not self.events.empty():
@@ -248,6 +280,7 @@ class PilotSession:
                 else:
                     future.cancel()
                 value = finalize(note)
+            self.drain_receipts()
             self._linktest_decided(pending.event, value, (
                 governor.send_linktest(pending.event, self.responder.companion_key, self.transport, value)
                 if value else "silent"))
@@ -319,6 +352,7 @@ class PilotSession:
         # An intervening DM or channel event must see earlier local consent
         # changes in order. Consume an interrupted request once, locally.
         local_only = interrupted and age < REQUEST_GRACE_SECONDS
+        self.drain_receipts()
         self.last_decision = self._decided(self.responder.handle(event, local_only=local_only))
         self._follow(event, self.last_decision)
 
@@ -346,13 +380,6 @@ class PilotSession:
             counts, self.visitor_counts = self.visitor_counts, {}
         if counts:
             self._visitors(desk.count, counts)
-        for _ in range(self.visitor_acks.maxsize):
-            try:
-                epoch, tag = self.visitor_acks.get_nowait()
-            except queue.Empty:
-                break
-            if epoch == generation:
-                self._visitors(desk.acknowledge, tag)
         # An approved-name mention and the paired radio's PAUSE or DEL can arrive
         # on separate queues in one pass. Keep their arrival order without using
         # any of the queue slots reserved for visitor DMs.
@@ -365,6 +392,9 @@ class PilotSession:
         if paired:
             pending.extend(paired)
             pending.sort(key=lambda item: item[1])
+        # Take the DM batch first so receipts queued ahead of its YES commands
+        # are visible even if they arrived while we were gathering the batch.
+        self.drain_receipts()
         for epoch, arrived, event in pending:
             with self.lock:
                 valid = self.connected and epoch == self.generation == generation
@@ -391,6 +421,8 @@ class PilotSession:
                 and not touring
                 and not self.retrying and not self.responder.governor.db.execute(
                     "SELECT 1 FROM delivery_transactions WHERE state='IN_FLIGHT' LIMIT 1").fetchone()):
+            # step() expires outstanding replies before sending the next one.
+            self.drain_receipts()
             self._visitors(desk.step)
 
     def _sync_wywo(self):
@@ -457,13 +489,14 @@ class PilotSession:
             # Told to the station at the next connect: this handset has not had its welcome.
             self.transport.welcome = bool(follow.governor.welcome_owed())
             self.welcome_refresh = time.monotonic() + 5
-        self._sync_wywo()
         if generation != self.active_generation:
             if self.active_generation:
                 self.responder.disconnected()
                 if self.visitors is not None:
                     self._visitors(self.visitors.disconnected)
             self.active_generation = generation
+        self.drain_receipts()
+        self._sync_wywo()
         paired = []
         for _ in range(self.events.maxsize):
             try:
@@ -481,6 +514,11 @@ class PilotSession:
                 self.responder.governor.cancel_ping_fallback()
             with self.lock:
                 valid = self.connected and epoch == self.generation == generation
+            if event["type"] == "ack":
+                # In-process transports can deliver receipts in the primary queue.
+                if valid:
+                    self._receipt(event)
+                continue
             if not valid or time.monotonic() - arrived > 5:
                 if valid and event["type"] in ("dm", "linktest_live"):
                     # The main loop was busy for too long. Count it, so the
@@ -502,10 +540,6 @@ class PilotSession:
                         self.last_shadow_error = None
                     except Exception as exc:
                         self.last_shadow_error = type(exc).__name__
-            elif event["type"] == "ack":
-                # An acknowledgement the approved handset's replies do not claim may be a visitor's.
-                if not self.responder.acknowledge(event["tag"]) and self.visitors is not None:
-                    self._visitors(self.visitors.acknowledge, event["tag"])
             else:
                 if event["type"] == "dm":
                     self._discard_linktest()
@@ -526,6 +560,9 @@ class PilotSession:
                 # Evaluate YES at reception. A later ACK for its prompt cannot
                 # retroactively authorize an early confirmation.
                 elif is_privacy_command(parse_command(event.get("text"))) or parse_command(event.get("text")) == "YES":
+                    # An ACK and then YES may both have arrived during watch
+                    # synchronization or a previous send in this same pass.
+                    self.drain_receipts()
                     self.last_decision = self._decided(self.responder.handle(event))
                 else:
                     self.pending_dm = (epoch, arrived, event)
@@ -533,6 +570,7 @@ class PilotSession:
         self._finish_pending()
         self._finish_linktest()
         self._sync_wywo()
+        self.drain_receipts()
         # A request still waiting out its grace second, or a link test waiting for its
         # answer, is newer than the held reply and gets the radio first. Sending the older
         # reply in that moment could get the newer one refused. A newer DM reply then takes
@@ -588,6 +626,7 @@ class PilotSession:
             },
             "verified_trial_channel": self.verified_trial_channel if self.connected else None,
             "stream_error": self.last_error,
+            "ack_queue_drops": dict(self.ack_drops),
             "rx_profile": self.rx_profile,
             "last_decision": decision,
             **shadow_info,

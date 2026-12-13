@@ -216,8 +216,6 @@ class PilotHarness(unittest.TestCase):
                     native.daemon, native.bridge, body, native.sender, addressed
                 )
             )
-            if body["operation"] == "quote" and "quote_token" in result:
-                pilot_events.track_quote(native.bridge, addressed.hex(), result["expected_ack"])
             return result
 
         self.enterContext(patch.object(self.client, "_post", side_effect=post))
@@ -782,24 +780,14 @@ class CommandRoundTrip(PilotHarness):
         self.assertFalse(self.text_frames(before))
         self.assertEqual(self.db.execute("SELECT count(*) FROM delivery_transactions").fetchone()[0], 0)
         self.now += 1
-        self.assertEqual(self.responder.resume()[1], "unknown route")
+        self.assertEqual(self.responder.resume()[1], "DEFERRED")
+        self.assertFalse(self.text_frames(before))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM delivery_transactions").fetchone()[0], 0)
+        # Learning the route revives this exact request. No second DM is needed.
         self.native.set_route(0, b"")
-
-        event = self.request("MESH")
-        before = len(self.native.radio.wires)
-        calls = []
-
-        async def route_lost_once(*args, **kwargs):
-            if not calls:
-                self.native.set_route(-1, b"")
-            calls.append(1)
-            return await schedule(*args, **kwargs)
-
-        with patch.object(self.native.engine, "schedule_retransmit", route_lost_once):
-            self.assertEqual(self.responder.handle(event), "DEFERRED")
-            self.native.set_route(0, b"")
-            self.now += 1
-            self.assertEqual(self.responder.resume()[1], "IN_FLIGHT")
+        self.now += 1
+        self.assertEqual(self.responder.resume()[1], "IN_FLIGHT")
+        self.assertIsNone(self.responder.resume())
         replies = self.text_frames(before)
         self.assertEqual(len(replies), 1)
         self.assertTrue(self.finish(replies[0]))
@@ -1251,8 +1239,8 @@ class VisitorHarness(PilotHarness):
             kind = event["type"]
             if kind == "visitor" or (kind == "channel" and "visitor_key" in event):
                 session.visitor_events.put_nowait((session.generation, time.monotonic(), event))
-            elif kind == "visitor_ack":
-                session.visitor_acks.put_nowait((session.generation, event["tag"]))
+            elif kind in ("ack", "visitor_ack"):
+                session.queue_receipt(event)
             elif kind == "visitors":
                 with session.lock:
                     for name in ("seen", "passed", "limited"):
@@ -1397,10 +1385,14 @@ class PingFallbackRoundTrip(VisitorHarness):
         self.assertEqual([row[0] for row in self.db.execute("SELECT state FROM visitor_replies ORDER BY created")],
                          ["UNKNOWN_DELIVERY", "ACKNOWLEDGED"])
         self.assertEqual(self.after(60), [])  # No welcome pages follow the fallback.
-        self.says("PING")
+        # Recovery is useful only if the next ordinary command gets through.
+        self.says("HELP")
         (reply,) = self.after(2)
         self.assertTrue(reply.is_route_direct())
         self.assertEqual(reply.get_path_hashes(), learned)
+        reply.set_path(b"", PathUtils.encode_path_len(2, 0))
+        self.assertIn("HELP", self.reads(reply))
+        self.assertEqual(self.today()["acknowledged"], 2)
 
     def test_approved_ping_without_ack_gets_one_flood_after_timeout(self):
         (direct,) = self.approved_ping()
@@ -1544,6 +1536,31 @@ class VisitorInboxRoundTrip(VisitorHarness):
 class VisitorRoundTrip(VisitorHarness):
     """Stage "open": a message from an unapproved handset, through the plugin, the desk, the reply guard and the radio."""
 
+    def test_saved_route_can_miss_twice_then_an_ordinary_help_uses_fresh_relays_once(self):
+        from repeater.web import pilot_requests, visitor_events
+        clock = self.enterContext(patch.object(pilot_events, "time", wraps=time))
+        for module in (pilot_requests, visitor_events):
+            self.enterContext(patch.object(module, "time", clock))
+        offset = time.monotonic() - self.now
+        clock.monotonic.side_effect = lambda: self.now + offset
+        self.native.bridge.contacts.update(Contact(public_key=self.visitor_key, out_path_len=2, out_path=b"AB"))
+        relays = [b"CD", b"EF", b"GH"]
+        for attempt in range(3):
+            self.receive_relayed_dm(self.visitor, "HELP", relays)
+            self.assertEqual(self.pump(), ["visitors", "visitor"])
+            self.session.drain()
+            (reply,) = self.after(2)
+            self.assertTrue(reply.is_route_direct())
+            if attempt < 2:
+                self.assertEqual(reply.get_path_hashes(), [b"A", b"B"])
+                self.assertEqual(self.after(21), [])
+        self.assertEqual(reply.get_path_hashes(), relays[::-1])
+        reply.set_path(b"", PathUtils.encode_path_len(2, 0))
+        self.assertIn("HELP", self.reads(reply))
+        self.assertEqual(self.today()["acknowledged"], 1)
+        self.assertEqual(self.today()["answered"], 3)
+        self.assertEqual(bytes(self.native.bridge.contacts.get_by_key(self.visitor_key).out_path), b"AB")
+
     def test_last_request_carries_the_wait_back_over_the_same_relays(self):
         from repeater.web import visitor_events
         hashes = [b"AB", b"CD", b"EF"]
@@ -1654,6 +1671,32 @@ class VisitorRoundTrip(VisitorHarness):
         today = self.today()
         self.assertEqual((today["answered"], today["acknowledged"]), (2, 2))
         self.assertFalse([name for name in today if name.startswith("refused")])
+
+    def test_duplicate_ack_cannot_confirm_an_identical_reply_to_another_visitor(self):
+        other_ack = asyncio.Event()
+        other = self.handset(LocalIdentity(bytes(range(128, 160))), other_ack)
+        self.now += 61
+        self.says_soon("reg", step=0)
+        self.says_soon("reg", other, step=0)
+        start = len(self.native.radio.wires)
+        (first,) = self.after(1.1)
+        self.now += 0.2
+        line = self.reads(first)
+        # The first ACK has already cleared the bridge's pending entry. The
+        # same message and second would still produce its tag for either peer.
+        self.after(0.2)
+        self.assertEqual(len(self.texts(start)), 1)
+        self.assertEqual(self.session.status()["visitors"]["waiting"], 1)
+        (second,) = self.after(2)
+        first_tag, second_tag = (row[0] for row in self.db.execute(
+            "SELECT ack_tag FROM visitor_replies ORDER BY created"))
+        self.assertNotEqual(first_tag, second_tag)
+        self.assertFalse(self.run_async(self.native.bridge._try_confirm_send(first_tag)))
+        self.assertEqual(self.pump(), [])
+        self.session.drain()
+        self.assertEqual(self.today()["acknowledged"], 1)
+        self.assertEqual(self.reads(second, other, other_ack), line)
+        self.assertEqual(self.today()["acknowledged"], 2)
 
     def test_a_visitor_waits_while_the_approved_handsets_tour_runs(self):
         from mesh_edge.tour import GAP_SECONDS

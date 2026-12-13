@@ -514,6 +514,62 @@ class Desk(DeskCase):
         self.assertEqual(self.transport.sent[0][2], self.transport.asked[0][2])
         self.assertNotIn("ping_floods", self.counts())
 
+    def test_unsent_recovery_releases_its_cooldown_and_tries_the_original_route_again(self):
+        self.transport.refusals = [visitors.NO_ROUTE]
+        self.transport.result = {"sent": False, "untransmitted": True, "reason": "quote changed"}
+        self.assertEqual(self.say("LLM PING")[0], WAIT)
+        self.assertTrue(visitors.ping_flood_allowed(self.db, self.now))
+        self.assertEqual(self.desk.ledger.pool(self.now)[:3], (0, 0, 0))
+        original = self.transport.asked[0][2]
+        self.assertEqual(self.transport.sent[0][2], pilot_requests.ping_fallback_id(original))
+        self.transport.result = {}
+        self.now += visitors.RETRY_SECONDS
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertEqual(self.transport.sent[-1][2], original)
+        self.assertTrue(self.ack())
+        self.assertNotIn("ping_floods", self.counts())
+        self.assertEqual(self.desk.ledger.pool(self.now)[:3], (1, 1, 460))
+
+    def test_uncertain_flood_keeps_the_shared_cooldown_and_never_retries(self):
+        self.transport.refusals = [visitors.NO_ROUTE]
+        self.transport.result = {"sent": False, "reason": "quote changed"}
+        self.assertEqual(self.say("LLM PING")[0], "UNKNOWN_DELIVERY")
+        self.assertFalse(self.ack())
+        self.now += visitors.RETRY_SECONDS
+        self.assertIsNone(self.desk.step())
+        self.assertEqual(len(self.transport.sent), 1)
+        self.desk = self.new_desk()
+        self.assertFalse(visitors.ping_flood_allowed(self.db, self.now))
+        self.assertEqual(self.desk.ledger.pool(self.now)[:3], (1, 1, 460))
+
+    def test_cancelled_recovery_after_ack_timeout_never_repeats_the_directed_send(self):
+        self.assertEqual(self.say("LLM PING")[0], "IN_FLIGHT")
+        original = self.transport.sent[-1][2]
+        self.transport.result = {"sent": False, "untransmitted": True, "reason": "local airtime changed"}
+        self.now += 20
+        self.assertEqual(self.desk.step(), WAIT)
+        self.assertTrue(visitors.ping_flood_allowed(self.db, self.now))
+        self.assertEqual(self.desk.ledger.pool(self.now)[:3], (1, 1, 460))
+        self.transport.result = {}
+        self.now += visitors.RETRY_SECONDS
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertTrue(self.ack())
+        fallback = pilot_requests.ping_fallback_id(original)
+        self.assertEqual([call[2] for call in self.transport.asked], [original, fallback, fallback])
+        self.assertEqual(self.desk.ledger.pool(self.now)[:3], (2, 2, 920))
+        self.assertFalse(visitors.ping_flood_allowed(self.db, self.now))
+
+    def test_unrelated_receipt_cannot_erase_a_recovery_or_its_original_debit(self):
+        self.assertEqual(self.say("LLM PING")[0], "IN_FLIGHT")
+        tag = self.transport.sent[-1][3]
+        for arrival in (self.now - 0.1, self.now + 0.1, True, "now", float("nan"), float("inf")):
+            self.assertFalse(self.desk.acknowledge(tag, arrival))
+        self.assertTrue(self.desk.ledger.in_flight(self.desk._ref(VISITOR)))
+        self.now += 20
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertTrue(self.ack())
+        self.assertEqual(self.counts()["ping_floods"], 1)
+
     def test_slow_ping_quote_cannot_extend_the_deadline(self):
         received = self.now
         self.assertEqual(self.say("LLM PING")[0], "IN_FLIGHT")
@@ -1215,6 +1271,49 @@ class Desk(DeskCase):
         self.assertEqual(len(self.transport.sent), 3)
         self.assertEqual(self.desk.ledger.own(self.desk._ref(SECOND), self.now), (1, 1))
 
+    def test_route_change_requote_uses_the_same_request_and_original_deadline(self):
+        received = self.now
+        self.transport.result = {"sent": False, "untransmitted": True, "reason": "quote changed"}
+        self.assertEqual(self.say("HELP")[0], WAIT)
+        self.assertEqual(self.desk.ledger.pool(self.now)[:3], (0, 0, 0))
+        self.transport.result = {}
+        self.now = received + WAIT_SECONDS - 0.25
+        quote = self.transport.quote
+
+        def slow_quote(*args, **kwargs):
+            self.now += 0.5
+            return quote(*args, **kwargs)
+
+        with patch.object(self.transport, "quote", side_effect=slow_quote):
+            self.assertEqual(self.desk.step(), "expired before reply")
+        self.assertEqual(self.transport.asked[0], self.transport.asked[1])
+        self.assertEqual(len(self.transport.sent), 1)
+        self.assertEqual(self.desk.ledger.pool(self.now)[:3], (0, 0, 0))
+
+    def test_help_welcome_and_recovery_get_the_full_ack_interval_after_handoff(self):
+        send = self.transport.send_directed
+
+        def slow_send(*args, **kwargs):
+            self.now += 2
+            return send(*args, **kwargs)
+
+        with patch.object(self.transport, "send_directed", side_effect=slow_send):
+            self.welcome("HELP")
+            self.now += 19
+            self.desk.prune()
+            self.assertEqual(self.follow()[0], "IN_FLIGHT")
+            self.now += 19
+            self.assertTrue(self.ack())
+            self.transport.refusals = [visitors.NO_ROUTE]
+            self.transport.overrides["timeout_ms"] = 31000
+            self.assertEqual(self.say("LLM PING", SECOND), ("IN_FLIGHT", "Pong."))
+            tag = self.transport.sent[-1][3]
+            arrived = self.now + 30
+            self.now += 37
+            self.assertTrue(self.desk.acknowledge(tag, received_at=arrived))
+            self.assertFalse(self.desk.acknowledge(tag, arrived))
+            self.assertEqual(self.counts()["acknowledged"], 3)
+
     def test_one_reply_in_flight_per_person_and_one_persons_lost_ack_holds_up_nobody_else(self):
         self.assertEqual(self.say("HELP")[0], "IN_FLIGHT")
         # No acknowledgement yet. Their next reply waits for it.
@@ -1387,6 +1486,58 @@ class Session(DeskCase):
         return dict(type="dm", public_key=HANDSET, recipient_key=CONSOLE, verified=True,
                     request_id=f"{self.sequence:064x}", text=text, received_at=self.now)
 
+    def test_receipt_deadline_is_independent_of_the_five_second_dm_queue_age(self):
+        self.session.drain()
+        self.assertEqual(self.live.handle(self.approved()), "IN_FLIGHT")
+        tag = self.transport.handoffs[-1][2]
+        receipt = {"type": "ack", "tag": tag, "received_at": self.now + 1}
+        self.session.events.put_nowait((1, time.monotonic() - 6, receipt))
+        self.now += 7
+        self.session.drain()
+        self.assertEqual(self.session.status()["last_delivery_state"], "ACKNOWLEDGED")
+
+    def test_queued_receipts_settle_before_maintenance_even_after_a_slow_send(self):
+        self.session.drain()
+        self.assertEqual(self.say("HELP")[0], "IN_FLIGHT")
+        self.assertEqual(self.live.handle(self.approved()), "IN_FLIGHT")
+        self.session.queue_receipt(dict(type="visitor_ack", tag=self.transport.sent[0][3], received_at=self.now + 1))
+        self.session.queue_receipt(dict(type="ack", tag=self.transport.handoffs[-1][2], received_at=self.now + 2))
+        self.now += 25
+        self.session.drain()
+        self.assertEqual(self.session.status()["last_delivery_state"], "ACKNOWLEDGED")
+        self.assertEqual(self.counts()["acknowledged"], 1)
+
+    def test_receipt_during_visitor_processing_is_settled_before_step_expires_it(self):
+        self.session.drain()
+        self.assertEqual(self.say("HELP")[0], "IN_FLIGHT")
+        tag = self.transport.sent[-1][3]
+        self.now += 18
+        self.deliver(self.message("MESH", SECOND))
+        offer = self.desk.offer
+
+        def slow_offer(event):
+            result = offer(event)
+            self.session.queue_receipt(dict(type="visitor_ack", tag=tag, received_at=self.now + 1))
+            self.now += 3
+            return result
+
+        with patch.object(self.desk, "offer", side_effect=slow_offer):
+            self.session.drain()
+        state = self.db.execute("SELECT state FROM visitor_replies WHERE ack_tag=?", (tag,)).fetchone()
+        self.assertEqual(state[0], "ACKNOWLEDGED")
+
+    def test_receipt_queues_are_bounded_and_do_not_cross_reconnections(self):
+        self.session.drain()
+        self.assertEqual(self.say("HELP")[0], "IN_FLIGHT")
+        self.session.queue_receipt(dict(type="visitor_ack", tag=self.transport.sent[-1][3], received_at=self.now))
+        for n in range(self.session.acks.maxsize + 2):
+            self.session.queue_receipt(dict(type="ack", tag=n, received_at=self.now))
+        self.assertEqual(self.session.status()["ack_queue_drops"], {"approved": 2, "visitor": 0})
+        self.session.generation += 1
+        self.session.drain()
+        self.assertNotIn("acknowledged", self.counts())
+        self.assertEqual(self.db.execute("SELECT state FROM visitor_replies").fetchone()[0], "UNKNOWN_DELIVERY")
+
     def test_the_approved_handset_goes_first_and_its_acknowledgement_is_waited_for(self):
         self.deliver(self.message("HELP"))
         self.session.events.put_nowait((1, time.monotonic(), self.approved()))
@@ -1459,6 +1610,7 @@ class Session(DeskCase):
         # ones that found no room were dropped without ending the connection.
         self.assertIsNone(self.session.last_error)
         self.assertEqual((self.session.events.qsize(), self.session.visitor_acks.qsize()), (0, 16))
+        self.assertEqual(self.session.status()["ack_queue_drops"], {"approved": 0, "visitor": 24})
         self.session.connected = True
         self.session.drain()
         self.assertEqual(self.db.execute("SELECT state FROM visitor_replies").fetchone()[0], "ACKNOWLEDGED")

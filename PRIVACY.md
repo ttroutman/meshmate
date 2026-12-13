@@ -74,13 +74,17 @@ The MeshMate login covers its own panels. G3's host GUI also has a read-only API
 
 ### Reply records
 
-If the saved route says zero hops, MeshMate can reuse the repeaters that carried your last relayed DM. They may carry both delivery receipts and encrypted replies and can see the timing and route of each packet. For visitors, those repeaters can carry the reply even before G3 has saved a route back. MeshMate keeps each eligible radio’s temporary route separate by full public key, even if two radios have the same name.
+If the saved route says zero hops or G3 knows your contact but lacks a route, MeshMate can reuse the repeaters that carried your last relayed DM. They may carry both delivery receipts and encrypted replies and can see the timing and route of each packet. MeshMate keeps each eligible radio’s temporary route separate by full public key, even if two radios have the same name.
 
 The route is available in memory for 60 seconds after an ordinary relayed DM. Only the operator’s approved handset can request up to ten minutes with a relayed [`REPATH` request](LINKTEST.md#repair-a-route). Directed messages do not extend that window. A newer flood replaces the route. A direct zero-hop flood, `LEAVE` or a disconnect clears it for future requests.
 
+To detect a stale multi-hop route, G3 also compares a fingerprint of the saved path and the timing and receipt status of up to two recent replies per radio. This check uses memory only and looks back ten minutes. After two missed receipts, a different set of repeaters from a fresh DM may carry one encrypted reply. That trial leaves the saved route unchanged.
+
 A DM `PING` can trigger one encrypted **“Pong.”** by flood if a route is missing or a directed reply goes unacknowledged. The operator’s `REPATH` has its own fixed encrypted reply. Floods can expose the packet’s timing, short addresses and relay path to more listeners. Neither flood contains measurements, inbox items or chat history. A returning `PATH` packet can update the route in G3’s companion contact table, which has no fixed expiry.
 
-Each attempt uses the normal reply records. The station also stores the time of its most recent automatic flood reservation to enforce one per ten minutes across all radios, even after a restart. That single timestamp contains no sender identifier and stays until the next reservation replaces it.
+Each attempt uses the normal reply records. To keep a duplicate receipt from confirming a different radio’s reply, the station also holds the short acknowledgment tag in memory for three minutes. This temporary set contains no names or keys.
+
+G3 stores the time of its most recent automatic flood reservation to enforce one per ten minutes across all radios, even after a restart. A confirmed cancellation before transmission releases that reservation. An uncertain send still counts. That single timestamp contains no sender identifier and stays until the next reservation replaces it.
 
 If you're using the community service, MeshMate treats you as a visitor even after you register. It stores a keyed hash of your public key alongside reply timing, type, a request fingerprint, airtime and delivery state. This record omits the DM text. The station can match a known key to the hash using a secret in the same database. That lets the operator link replies to your radio.
 

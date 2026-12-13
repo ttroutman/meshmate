@@ -442,6 +442,8 @@ class Platform:
             break
 
     def tick(self):
+        if self.pilot:
+            self.pilot.drain_receipts()
         # Expiry and deletion remain available even if feature processing is stopped.
         self.commands.prune()
         self.governor.prune()

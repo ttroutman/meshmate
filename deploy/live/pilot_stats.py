@@ -3,6 +3,7 @@
 import math
 import cherrypy
 from .pilot_auth import require_pilot
+from .pilot_events import ack_counts
 
 
 async def aggregate(daemon):
@@ -24,6 +25,7 @@ async def aggregate(daemon):
     }
     counters["noise_floor_dbm"] = engine.get_cached_noise_floor()
     counters["router_queue_depth"] = daemon.router.queue.qsize()
+    counters.update(ack_counts())
     airtime = engine.airtime_budgets.node_stats()
     for name in ("total_airtime_ms", "total_rx_airtime_ms"):
         counters[name] = airtime.get(name)

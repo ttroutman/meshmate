@@ -41,9 +41,27 @@ def ping_flood_allowed(db, now):
     return math.isfinite(last) and now - last >= PING_FLOOD_SECONDS
 
 
-def mark_ping_flood(db, now):
-    """Write only a timestamp in the same transaction as the transmission debit."""
+def _ping_slot(db):
+    # Only the timestamp survives a restart. A new connection has no authority
+    # to refund the previous worker's unresolved attempt.
+    db.execute("""CREATE TEMP TABLE IF NOT EXISTS ping_flood_reservation(
+                  slot INTEGER PRIMARY KEY, token TEXT NOT NULL, stamp TEXT NOT NULL)""")
+
+
+def mark_ping_flood(db, now, token):
+    """Reserve the shared cooldown in the same transaction as the transmission debit."""
+    _ping_slot(db)
     db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('last_ping_flood',?)", (str(now),))
+    db.execute("INSERT OR REPLACE INTO ping_flood_reservation VALUES(1,?,?)", (token, str(now)))
+
+
+def release_ping_flood(db, token):
+    """Refund only the matching unsent attempt, in the transaction that removes its debit."""
+    _ping_slot(db)
+    removed = db.execute("""DELETE FROM settings WHERE key='last_ping_flood'
+                            AND value=(SELECT stamp FROM ping_flood_reservation WHERE token=?)""", (token,))
+    db.execute("DELETE FROM ping_flood_reservation WHERE token=?", (token,))
+    return bool(removed.rowcount)
 
 
 def binding(config, companion_key):
@@ -114,6 +132,12 @@ def valid_tag(value):
     return type(value) is int and 0 <= value <= 0xFFFFFFFF
 
 
+def ack_received_in_time(received_at, now, created, deadline):
+    """An early ACK may arrive during handoff. A queued ACK keeps its original arrival time."""
+    arrived = now if received_at is None else received_at
+    return type(arrived) in (int, float) and created <= arrived <= now and arrived < deadline
+
+
 def quote_reason(quote, config, now, *, repath=False, ping_fallback=False):
     if isinstance(quote, dict) and "refusal" in quote:
         # Keep aggregate suppression reasons bounded and free of untrusted text.
@@ -160,9 +184,11 @@ def send_reason(result):
         "declined before transmit",
         "local airtime changed",
         BUSY,
+        STRAINED,
         "handoff unconfirmed",
         "quote expired",
         "quote changed",
+        "direct route available",
         "radio unavailable",
         "airtime budget",
     )
@@ -229,22 +255,28 @@ class LiveHelp:
         """Retry a reply the radio could not take a moment ago. See Governor.resume."""
         return self.governor.resume()
 
-    def acknowledge(self, tag):
+    def acknowledge(self, tag, received_at=None):
         if not valid_tag(tag):
             return False
-        self.governor.cancel_ping_fallback(tag=tag)
         db, now = self.governor.db, self.governor.clock()
         with immediate(db):
             row = db.execute(
-                """SELECT t.* FROM live_help_receipts r JOIN delivery_transactions t USING(token)
-                   WHERE r.ack_tag=? AND t.state='IN_FLIGHT'""",
+                """SELECT t.*,p.token AS prompt FROM live_help_receipts r
+                   JOIN delivery_transactions t USING(token)
+                   LEFT JOIN live_consent_prompts p USING(token) WHERE r.ack_tag=?""",
                 (tag,),
             ).fetchone()
-            if row is None:
+            if row is None or not ack_received_in_time(received_at, now, row["created"], math.inf):
+                return False
+            # A matching late ACK still stops a waiting recovery Pong, even after expiry.
+            self.governor.cancel_ping_fallback(tag=tag)
+            if row["state"] != "IN_FLIGHT":
                 return False
             wait = self.governor.ack_waits.get(row["token"], ACK_WINDOW)
-            ok = fresh(row["created"], now, wait) and now < row["created"] + wait
+            ok = ack_received_in_time(received_at, now, row["created"], row["created"] + wait)
             self.governor._settle(row, ok)
+            if ok and row["prompt"]:
+                self.governor.prompt_ack_at = now if received_at is None else received_at
             return ok
 
     def disconnected(self):

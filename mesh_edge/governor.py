@@ -25,6 +25,7 @@ from .live_help import (
     ping_fallback_id,
     ping_flood_allowed,
     quote_reason,
+    release_ping_flood,
     send_reason,
     valid_tag,
 )
@@ -75,6 +76,9 @@ class Governor:
         # Seconds to wait for the ACK of the reply in flight, by token. In memory only:
         # a restart settles every reply in flight as unconfirmed.
         self.ack_waits = {}
+        # The one approved handset may have one open question. An ACK drained
+        # ahead of queued DMs cannot authorize a YES that arrived before it.
+        self.prompt_ack_at = self.clock()
         with immediate(db):
             db.execute("DELETE FROM channel_trial_grants")
             db.execute(
@@ -358,6 +362,9 @@ class Governor:
 
     def _defer(self, job, cause, now, due=None):
         """Keep one refused reply for another try, or count it as dropped once time is up."""
+        # A missing-route PING has not gone out yet. Prefer a directed quote
+        # again after a wait. A PING already handed off has no such option.
+        job = job.get("initial_ping", job)
         if job.get("follow_up"):
             # A tour message keeps its own place (mesh_edge/tour.py) and is offered again from
             # there. It never takes the one slot in which a person's reply may be waiting.
@@ -519,7 +526,7 @@ class Governor:
         if full:
             # Consent cannot be confirmed using a suppressed, failed or simulated prompt.
             # A YES that arrives before the prompt's ACK never gains authority from it later.
-            if command == "YES" and not self._prompt_acknowledged(key):
+            if command == "YES" and not self._prompt_acknowledged(key, event["received_at"]):
                 # Nothing is confirmed. The sender is told why. An answer to a question
                 # this station did send is not held to the spacing, as with a confirmed YES.
                 # That question is withdrawn, so it cannot be answered twice. A question
@@ -578,9 +585,12 @@ class Governor:
             request=request_digest(key, request_id), command="", forget_sender=False, linktest=False,
             ration=None, spaced=True, generation=self.tx_generation, tries=0, follow_up=True))
 
-    def _prompt_acknowledged(self, key):
+    def _prompt_acknowledged(self, key, received_at):
+        if received_at < self.prompt_ack_at:
+            return False
         return self.db.execute(
             """SELECT 1 FROM live_consent_prompts p JOIN delivery_transactions t USING(token)
+               JOIN live_verified_handoffs h USING(token)
                WHERE p.public_key=? AND t.state='ACKNOWLEDGED'""",
             (key,),
         ).fetchone() is not None
@@ -594,6 +604,17 @@ class Governor:
             command=command, forget_sender=forget_sender, linktest=linktest, ration=ration, spaced=spaced,
             generation=self.tx_generation, tries=0))
 
+    def _ack_tag_taken(self, tag):
+        if self.db.execute("SELECT 1 FROM live_help_receipts WHERE ack_tag=?", (tag,)).fetchone():
+            return True
+        # Visitor records only exist on a station with a visitor desk.
+        if not self.db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='visitor_replies'").fetchone():
+            return False
+        return self.db.execute(
+            "SELECT 1 FROM visitor_replies WHERE ack_tag=? AND state='IN_FLIGHT'", (tag,)
+        ).fetchone() is not None
+
     def _attempt(self, job):
         event, companion_key, transport, reply, request, command, forget_sender, linktest, ration = (
             job[k] for k in ("event", "companion_key", "transport", "reply", "request", "command",
@@ -602,15 +623,14 @@ class Governor:
         fallback = job.get("ping_fallback", False)
         ping = (linktest and not fallback and event.get("via") == "dm" and event.get("text") == "LLM PING"
                 and not any(k in event for k in ("visitor", "shadow", "channel", "public_channel", "question")))
-        if fallback:
-            if not transport.accepts_linktest(event):
-                return self.suppress("disconnected before reply")
-            if not ping_flood_allowed(self.db, now):
-                return self.suppress("command cooldown")
+        if linktest and not transport.accepts_linktest(event):
+            return self.suppress("disconnected before reply")
+        if fallback and not ping_flood_allowed(self.db, now):
+            return self.suppress("command cooldown")
         job["tries"] += 1
         # The first try keeps the 30 s rule. Only a reply that was held may be older.
         max_age = STALE_SECONDS if job["tries"] > 1 else FRESH_SECONDS
-        if fallback:
+        if fallback or job.get("requote"):
             max_age = DEFER_SECONDS
         if job["tries"] > 1 or fallback:
             if not fresh(event["received_at"], now, max_age):
@@ -656,10 +676,15 @@ class Governor:
         if not fresh(event["received_at"], now, max_age):
             return self.suppress("stale request")
         reason = quote_reason(quote, self.config, now, repath=repath, ping_fallback=fallback)
-        if ping and reason == "unknown route" and self._queue_ping_fallback(job, now):
-            return DEFERRED
+        if reason == "unknown route" and full and not (fallback or repath or job.get("follow_up")):
+            # Wait for this contact's route on the original authenticated grant.
+            # Only PING may try a short encrypted flood.
+            job["requote"] = True
+            if ping and self._queue_ping_fallback(job, now):
+                return DEFERRED
+            return self._defer(job, reason, now)
         if fallback and reason == "direct route available" and "initial_ping" in job:
-            return self._defer(job["initial_ping"], reason, now)
+            return self._defer(job, reason, now)
         if reason in (BUSY, AIRTIME, STRAINED) or (fallback and reason == "PING ACK pending"):
             # The station issued no quote and left the request open. A busy radio clears
             # in a moment. The repeater's own transmit limit clears as its rolling minute
@@ -673,15 +698,13 @@ class Governor:
         held_state = None
         with immediate(self.db):
             reason = self._reason(event, reply, now, cost, request, ration=ration, spaced=job["spaced"])
-            if not self.help_armed(companion_key) or (fallback and job["generation"] != self.tx_generation):
+            if not self.help_armed(companion_key) or job["generation"] != self.tx_generation:
                 reason = "kill switch"
-            elif fallback and not transport.accepts_linktest(event):
+            elif linktest and not transport.accepts_linktest(event):
                 reason = "disconnected before reply"
             elif fallback and not ping_flood_allowed(self.db, now):
                 reason = "command cooldown"
-            elif self.db.execute(
-                "SELECT 1 FROM live_help_receipts WHERE ack_tag=?", (tag,)
-            ).fetchone():
+            elif self._ack_tag_taken(tag):
                 reason = "ambiguous ACK tag"
             if not reason:
                 self.db.execute(
@@ -706,7 +729,7 @@ class Governor:
                     )
                 self.db.execute("INSERT INTO live_help_receipts VALUES(?,?)", (token, tag))
                 if fallback:
-                    mark_ping_flood(self.db, now)
+                    mark_ping_flood(self.db, now, token)
                 if ration:
                     self.db.execute("INSERT INTO linktest_rations VALUES(?,?)", (token, ration))
                 if full and reply.consent:
@@ -727,16 +750,14 @@ class Governor:
         # The SSE subscriber is established before any request can reach this
         # point. Its ACK tag and the budget debit are durable before handoff.
         # An ambiguous POST consumes the debit and is never repeated.
-        if linktest and not self.help_armed(companion_key):
-            self.ack_waits.pop(token, None)
-            with self.db:
-                self.db.execute("UPDATE delivery_transactions SET state='SUPPRESSED',estimated_ms=0 WHERE token=?",
-                                (token,))
-            return self.suppress("kill switch")
-        try:
-            result = transport.send_directed(key, reply.text, timestamp, quote, **scope)
-        except (http.client.HTTPException, OSError, ValueError, RuntimeError):
-            result = None
+        stopped = not self.help_armed(companion_key) or job["generation"] != self.tx_generation
+        if stopped:
+            result = {"sent": False, "untransmitted": True}
+        else:
+            try:
+                result = transport.send_directed(key, reply.text, timestamp, quote, **scope)
+            except (http.client.HTTPException, OSError, ValueError, RuntimeError):
+                result = None
         if (
             isinstance(result, dict)
             and result.get("sent") is True
@@ -746,33 +767,39 @@ class Governor:
             and valid_tag(result.get("expected_ack"))
             and result["expected_ack"] == tag
         ):
+            # Keep the pre-handoff ledger timestamp and allow the whole route
+            # timeout from handoff. A synchronous ACK may already have settled it.
+            if token in self.ack_waits:
+                due = self.clock() + self.ack_waits[token]
+                self.ack_waits[token] = due - now
+                if ping:
+                    self._queue_ping_fallback(job, due, tag)
             with self.db:
                 self.db.execute("INSERT INTO live_verified_handoffs VALUES(?)", (token,))
                 if reply.opens_channel_trial:
                     self.commands.wywo.trial_handoff(event)
             if job["tries"] > 1:
                 self.retries["sent_after_wait"] += 1
-            if ping and token in self.ack_waits:
-                # Radio jitter can make handoff later than the ledger reservation.
-                # Give the handset the whole route-dependent ACK window.
-                due = self.clock() + self.ack_waits[token]
-                self.ack_waits[token] = due - now
-                self._queue_ping_fallback(job, due, tag)
         elif isinstance(result, dict) and result.get("sent") is False and result.get("untransmitted") is True:
-            # The station vouches that nothing reached the radio and has reopened
-            # the request. Take the debit back, so a reply that was never sent
-            # does not start the spacing or use a slot, and try again shortly.
+            # Only positive proof that nothing reached the radio permits a refund.
+            # Never undo a settlement that arrived during handoff.
             self.ack_waits.pop(token, None)
             with immediate(self.db):
-                self.db.execute("DELETE FROM delivery_transactions WHERE token=? AND state='IN_FLIGHT'", (token,))
-                if held_state is not None:
+                refunded = self.db.execute(
+                    "DELETE FROM delivery_transactions WHERE token=? AND state='IN_FLIGHT'", (token,)
+                ).rowcount
+                if refunded and fallback:
+                    release_ping_flood(self.db, token)
+                if refunded and held_state is not None:
                     self.db.execute(
                         "UPDATE held_messages SET state=? WHERE id=? AND public_key=? AND state='IN_FLIGHT'",
                         (held_state[0], reply.held_id, key),
                     )
-            if fallback:
-                return self.suppress(send_reason(result))
-            return self._defer(job, send_reason(result), now)
+            if refunded:
+                if stopped:
+                    return self.suppress("kill switch")
+                job["requote"] = True
+                return self._defer(job, send_reason(result), self.clock())
         else:
             # Uncertain. The debit stands and nothing is repeated.
             self.settle(token, False)
@@ -993,7 +1020,7 @@ class Governor:
                 "SELECT * FROM delivery_transactions WHERE state='IN_FLIGHT' AND created<=?",
                 (now - ACK_WINDOW,),
             ).fetchall():
-                if row["created"] <= now - self.ack_waits.get(row["token"], ACK_WINDOW):
+                if now >= row["created"] + self.ack_waits.get(row["token"], ACK_WINDOW):
                     self._settle(row, False)
             self.db.execute(
                 "DELETE FROM delivery_transactions WHERE created<=? AND state NOT IN ('SELECTED','IN_FLIGHT')",

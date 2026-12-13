@@ -1,5 +1,6 @@
 """YES counts only for a question that was put, sent and acknowledged. In memory only."""
 
+import time
 import unittest
 from unittest.mock import patch
 
@@ -145,6 +146,49 @@ class ConsentDeliveryTests(unittest.TestCase):
         self.assertEqual(self.dm("YES", wait=5), ("DEFERRED", None))
         self.assertNotIn("is on", self.wait_out())
         self.assertEqual(self.stored(), (0, 0))
+
+    def test_draining_an_ack_first_cannot_authorize_a_yes_received_before_it(self):
+        for yes_after_ack in (False, True):
+            self.bench()
+            self.assertEqual(self.dm("REG", ack=False)[0], "IN_FLIGHT")
+            tag = self.now
+            self.now += 4 if yes_after_ack else 2
+            answer = self.event("YES")
+            self.now += 3
+            self.assertTrue(self.live.acknowledge(tag, tag + 3))
+            self.assertEqual(self.live.handle(answer), "IN_FLIGHT")
+            self.assertEqual(self.stored(), (int(yes_after_ack), 0))
+            self.assertIn("signed up" if yes_after_ack else UNCONFIRMED, self.transport.handoffs[-1][1])
+
+    def test_ack_and_yes_arriving_during_watch_sync_keep_their_original_order(self):
+        for yes_after_ack in (True, False):
+            self.bench()
+            session = PilotSession(self.transport, self.live)
+            session.connected, session.generation = True, 1
+            self.assertEqual(self.dm("REG", ack=False)[0], "IN_FLIGHT")
+            handed, tag = self.now, self.transport.handoffs[-1][2]
+            self.now += 18
+
+            def sync():
+                if self.now != handed + 18:
+                    return
+                # Both queues receive events while the worker waits on HTTP.
+                # Processing resumes after the 20-second ACK deadline.
+                receipt = dict(type="ack", tag=tag, received_at=handed + 19)
+                if yes_after_ack:
+                    session.queue_receipt(receipt)
+                    self.now += 2
+                session.events.put_nowait((1, time.monotonic(), self.event("YES")))
+                if not yes_after_ack:
+                    session.queue_receipt(receipt)
+                self.now = handed + 21
+
+            with patch.object(session, "_sync_wywo", side_effect=sync):
+                session.drain()
+            state = self.db.execute("SELECT state FROM delivery_transactions WHERE created=?", (handed,)).fetchone()
+            self.assertEqual(state[0], "ACKNOWLEDGED")
+            self.assertEqual(self.stored(), (int(yes_after_ack), 0))
+            self.assertIn("signed up" if yes_after_ack else UNCONFIRMED, self.transport.handoffs[-1][1])
 
     def test_a_held_question_is_not_asked_once_another_has_taken_its_place(self):
         self.transport.overrides = {"learned_directed": False, "refusal": BUSY}

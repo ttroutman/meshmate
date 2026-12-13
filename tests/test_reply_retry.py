@@ -200,6 +200,44 @@ class ReplyRetryTests(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT count(*) FROM live_consent_prompts").fetchone()[0], 1)
         self.assertEqual(self.suppressed(), {})
 
+    def test_route_learning_requotes_the_original_request_without_repeating_the_command(self):
+        event = self.dm("REG")
+        self.transport.overrides = {"refusal": "unknown route"}
+        with patch.object(self.cmd, "dispatch", wraps=self.cmd.dispatch) as dispatch:
+            self.assertEqual(self.live.handle(event), "DEFERRED")
+            self.assertEqual(self.rows(), 0)
+            self.assertFalse(self.transport.handoffs)
+            self.transport.overrides = {}
+            self.transport.result = dict(DECLINED, reason="quote changed")
+            self.now += 1
+            self.assertEqual(self.resume(), "DEFERRED")
+            self.assertEqual(self.rows(), 0)
+            self.assertFalse(self.gov.ack_waits)
+            self.assertEqual(self.transport.last_request, event["request_id"])
+            self.transport.result = {}
+            self.now += 1
+            self.assertEqual(self.resume(), "IN_FLIGHT")
+            self.assertEqual(self.transport.last_request, event["request_id"])
+            self.assertEqual(len({text for _, text, _ in self.transport.quoted}), 1)
+            dispatch.assert_called_once()
+        self.assertEqual(self.rows(), 1)
+        self.assertEqual(self.live.handle(event), "duplicate request")
+        self.assertTrue(self.live.acknowledge(self.now))
+
+    def test_waiting_for_a_route_never_renews_the_original_deadline(self):
+        self.transport.overrides = {"refusal": "unknown contact"}
+        self.assertEqual(self.live.handle(self.dm("HELP")), "unknown contact")
+        self.assertIsNone(self.gov.deferred)
+        self.transport.overrides = {"refusal": "unknown route"}
+        self.assertEqual(self.live.handle(self.dm("HELP")), "DEFERRED")
+        self.now += DEFER_SECONDS - 1
+        self.assertEqual(self.resume(), "DEFERRED")
+        self.now += 1
+        self.assertEqual(self.resume(), "unknown route")
+        self.assertIsNone(self.gov.deferred)
+        self.assertFalse(self.transport.handoffs)
+        self.assertEqual(self.rows(), 0)
+
     def test_send_declined_until_the_window_closes_is_counted_by_reason(self):
         self.transport.result = dict(DECLINED)
         self.assertEqual(self.live.handle(self.dm("MESH")), "DEFERRED")
@@ -213,6 +251,7 @@ class ReplyRetryTests(unittest.TestCase):
 
     def test_uncertain_send_is_charged_counted_and_never_repeated(self):
         for result, label in (({"sent": False}, "transport declined send"),
+                              ({"sent": False, "reason": "quote changed"}, "quote changed"),
                               ({"sent": False, "reason": "handoff unconfirmed"}, "handoff unconfirmed"),
                               ({"is_flood": True}, "handoff uncertain")):
             with self.subTest(result=result):

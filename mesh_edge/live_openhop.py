@@ -181,11 +181,16 @@ class OpenHopPilot:
             raise ValueError("invalid pilot frame")
         kind = raw.get("type")
         if kind == "ack" and self._session and _uint32(raw.get("tag")):
+            event = {"type": "ack", "tag": raw["tag"]}
+            if "received_at" in raw:
+                if not number(raw["received_at"]) or raw["received_at"] < 0:
+                    raise ValueError("invalid ACK receipt time")
+                event["received_at"] = raw["received_at"]
             if raw.get("visitor") is True and self.visitors_negotiated in ("named", "open"):
                 # Of a reply to a visitor. The session keeps these apart, so that they never
                 # take the room of the approved handset's events.
-                return {"type": "visitor_ack", "tag": raw["tag"]}
-            return {"type": "ack", "tag": raw["tag"]}
+                event["type"] = "visitor_ack"
+            return event
         if kind == "linktest_live":
             return self._live_event(raw)
         if kind == "visitors":
@@ -678,13 +683,25 @@ class OpenHopPilot:
             raise
 
     def _post(self, body, endpoint=DIRECTED):
-        conn = http.client.HTTPConnection("127.0.0.1", 8000, timeout=4)
+        # A busy channel can delay the single radio write past four seconds.
+        # Only a directed send waits on that write. Never repeat a lost POST.
+        sending = endpoint == DIRECTED and body.get("operation") == "send"
+        conn = http.client.HTTPConnection("127.0.0.1", 8000, timeout=12 if sending else 4)
         try:
+            try:
+                headers = _auth(self.token_file) | {"Content-Type": "application/json"}
+                if sending:
+                    conn.connect()
+            except (OSError, ValueError):
+                if sending:
+                    # No bytes of this POST could have reached the station.
+                    return {"sent": False, "untransmitted": True, "reason": "radio unavailable"}
+                raise
             conn.request(
                 "POST",
                 endpoint,
                 body=json.dumps(body).encode("ascii"),
-                headers=_auth(self.token_file) | {"Content-Type": "application/json"},
+                headers=headers,
             )
             response = conn.getresponse()
             if response.status != 200:
@@ -899,10 +916,14 @@ class OpenHopPilot:
             or issued[5] is not repath
             or issued[6] is not ping_fallback
             or not self._matches(quote, public_key, repath=repath, ping_fallback=ping_fallback)
-            or not 0 <= time.monotonic() - issued[4] <= 5
-            or not _resources_ok()
         ):
             raise ValueError("directed quote unavailable")
+        # The bound quote was consumed locally and no send was posted. Once
+        # the HTTP request starts, only the station can prove it didn't transmit.
+        if not 0 <= time.monotonic() - issued[4] <= 5:
+            return {"sent": False, "untransmitted": True, "reason": "quote expired"}
+        if not _resources_ok():
+            return {"sent": False, "untransmitted": True, "reason": STRAINED}
         result = self._post(body | {"operation": "send", "quote_token": issued[2]})
         if result.get("sent") is False:
             # "untransmitted" is the station's word that nothing reached the radio

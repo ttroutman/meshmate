@@ -128,6 +128,54 @@ class VisitorMail(DeskCase):
         self.assertFalse(self.desk.receipts)
         self.assertFalse(self.desk.community.pending)
 
+    def test_delayed_ack_and_yes_use_their_actual_arrival_order(self):
+        send = self.transport.send_directed
+
+        def slow_send(*args, **kwargs):
+            self.now += 2
+            return send(*args, **kwargs)
+
+        # The second ACK arrives while the station is still confirming the handoff.
+        for key, offset, expected in ((VISITOR, 7, "No confirmed"), (SECOND, -1, "mentions only")):
+            with patch.object(self.transport, "send_directed", side_effect=slow_send):
+                self.assertIn("YES", self.say("REG", key)[1])
+            handed = self.now
+            self.now += 9
+            self.assertTrue(self.desk.acknowledge(self.transport.sent[-1][3], handed + offset))
+            yes = self.message("YES", key) | {"received_at": handed + 6}
+            self.assertEqual(self.desk.offer(yes), "QUEUED")
+            self.assertEqual(self.desk.step(), "IN_FLIGHT")
+            self.assertIn(expected, self.transport.sent[-1][1])
+            self.assertTrue(self.ack())
+        self.assertEqual(self.desk.watches(), {SECOND: ["Public"]})
+
+    def test_timely_ack_cannot_revive_a_prompt_that_expired_in_the_queue(self):
+        self.assertIn("YES", self.say("REG")[1])
+        arrived = self.now + 1
+        self.now += 601
+        self.assertTrue(self.desk.acknowledge(self.transport.sent[-1][3], arrived))
+        self.assertIsNone(self.desk.community.pending[VISITOR].delivered)
+        self.assertIn("No confirmed", self.answered("YES"))
+        self.assertFalse(self.desk.watches())
+
+    def test_ack_arriving_at_deadline_cannot_advance_mail_but_a_queued_timely_ack_can(self):
+        self.enroll()
+        self.assertEqual(self.post("x" * 120), "held")
+        page = self.cmd.wywo.retrieve(VISITOR, self.now)
+        self.assertIsNotNone(page.next_offset)
+        self.assertEqual(self.say("?")[0], "IN_FLIGHT")
+        handed = self.now
+        self.now += 26
+        self.assertFalse(self.desk.acknowledge(self.transport.sent[-1][3], handed + 20))
+        self.assertEqual(self.cmd.wywo.retrieve(VISITOR, self.now), page)
+        self.now += 601
+        self.assertEqual(self.say("M")[0], "IN_FLIGHT")
+        tag, handed = self.transport.sent[-1][3], self.now
+        self.now += 26
+        self.assertTrue(self.desk.acknowledge(tag, handed + 19))
+        self.assertFalse(self.desk.acknowledge(tag, handed + 19))
+        self.assertEqual(self.cmd.wywo.retrieve(VISITOR, self.now).held_offset, page.next_offset)
+
     def test_revoke_or_pause_works_with_no_transmit_budget(self):
         self.enroll()
         self.assertEqual(self.post(), "held")

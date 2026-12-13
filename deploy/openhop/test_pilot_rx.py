@@ -520,8 +520,10 @@ class ReceiveTests(unittest.IsolatedAsyncioTestCase):
         key, peer = person[0].get_public_key().hex(), self.peer.get_public_key().hex()
         await self.receive(self.dm_from(person, "help"))
         # More replies to visitors than the table holds are waiting for their acknowledgement.
+        failures = pilot_events.ack_counts()["ack_registration_failures"]
         for tag in range(1, 40):
-            pilot_events.track_quote(self.bridge, key, tag)
+            self.assertEqual(bool(pilot_events.track_quote(self.bridge, key, tag)), tag <= 16)
+        self.assertEqual(pilot_events.ack_counts()["ack_registration_failures"] - failures, 23)
         self.assertEqual(len(self.sub.visitor_tags), 16)
         self.assertEqual(self.sub.tags, {})
         # The approved handset still has every place of its own.
@@ -529,29 +531,63 @@ class ReceiveTests(unittest.IsolatedAsyncioTestCase):
             pilot_events.track_quote(self.bridge, peer, tag)
         self.assertEqual(len(self.sub.tags), 16)
         # Each acknowledgement reaches the worker once, whoever the reply was for.
-        for tag in (1, 101, 1, 39):
-            self.sub.on_ack(tag)
+        with patch("time.time", return_value=1800000001.25):
+            for tag in (1, 101, 1, 39):
+                self.sub.on_ack(tag)
         self.assertEqual([self.sub.queue.get_nowait() for _ in range(2)],
-                         [{"type": "ack", "tag": 1, "visitor": True}, {"type": "ack", "tag": 101}])
+                         [{"type": "ack", "tag": 1, "visitor": True, "received_at": 1800000001.25},
+                          {"type": "ack", "tag": 101, "received_at": 1800000001.25}])
         self.assertTrue(self.sub.queue.empty())
-        # With a worker that has stopped reading, the acknowledgements of visitor replies fill
-        # the first half of the queue and no more, and never end the connection.
+        # Even a full command queue leaves room for every registered receipt.
+        for n in range(16):
+            self.sub.put({"type": "dm", "order": n})
         self.assertEqual(sorted(self.sub.visitor_tags), list(range(2, 17)))
-        for tag in range(2, 17):
+        self.assertIsNotNone(pilot_events.track_quote(self.bridge, key, 17))
+        self.assertIsNotNone(pilot_events.track_quote(self.bridge, peer, 117))
+        for tag in [*range(2, 18), *range(102, 118)]:
             self.sub.on_ack(tag)
-        self.assertEqual(self.sub.queue.qsize(), 8)
+        self.assertEqual(self.sub.queue.qsize(), 48)
         self.assertEqual(self.sub.visitor_tags, {})
+        self.assertEqual(self.sub.tags, {})
+        # A backlogged stream cannot accept new reservations until drained.
+        self.assertIsNone(pilot_events.track_quote(self.bridge, key, 18))
+        self.assertIsNone(pilot_events.track_quote(self.bridge, peer, 118))
         self.assertFalse(self.sub.overflow.is_set())
-        # The other half stays the approved handset's: eight of its own still fit.
-        for tag in range(102, 110):
-            self.sub.on_ack(tag)
-        self.assertEqual(self.sub.queue.qsize(), 16)
-        self.assertFalse(self.sub.overflow.is_set())
-        while not self.sub.queue.empty():
-            self.sub.queue.get_nowait()
+        for tag in [*range(2, 18), *range(102, 118)]:
+            self.assertEqual(self.sub.queue.get_nowait()["tag"], tag)
+        self.assertIsNotNone(pilot_events.track_quote(self.bridge, key, 18))
+        self.assertIsNotNone(pilot_events.track_quote(self.bridge, peer, 118))
+        for n in range(16):
+            self.assertEqual(self.sub.queue.get_nowait(), {"type": "dm", "order": n})
         # A key that no message of its own opened anything for registers nothing.
         pilot_events.track_quote(self.bridge, stranger[0].get_public_key().hex(), 500)
         self.assertNotIn(500, self.sub.visitor_tags | self.sub.tags)
+
+    async def test_ack_expiry_cancellation_and_queue_failure_are_bounded_and_scoped(self):
+        from repeater.web import pilot_events
+        import queue
+        await self.visitors("open")
+        person = self.person(64)
+        key, peer = person[0].get_public_key().hex(), self.peer.get_public_key().hex()
+        await self.receive(self.dm_from(person, "help"))
+        old = pilot_events.track_quote(self.bridge, key, 22)
+        self.assertIsNone(pilot_events.track_quote(self.bridge, peer, 22))
+        pilot_events.release_ack(old)
+        self.assertIsNotNone(pilot_events.track_quote(self.bridge, key, 22))
+        pilot_events.release_ack(old)
+        self.assertIn(22, self.sub.visitor_tags)
+        drops = pilot_events.ack_counts()["ack_drops"]
+        with patch.object(self.sub.queue, "put_nowait", side_effect=queue.Full):
+            self.sub.on_ack(22)
+        self.assertFalse(self.sub.overflow.is_set())
+        self.assertEqual(pilot_events.ack_counts()["ack_drops"], drops + 1)
+        for tag in range(1, 17):
+            self.assertIsNotNone(pilot_events.track_quote(self.bridge, peer, tag))
+        with patch.object(pilot_events, "time", monotonic=lambda: time.monotonic() + 181):
+            self.assertIsNotNone(pilot_events.track_quote(self.bridge, peer, 23))
+        self.sub.on_ack(1)
+        self.assertTrue(self.sub.queue.empty())
+        self.assertEqual(list(self.sub.tags), [23])
 
     async def test_follow_ups_are_given_to_a_bounded_number_of_messages_an_hour(self):
         from repeater.web import visitor_events
@@ -620,6 +656,28 @@ class ReceiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("secret", str(unknown))
         await self.subscribe(policy | {"linktest_live":"dm"}, live="#bot")
         self.assertIsNone(self.sub.bot)
+
+    async def test_queued_dm_cannot_become_a_route_trial_while_waiting(self):
+        from repeater.web import pilot_requests
+
+        ingress = await self.visitors("open")
+        clock = self.enterContext(patch.object(pilot_requests, "time", wraps=time))
+        for sender in ((self.peer, self.origin), self.person(64)):
+            with self.subTest(approved=sender[0] is self.peer):
+                # The DM arrives before the second receipt deadline. By grant
+                # creation six seconds later (as for MULTI), both have elapsed.
+                arrival = time.monotonic()
+                clock.monotonic.return_value = arrival + 6
+                dm = await self.receive(self.dm_from(sender, "HELP", flood=b"CD"))
+                grants = (self.sub.grants if sender[0] is self.peer
+                          else ingress.grants_for(sender[0].get_public_key().hex()))
+                for offset in (-42, -17):
+                    clock.monotonic.return_value = arrival + offset
+                    grants.routes.sent(2, b"AB", SimpleNamespace(acknowledged=False), 20000)
+                clock.monotonic.return_value = arrival + 6
+                self.assertTrue(grants.routes.missed_twice(arrival + 6))
+                self.assertEqual(grants.return_path(dm["request_id"]), (b"D", b"C"))
+                self.assertFalse(grants.alternate(dm["request_id"], 2, b"AB"))
 
     async def test_live_multi_records_distinct_prefilter_routes_in_six_seconds(self):
         await self.subscribe(self.policy | {"linktest_live": "#bot", "name": "Sample Station"}, live="#bot")
@@ -877,13 +935,13 @@ class ReceiveTests(unittest.IsolatedAsyncioTestCase):
         original.set_path(b"ABCDEF", 0x82)  # Two three-byte relay hashes.
         await self.planned_acks(original)
         key = self.peer.get_public_key()
-        for n, raw in ((-1, b""), (0x41, b"xy"), (0, b""), (64, b""), (128, b"")):
+        for n, raw in ((-1, b""), (255, b""), (0x41, b"xy"), (0, b""), (64, b""), (128, b"")):
             self.bridge.contacts.update(Contact(public_key=key, out_path_len=n, out_path=raw))
             (receipt,) = await self.planned_acks(self.dm("HELP"))
             ack, delay = receipt
             self.assertEqual((ack.get_payload_type(), delay), (PAYLOAD_TYPE_ACK, 0.2))
-            self.assertEqual(ack.is_route_flood(), n == -1)
-            self.assertEqual(ack.get_path_hashes(), [] if n == -1 else [raw] if raw else [b"DEF", b"ABC"])
+            self.assertTrue(ack.is_route_direct())
+            self.assertEqual(ack.get_path_hashes(), [raw] if raw else [b"DEF", b"ABC"])
             saved = self.bridge.contacts.get_by_key(key)
             self.assertEqual((saved.out_path_len, bytes(saved.out_path)), (n, raw))
         with patch.object(handler, "_should_ack", return_value=False):

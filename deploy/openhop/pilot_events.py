@@ -1,7 +1,7 @@
 """Scoped command, channel and ACK subscription for the installed openHop companion bridge."""
 
 import base64
-from collections import OrderedDict
+from collections import OrderedDict, deque
 import contextvars
 import hashlib
 import hmac
@@ -12,6 +12,7 @@ import queue
 import re
 import threading
 import time
+from dataclasses import dataclass
 
 
 if __package__ == "repeater.web":
@@ -133,6 +134,9 @@ def canonical(text):
 _receiving = contextvars.ContextVar("pilot_rf_received", default=None)
 _sessions = {}
 _lock = threading.Lock()
+ACK_SLOTS = 16  # per role, including matching receipts waiting to leave the station
+ACK_SECONDS = 180
+_ack_counts = {"ack_registration_failures": 0, "ack_drops": 0}
 KEY = re.compile(r"[a-f0-9]{64}")
 MENTION = re.compile(r"^@\[([^\[\]\r\n]{1,48})\](?=$|[\s,:;.!?])")
 HOLD = re.compile(r"^[\s,:;.!?-]*!hold(?=$|[\s,:;.!?-])|(?<=\s)!hold[.!]?\s*$", re.I)
@@ -196,6 +200,49 @@ def radio_profile(dispatcher):
     return f"sx1262:sf{sf}:bw{int(bw)}:cr{cr}"
 
 
+@dataclass
+class ReceiptSlot:
+    expires: float
+    acknowledged: bool = False
+
+
+class FrameQueue(queue.Queue):
+    """Prioritize matched receipts without borrowing places from commands or the other role."""
+
+    def __init__(self, commands):
+        super().__init__(maxsize=commands + 2 * ACK_SLOTS)
+        self.commands = commands
+        self.acks = deque()
+        self.queued = {False: 0, True: 0}
+
+    def pending_acks(self, visitor):
+        with self.mutex:
+            return self.queued[visitor]
+
+    # Queue holds its mutex for these three hooks.
+    def _qsize(self):
+        return len(self.queue) + len(self.acks)
+
+    def _put(self, event):
+        if event.get("type") == "ack":
+            visitor = event.get("visitor") is True
+            if self.queued[visitor] >= ACK_SLOTS:
+                raise queue.Full
+            self.queued[visitor] += 1
+            self.acks.append(event)
+        elif len(self.queue) >= self.commands:
+            raise queue.Full
+        else:
+            self.queue.append(event)
+
+    def _get(self):
+        if not self.acks:
+            return self.queue.popleft()
+        event = self.acks.popleft()
+        self.queued[event.get("visitor") is True] -= 1
+        return event
+
+
 class Subscription:
     def __init__(self, bridge, peer, station, active, dispatcher=None, policy=None, *, linktest_shadow=False,
                  linktest_live=None, wywo_watches=False, wywo_all_posts=False, welcome=False, visitors=None,
@@ -227,13 +274,13 @@ class Subscription:
         self.name = policy.get("name")
         allowed = policy.get("linktest_live")
         self.bot = None
-        self.bot_dm_grants = RequestGrants()
+        self.bot_dm_grants = RequestGrants(self.grants.routes)
         if (self.full and isinstance(self.name, str) and self.name and
                 (linktest_live == "dm" and allowed in ("dm", "#bot") or
                  linktest_live == "#bot" and allowed == "#bot")):
             self.bot = BotIngress(self, linktest_live, policy.get("linktest_other_bots", []))
         self.shadow_pending = threading.Event()
-        self.queue = queue.Queue(maxsize=16 + int(self.shadow))
+        self.queue = FrameQueue(16 + int(self.shadow))
         self.service_mode = policy.get("service_mode", "PILOT")
         self.deployment_digest = None
         if self.service_mode == "ENABLED":
@@ -379,6 +426,7 @@ class Subscription:
         )
 
     def prune_receptions(self, now):
+        self.grants.routes.prune(now)
         while self.receptions and next(iter(self.receptions.values()))[0] < now - 5:
             self.receptions.popitem(last=False)
         if self.last_relayed_dm:
@@ -604,26 +652,30 @@ class Subscription:
             if count:
                 event["follow_ups"] = count
 
-    def offer_dm(self, grants, digest, observation, *, repath=False, ping=False):
+    def offer_dm(self, grants, digest, observation, *, repath=False, ping=False, leaving=False):
         """Only for the approved key on this stream, after native authentication."""
         capture = _receiving.get()
         matching = (capture and len(capture) == 5 and capture[0] is self and capture[1] == digest
                     and observation is not None)
-        recent_path = ()
+        recent_path, path_until = (), None
+        lifetime = REPATH_SECONDS if repath else 60
         if matching and capture[3]:
             # A directed packet consumes its hops in transit. The phone can
             # have learned a route even when its reciprocal PATH never arrived.
             self.prune_receptions(time.monotonic())
             if self.last_relayed_dm:
-                recent_path = self.last_relayed_dm[1].path
-        if not grants.offer(digest, observation, repath=repath, recent_path=recent_path, ping=ping and matching):
+                stamp, route, duration = self.last_relayed_dm
+                recent_path, path_until = route.path, stamp + duration
+        elif matching:
+            path_until = capture[4] + lifetime
+        if not grants.offer(digest, observation, repath=repath, recent_path=recent_path, path_until=path_until,
+                            ping=ping and matching, leaving=leaving, observed_at=capture[4] if matching else None):
             return False
         if matching and not capture[3]:
             # A queued REPATH and the handset's next DM can be minutes apart.
             # Keep just the observed route independently of the send grant.
             # A newer flood replaces it. Directed messages never renew it.
             route = grants.entries[digest].route
-            lifetime = REPATH_SECONDS if repath else 60
             self.last_relayed_dm = (capture[4], route, lifetime) if route.path else None
         return True
 
@@ -676,10 +728,11 @@ class Subscription:
             if command is None or self.shadow_pending.is_set():
                 return
             shadow = True
-        if self.full and not shadow and not self.offer_dm(self.grants, digest, observation):
+        if self.full and not shadow and not self.offer_dm(self.grants, digest, observation, leaving=command == "LEAVE"):
             return
         if command == "LEAVE":
             self.last_relayed_dm = None
+            self.grants.routes.clear()
         dm = dict(
             type="linktest_shadow" if shadow else "dm",
             verified=True,
@@ -727,27 +780,30 @@ class Subscription:
     def on_ack(self, tag, trip_ms=0):
         if type(tag) is not int or not 0 < tag <= 0xFFFFFFFF:
             return
+        received_at = time.time()
+        now = time.monotonic()
         # Even if the worker queue is full, a matching ACK cancels route recovery.
         self.bot_dm_grants.acknowledge_ping(tag)
         if self.visitors is not None:
             self.visitors.acknowledge_ping(tag)
         with _lock:
-            expiry = self.tags.pop(tag, None)
-            visitor = expiry is None
+            slot = self.tags.pop(tag, None)
+            visitor = slot is None
             if visitor:
-                expiry = self.visitor_tags.pop(tag, None)
-        if expiry is None or expiry < time.monotonic():
-            return
-        if not visitor:
-            self.put({"type": "ack", "tag": tag})
-        elif self.queue.qsize() < 8 and not self.overflow.is_set():
-            # Of a reply to a visitor. It takes a place only in the first half of the queue
-            # and never ends the worker's connection. One that is dropped leaves that reply
-            # unconfirmed, which the worker settles by itself.
+                slot = self.visitor_tags.pop(tag, None)
+            if slot is None:
+                return
+            if slot.expires <= now or self.overflow.is_set():
+                _ack_counts["ack_drops"] += 1
+                return
+            slot.acknowledged = True  # A working path stays preferred even if a queue fills.
+            event = {"type": "ack", "tag": tag, "received_at": received_at}
+            if visitor:
+                event["visitor"] = True
             try:
-                self.queue.put_nowait({"type": "ack", "tag": tag, "visitor": True})
+                self.queue.put_nowait(event)
             except queue.Full:
-                pass
+                _ack_counts["ack_drops"] += 1
 
     def _ack_path(self, packet, pubkey, matched_contact, ack_hash, **_):
         # The pinned native TXT handler checks the MAC and its ACK policy before
@@ -759,10 +815,10 @@ class Subscription:
                 or packet.calculate_packet_hash().hex() != capture[1]
                 or self.overflow.is_set() or not self.active() or self.bridge.get_public_key().hex() != self.station):
             return ()
-        # All three encoded zero-hop widths are valid. Unknown paths and
-        # learned routes retain their native behavior.
+        # All three encoded zero-hop widths and both unknown markers are valid.
+        # A saved nonempty route keeps its native behavior.
         n = matched_contact.out_path_len
-        if type(n) is not int or n not in (0, 64, 128) or matched_contact.out_path:
+        if type(n) is not int or n not in (-1, 0, 64, 128, 255) or matched_contact.out_path:
             return ()
         if pubkey.hex() != self.peer:
             return self.visitors.recent_path(pubkey.hex()) if self.visitors is not None else ()
@@ -770,7 +826,7 @@ class Subscription:
         return self.last_relayed_dm[1].path if self.last_relayed_dm else ()
 
     def _install_ack_hook(self):
-        from openhop_core.protocol import PathUtils
+        from openhop_core.protocol import PacketBuilder, PathUtils
 
         handler = self.bridge._get_text_handler()
         if "_build_ack_responses" in vars(handler):
@@ -781,12 +837,19 @@ class Subscription:
             scheduled = native(**params)
             try:
                 relays = self._ack_path(**params)
+                if relays:
+                    encoded = PathUtils.encode_path_len(len(relays[0]), len(relays))
+                    path = b"".join(relays)
+                    if len(scheduled) == 1 and scheduled[0][0].is_route_flood():
+                        # Unknown contact route. Merely attaching hashes to the
+                        # native flood ACK would still put a flood on the air.
+                        directed = PacketBuilder.create_ack_from_bytes(
+                            params["ack_hash"], path=path, path_len_encoded=encoded)
+                        return [(directed, scheduled[0][1])]
+                    for packet, _ in scheduled:
+                        packet.set_path(path, encoded)
             except Exception:
                 return scheduled  # An optional route must never suppress an ACK.
-            if relays:
-                encoded = PathUtils.encode_path_len(len(relays[0]), len(relays))
-                for packet, _ in scheduled:
-                    packet.set_path(b"".join(relays), encoded)
             return scheduled
 
         # Only this subscription's companion. Keep the native count, hashes,
@@ -885,19 +948,61 @@ def bot_channel_grants(bridge, peer_key_hex):
     return None
 
 
-def track_quote(bridge, peer_key_hex, ack_tag):
-    """Register the scoped quote's expected ACK before any send can be handed off."""
+def ack_counts():
+    """Process totals only. No peer, session, packet or receipt identifiers."""
     with _lock:
-        active, table = _sessions.get((id(bridge), peer_key_hex)), "tags"
-        if active is None:
-            # A reply to a visitor: the connection that holds this key's opportunities.
-            active, table = _visitor_session(bridge, peer_key_hex), "visitor_tags"
-        if active is not None and type(ack_tag) is int and 0 < ack_tag <= 0xFFFFFFFF:
+        return dict(_ack_counts)
+
+
+def track_quote(bridge, peer_key_hex, ack_tag, *, visitor=None):
+    """Reserve one scoped receipt slot at handoff. Return a release handle or None."""
+    with _lock:
+        active = _sessions.get((id(bridge), peer_key_hex)) if visitor is not True else None
+        if active is None and visitor is not False:
+            active = _visitor_session(bridge, peer_key_hex)
+            visitor = True
+        if (active is not None and active.bridge is bridge and not active.overflow.is_set()
+                and type(ack_tag) is int and 0 < ack_tag <= 0xFFFFFFFF):
             now = time.monotonic()
-            tags = {tag: expires for tag, expires in getattr(active, table).items() if expires > now}
-            if len(tags) < 16:
-                tags[ack_tag] = now + 180
-            setattr(active, table, tags)
+            for table in (active.tags, active.visitor_tags):
+                for tag in [tag for tag, slot in table.items() if slot.expires <= now]:
+                    del table[tag]
+            tags = active.visitor_tags if visitor else active.tags
+            if (ack_tag not in active.tags and ack_tag not in active.visitor_tags
+                    and len(tags) + active.queue.pending_acks(bool(visitor)) < ACK_SLOTS):
+                slot = ReceiptSlot(now + ACK_SECONDS)
+                tags[ack_tag] = slot
+                return active, tags, ack_tag, slot
+        _ack_counts["ack_registration_failures"] += 1
+        return None
+
+
+def release_ack(reservation):
+    """Only a definitive pre-radio cancellation can return a slot early."""
+    _, tags, tag, slot = reservation
+    with _lock:
+        if tags.get(tag) is slot:
+            del tags[tag]
+
+
+def activate_ack(reservation):
+    """At final admission, protect both the worker slot and the bridge's pending table."""
+    from openhop_core.companion.constants import MAX_PENDING_ACK_CRCS
+
+    sub, tags, tag, slot = reservation
+    bridge = sub.bridge
+    pending = bridge._pending_ack_crcs
+    with _lock:
+        now = time.monotonic()
+        # The pinned bridge evicts its oldest registration when full. It is
+        # safe to replace a stale one, never one inside the receipt window.
+        if (_sessions.get((id(bridge), sub.peer)) is not sub or sub.overflow.is_set()
+                or tags.get(tag) is not slot or slot.expires <= now or tag in pending
+                or (len(pending) >= MAX_PENDING_ACK_CRCS and next(iter(pending.values())) > now - ACK_SECONDS)):
+            _ack_counts["ack_registration_failures"] += 1
+            return False
+        bridge._track_pending_ack(tag)
+        return True
 
 
 def frames(bridge, station, peer, run_async, active, dispatcher=None, policy=None, *, linktest_shadow=False,

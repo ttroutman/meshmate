@@ -47,9 +47,13 @@ A flood asks multiple repeaters to carry the packet. G3 shares **one automatic f
 
 **Operator’s approved handset only** — You can also DM `REPATH`. Wait for the encrypted “Route check. Send PING.” and then send one `PING`. This explicit check has its own ten-minute limit. A lost acknowledgment still counts.
 
-If G3 still has your radio saved as zero hops away, it can use the repeaters that carried your last relayed DM in reverse order. This works for visitors too. For 60 seconds, those repeaters can carry both the delivery receipt on your next `PING` and the incoming “Pong.” Those two packets can arrive independently. On the operator’s approved handset, a relayed `REPATH` gives G3 up to ten minutes.
+If G3 has your contact but the route is unknown or says zero hops, it can use the repeaters that carried your last relayed DM in reverse order. For 60 seconds those repeaters can carry both the delivery receipt on your next DM and the reply itself. The two packets can arrive independently. On the operator’s approved handset, a relayed `REPATH` gives G3 up to ten minutes.
 
 Sending another directed DM won’t extend the temporary route. A new flood from your radio replaces it. Rebooting G3 clears it and reloads the saved route.
+
+**Moved since the route was saved?** If G3 misses two acknowledgments on the same saved multi-hop route within ten minutes, it can try the repeaters from your next freshly relayed DM in reverse order. The route must differ from the saved one. This changes the route of one reply, costs no extra transmission and leaves the saved contact alone. A receipt that reaches G3 before that attempt can cancel the change.
+
+After an incoming “Pong.”, send `HELP` once and look for a list of commands. This tests a normal directed reply. Only the short recovery Pong and the operator’s explicit route check can go by flood.
 
 ## Compare signals with LinkIQ
 

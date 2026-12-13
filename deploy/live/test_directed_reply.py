@@ -22,6 +22,7 @@ from openhop_core.protocol.constants import (
 
 from repeater.companion.bridge import RepeaterCompanionBridge
 from repeater.directed_reply import DirectedReplies
+from repeater.web import pilot_events
 from repeater.web.pilot_requests import REPATH_REPLY, RequestGrants, ping_fallback_id
 from repeater.engine import RepeaterHandler
 from repeater.identity_manager import IdentityManager
@@ -75,7 +76,16 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
         self.bridge.contacts.add(Contact(public_key=self.peer, out_path_len=0))
         self.worker = DirectedReplies()
 
+    def subscription(self):
+        if not hasattr(self, "sub"):
+            self.sub = pilot_events.Subscription(self.bridge, self.peer.hex(), self.sender.hex(), lambda: True)
+            self.enterContext(patch.dict(pilot_events._sessions, {(id(self.bridge), self.peer.hex()): self.sub}))
+            self.bridge.add_push_callback("send_confirmed", self.sub.on_ack)
+            self.addCleanup(self.bridge.remove_push_callback, "send_confirmed", self.sub.on_ack)
+        return self.sub
+
     async def request(self, operation, *, request_bound=False, **kwargs):
+        self.subscription()
         body = dict(operation=operation, timestamp=1900000000, text="help reply", companion_name="console")
         body.update(kwargs)
         return await self.worker.process(self.daemon, self.bridge, body, self.sender, self.peer, request_bound=request_bound)
@@ -394,6 +404,7 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
     async def test_precomputed_ack_already_registered_at_single_direct_send(self):
         quote = await self.request("quote")
         self.assertFalse(quote["sent"])
+        self.assertFalse(self.sub.tags)
         self.assertEqual(self.radio.wires, [])
         self.assertEqual(quote["route_hops"], 0)
         observed = []
@@ -405,6 +416,10 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
         answer = await self.request("send", quote_token=quote["quote_token"])
         self.assertTrue(answer["sent"], answer)
         self.assertEqual(observed, [True])
+        event = self.sub.queue.get_nowait()
+        self.assertEqual((event["type"], event["tag"]), ("ack", quote["expected_ack"]))
+        self.assertLessEqual(event["received_at"], time.time())
+        self.assertFalse(self.sub.tags)
         self.assertEqual(len(self.radio.wires), 1)
         pkt = Packet()
         pkt.read_from(self.radio.wires[0])
@@ -414,6 +429,78 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
             len(self.radio.wires[0])))
         self.assertFalse((await self.request("send", quote_token=quote["quote_token"]))["sent"])
         self.assertEqual(len(self.radio.wires), 1)
+
+    async def test_ack_capacity_defers_the_send_without_evicting_or_spending_the_request(self):
+        from openhop_core.companion.constants import MAX_PENDING_ACK_CRCS
+        (key,), table, _ = self.visitors(64)
+        grants = table[key.hex()]
+        rid = "4b" * 32
+        self.assertTrue(grants.offer(rid))
+        slots = [pilot_events.track_quote(self.bridge, key.hex(), tag) for tag in range(1, 17)]
+        q = await self.visitor_request("quote", key, request_id=rid)
+        result = await self.visitor_request("send", key, request_id=rid, quote_token=q["quote_token"])
+        self.assertTrue(result.get("untransmitted"), result)
+        self.assertIn("busy", result["reason"])
+        self.assertIsNotNone(grants.available(rid))
+        self.assertEqual(list(self.sub.visitor_tags), list(range(1, 17)))
+        self.assertFalse(self.bridge._pending_ack_crcs)
+        pilot_events.release_ack(slots[0])
+        for tag in range(100, 100 + MAX_PENDING_ACK_CRCS):
+            self.bridge._track_pending_ack(tag)
+        q = await self.visitor_request("quote", key, request_id=rid)
+        result = await self.visitor_request("send", key, request_id=rid, quote_token=q["quote_token"])
+        self.assertTrue(result.get("untransmitted"), result)
+        self.assertIn(100, self.bridge._pending_ack_crcs)
+        self.assertNotIn(q["expected_ack"], self.sub.visitor_tags)
+        self.assertFalse(self.radio.wires)
+        self.bridge._pending_ack_crcs[100] -= 181
+        q = await self.visitor_request("quote", key, request_id=rid)
+        result = await self.visitor_request("send", key, request_id=rid, quote_token=q["quote_token"])
+        self.assertTrue(result["sent"], result)
+        self.assertEqual(len(self.radio.wires), 1)
+        self.assertTrue(await self.bridge._try_confirm_send(q["expected_ack"]))
+        event = self.sub.queue.get_nowait()
+        self.assertEqual((event["type"], event["tag"], event["visitor"]), ("ack", q["expected_ack"], True))
+
+    async def test_abandoned_quote_expires_without_spending_the_grant_or_leaking_a_tag(self):
+        grants, args = self.repath_request()
+        original = await self.request("quote", **args)
+        self.assertIn("busy", (await self.request("quote", **args))["reason"])
+        self.assertFalse(self.sub.tags)
+        self.worker.quote.deadline = 0
+        again = await self.request("quote", **args)
+        self.assertNotEqual(again["quote_token"], original["quote_token"])
+        self.assertFalse((await self.request("send", quote_token=original["quote_token"], **args))["sent"])
+        self.assertTrue((await self.request("send", quote_token=again["quote_token"], **args))["sent"])
+        self.assertTrue(grants.claimed(args["request_id"]))
+        self.assertNotIn("quote_token", await self.request("quote", **args))
+        self.assertEqual(len(self.radio.wires), 1)
+
+    async def test_declines_during_jitter_release_each_tag_before_the_next_quote(self):
+        grants, args = self.repath_request()
+        original = self.engine.schedule_retransmit
+
+        async def invalidate(*pos, **kw):
+            self.set_route(-1, b"")
+            return await original(*pos, **kw)
+
+        with patch.object(self.engine, "schedule_retransmit", invalidate):
+            for stamp in range(1900000000, 1900000016):
+                self.set_route(0, b"")
+                args["timestamp"] = stamp
+                q = await self.request("quote", **args)
+                declined = await self.request("send", quote_token=q["quote_token"], **args)
+                self.assertTrue(declined.get("untransmitted"), declined)
+                self.assertFalse(self.bridge._pending_ack_crcs or self.sub.tags)
+        self.assertFalse(self.radio.wires)
+        self.assertIsNotNone(grants.available(args["request_id"]))
+        args["timestamp"] += 1
+        q = await self.request("quote", **args)
+        result = await self.request("send", quote_token=q["quote_token"], **args)
+        self.assertTrue(result["sent"], result)
+        self.assertTrue(await self.bridge._try_confirm_send(q["expected_ack"]))
+        self.assertEqual(self.sub.queue.get_nowait()["tag"], q["expected_ack"])
+        self.assertFalse(self.sub.tags or self.sub.queue.qsize())
 
     async def test_unregistered_or_replaced_bridge_is_refused(self):
         self.daemon.companion_bridges.clear()
@@ -468,7 +555,37 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
         self.set_route(0x41, b"\x30\x40")
         answer = await self.request("send", quote_token=quote["quote_token"])
         self.assertEqual(answer["reason"], "quote changed")
+        self.assertTrue(answer["untransmitted"])
         self.assertFalse(self.radio.wires)
+
+    async def test_route_change_cannot_make_a_different_reply_retryable(self):
+        rid = "ce" * 32
+        grants = self.subscription().grants
+        self.sub.full = True
+        self.assertTrue(grants.offer(rid))
+        args = dict(request_bound=True, request_id=rid)
+        q = await self.request("quote", **args)
+        self.set_route(1, b"R")
+        result = await self.request("send", text="different", quote_token=q["quote_token"], **args)
+        self.assertEqual(result, {"sent": False, "reason": "quote changed"})
+        self.assertTrue(grants.claimed(rid))
+        self.assertFalse(self.radio.wires)
+
+    async def test_newly_learned_route_cancels_missing_route_ping_flood_before_send(self):
+        grants, direct, fallback = self.ping_request()
+        self.set_route(-1, b"")
+        self.assertEqual((await self.request("quote", **direct))["reason"], "unknown route")
+        q = await self.request("quote", **fallback)
+        self.set_route(1, b"R")
+        self.assertIn("busy", (await self.request("quote", **direct))["reason"])
+        result = await self.request("send", quote_token=q["quote_token"], **fallback)
+        self.assertEqual(result, {"sent": False, "reason": "direct route available", "untransmitted": True})
+        self.assertFalse(self.radio.wires or self.worker.ping_flood_until)
+        self.assertIsNotNone(grants.available(direct["request_id"]))
+        fresh = await self.request("quote", **direct)
+        self.assertFalse(fresh["is_flood"])
+        self.assertTrue((await self.request("send", quote_token=fresh["quote_token"], **direct))["sent"])
+        self.assertEqual(len(self.radio.wires), 1)
 
     async def test_route_lost_during_tx_jitter(self):
         quote = await self.request("quote")
@@ -495,6 +612,61 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
         packet.read_from(self.radio.wires[0])
         self.assertEqual(packet.get_path_hashes(), [b"\x51\x62"])
 
+    async def test_two_missed_receipts_allow_one_different_directed_path_for_that_visitor(self):
+        from repeater.web import pilot_requests
+        clock = self.enterContext(patch.object(pilot_requests, "time", wraps=time))
+        clock.monotonic.return_value = time.monotonic()
+        (a, b), table, approved = self.visitors(64, 128)
+        for key in (a, b):
+            self.bridge.contacts.update(Contact(public_key=key, out_path_len=2, out_path=b"AB"))
+        observed = dict(route="relayed", hops=2, path_hashes=["1122", "3344"])
+
+        async def send(key, number, expected):
+            rid = f"{number:064x}"
+            self.assertTrue(table[key.hex()].offer(rid, observed))
+            fields = dict(request_id=rid, timestamp=1900000000 + number)
+            quote = await self.visitor_request("quote", key, **fields)
+            result = await self.visitor_request("send", key, quote_token=quote["quote_token"], **fields)
+            self.assertTrue(result["sent"], result)
+            await self.settled()
+            pkt = Packet()
+            pkt.read_from(self.radio.wires[-1])
+            self.assertTrue(pkt.is_route_direct())
+            self.assertEqual(pkt.get_path_hashes(), expected)
+            self.assertEqual(bytes(self.bridge.contacts.get_by_key(key).out_path), b"AB")
+            clock.monotonic.return_value += 121
+            return result["expected_ack"]
+
+        saved = [b"A", b"B"]
+        await send(a, 1, saved)
+        await send(a, 2, saved)
+        await send(b, 3, saved)
+        await send(a, 4, [b"\x33\x44", b"\x11\x22"])
+        first = await send(a, 5, saved)  # Trial did not change the contact.
+        await send(a, 6, saved)
+        self.sub.on_ack(first)  # Even a late receipt cancels the next trial.
+        await send(a, 7, saved)
+        self.assertEqual(len(self.radio.wires), 7)
+
+    async def test_borrowed_route_expires_before_send_even_while_grant_and_pages_are_live(self):
+        from repeater.web import pilot_requests
+        clock = self.enterContext(patch.object(pilot_requests, "time", wraps=time))
+        now = clock.monotonic.return_value = time.monotonic()
+        (key,), table, _ = self.visitors(64)
+        grants, rid = table[key.hex()], "3c" * 32
+        self.assertTrue(grants.offer(rid, recent_path=(b"B", b"A"), path_until=now + 2))
+        grants.offer_follow_ups(rid)
+        page = pilot_requests.follow_up_id(rid, 1)
+        self.assertTrue(grants.return_path(page))
+        quote = await self.visitor_request("quote", key, request_id=rid)
+        self.assertEqual(quote["route_hops"], 2)
+        clock.monotonic.return_value += 2
+        result = await self.visitor_request("send", key, request_id=rid, quote_token=quote["quote_token"])
+        self.assertTrue(result["untransmitted"])
+        self.assertFalse(self.radio.wires)
+        self.assertEqual(grants.return_path(page), ())
+        self.assertEqual((await self.visitor_request("quote", key, request_id=rid))["route_hops"], 0)
+
     async def test_contact_change_during_jitter_invalidates_even_an_identical_return_path(self):
         request_id, grants = "ac"*32, RequestGrants()
         self.assertTrue(grants.offer(request_id, observation=dict(
@@ -516,7 +688,7 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.radio.wires)
         self.assertIsNotNone(grants.available(request_id))
 
-    async def test_relay_observation_cannot_authorize_an_unbound_or_unknown_route(self):
+    async def test_unknown_route_can_use_the_approved_commands_relays_but_never_an_unbound_path(self):
         request_id, grants = "ad"*32, RequestGrants()
         observation = dict(route="relayed", hops=2, path_hashes=["12", "34"])
         self.assertTrue(grants.offer(request_id, observation=observation))
@@ -524,10 +696,16 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
             unbound = await self.request("quote", request_id=request_id, observation=observation)
             self.assertEqual(unbound["route_hops"], 0)
             self.set_route(-1, b"")
-            refused = await self.request("quote", request_id=request_id, request_bound=True)
-        self.assertEqual(refused["reason"], "unknown route")
-        self.assertIsNotNone(grants.available(request_id))
-        self.assertFalse(self.radio.wires)
+            unbound = await self.request("quote", request_id=request_id, observation=observation)
+            self.assertEqual(unbound["reason"], "unknown route")
+            args = dict(request_id=request_id, request_bound=True)
+            quote = await self.request("quote", **args)
+            self.assertEqual((quote["route_hops"], quote["is_flood"]), (2, False))
+            self.assertTrue((await self.request("send", quote_token=quote["quote_token"], **args))["sent"])
+        packet = Packet()
+        packet.read_from(self.radio.wires[0])
+        self.assertEqual(packet.get_path_hashes(), [b"\x34", b"\x12"])
+        self.assertEqual(self.bridge.contacts.get_by_key(self.peer).out_path_len, -1)
 
     async def test_no_local_tx_retry_after_driver_failure(self):
         self.radio.reply = None
@@ -654,6 +832,7 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
         for key in keys:
             self.bridge.contacts.add(Contact(public_key=key, out_path_len=0))
         table = {key.hex(): RequestGrants() for key in keys}
+        self.subscription().visitors = SimpleNamespace(grants_for=table.get, acknowledge_ping=lambda tag: None)
         approved = RequestGrants()
         # As the plugin answers: a visitor's opportunities by the key a reply is addressed to,
         # and the approved handset's for the approved key alone.
@@ -795,9 +974,10 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
                                                                    linktest=True, text=REPATH_REPLY))
         self.assertTrue(approved.offer(rid, relayed))
         self.set_route(255, b"")
-        for bound in (True, False):
-            refused = await self.request("quote", request_bound=bound, request_id=rid, observation=relayed)
-            self.assertEqual(refused["reason"], "unknown route")
+        refused = await self.request("quote", request_bound=False, request_id=rid, observation=relayed)
+        self.assertEqual(refused["reason"], "unknown route")
+        quote = await self.request("quote", request_bound=True, request_id=rid)
+        self.assertEqual((quote["route_hops"], quote["is_flood"]), (2, False))
         self.assertTrue(self.bridge.contacts.remove(key))
         self.assertNotIn("quote_token", await self.visitor_request("quote", key, request_id="d6"*32))
         self.assertFalse(self.radio.wires)
@@ -819,7 +999,16 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
                     grants.entries[rid].route.path = replacement
                 result = await self.visitor_request("send", key, request_id=rid, quote_token=quote["quote_token"])
                 self.assertFalse(result["sent"], result)
+                self.assertTrue(result.get("untransmitted"), result)
+                self.assertIsNotNone(grants.available(rid))
                 self.assertFalse(self.radio.wires)
+        # The final contact update learned the exact same wire path. Rebuild
+        # under the new contact state, then transmit just once.
+        again = await self.visitor_request("quote", key, request_id=rid)
+        self.assertEqual(again["expected_ack"], quote["expected_ack"])
+        result = await self.visitor_request("send", key, request_id=rid, quote_token=again["quote_token"])
+        self.assertTrue(result["sent"], result)
+        self.assertEqual(len(self.radio.wires), 1)
 
     async def test_a_visitors_initial_reply_leaves_a_quarter_of_the_transmit_budget_free(self):
         from repeater import directed_reply

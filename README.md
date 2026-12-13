@@ -112,6 +112,8 @@ The 72-hour limit applies only to the inbox copy. The original post can remain o
 
 G3 tries a directed reply first. If the route is missing or your radio’s acknowledgment doesn’t come back, G3 can [try one encrypted “Pong.” by flood](LINKTEST.md#repair-a-route). This can teach G3 a new route. All radios share one such attempt every ten minutes, so give your first `PING` time to work.
 
+**Got a Pong?** Send `HELP` once. Seeing an incoming command list confirms an ordinary directed reply can reach you. The “Delivered” label on your outgoing DM only tells you that G3 acknowledged your request.
+
 If you’re using the **operator’s approved handset**, you can also [request a route check with `REPATH`](LINKTEST.md#repair-a-route). This option is reserved for the approved radio.
 
 **Already got “Not sure what you asked”?** G3-Console sends that hint only once every ten minutes per radio. **`Hi` bypasses that wait** and gets its own greeting. It still counts toward the reply limits below and needs airtime like any other DM.

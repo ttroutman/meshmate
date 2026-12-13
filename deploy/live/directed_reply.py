@@ -1,5 +1,6 @@
 """Single-use DM quotes with narrow exceptions for REPATH and PING recovery."""
 
+import asyncio
 import math
 import secrets
 import time
@@ -19,6 +20,8 @@ from .web.pilot_requests import PING_FALLBACK_REPLY, PING_FALLBACK_SECONDS, REPA
 # DM, and half when sending any automatic welcome or tour follow-up.
 VISITOR_REPLY_SHARE = 0.75
 FOLLOW_UP_SHARE = 0.5
+BUSY = "queue busy or unsupported radio mode"
+MAX_RECENT_ACKS = 256
 
 
 class Refused(Exception):
@@ -86,7 +89,7 @@ def radio_state(daemon, wire_length, inside_inject=False, airtime_share=None):
     if (not router.queue.empty() or engine._tx_lock.locked() or dispatcher._tx_lock.locked()
             or radio._tx_lock.locked() or (not inside_inject and router._inject_lock.locked())
             or dispatcher._client_repeat_enabled):
-        raise Refused("queue busy or unsupported radio mode")
+        raise Refused(BUSY)
     profile = (radio.spreading_factor, radio.bandwidth, radio.coding_rate, radio.preamble_length)
     manager = engine.airtime_budgets.for_radio(radios[0] if radios else None)
     if profile != (manager.spreading_factor, manager.bandwidth, manager.coding_rate,
@@ -118,10 +121,18 @@ class Quote:
     wire: bytes
     profile: tuple
     path: tuple
+    wire_path: tuple
+    ack: int
     local_tx_pct: float
     bridge_ref: ref
     request_id: str | None
     grant_source: object
+
+    def abandon(self):
+        # Only while this is still the outstanding quote. A send takes the
+        # quote out of that slot before it can enter the asynchronous injector.
+        if self.grant_source is not None:
+            self.grant_source.release(self.request_id)
 
 
 class DirectedReplies:
@@ -130,6 +141,7 @@ class DirectedReplies:
     def __init__(self):
         self.quote = None
         self.ping_flood_until = 0
+        self.recent_acks = set()
 
     async def process(self, daemon, bridge, body, sender, peer, *, request_bound=True):
         try:
@@ -140,7 +152,7 @@ class DirectedReplies:
             return {"sent": False, "reason": str(exc)}
 
     async def _process(self, daemon, bridge, body, sender, peer, request_bound):
-        from .web.pilot_events import request_grants, visitor_grants
+        from .web.pilot_events import ACK_SECONDS, activate_ack, release_ack, request_grants, track_quote, visitor_grants
 
         # A reply to a person the station has not approved (web/visitor_events.py). The
         # endpoint's check has already held the request to the station's visitor stage.
@@ -167,14 +179,17 @@ class DirectedReplies:
         if not getattr(daemon.repeater_handler, "directed_single_attempt", False):
             raise Refused("single attempt unavailable")
         quote = self.quote
+        if op == "quote" and quote and quote.deadline <= time.monotonic():
+            quote.abandon()
+            self.quote = quote = None
         if op == "send":
             token = body.get("quote_token")
             if (not quote or not isinstance(token, str)
                     or not token.isascii() or not secrets.compare_digest(quote.token, token)):
                 raise Refused("invalid quote")
             self.quote = None     # consume before any possible handoff, including failed ones
-            if quote.deadline <= time.monotonic():
-                raise Refused("quote expired")
+            if quote.bridge_ref() is not bridge or (quote.peer, quote.sender) != (peer, sender):
+                raise Refused("quote changed")
         request_id = body.get("request_id") if request_bound else None
         grants = None
         deadline = time.monotonic() + 10
@@ -185,6 +200,13 @@ class DirectedReplies:
             if op == "quote":
                 # Look only. The opportunity is spent below, on a usable quote, so
                 # a radio that was busy for a moment can be asked again.
+                if quote and quote.grant_source is grants:
+                    # A missing-route fallback also reserves the still-unsent
+                    # original PING until its token expires or is submitted.
+                    if (quote.request_id == request_id
+                            or (grants.is_ping(request_id) and grants.ping.ack is None
+                                and grants.is_ping_fallback(quote.request_id))):
+                        raise Refused(BUSY)
                 if grants.is_ping_fallback(request_id) and time.monotonic() < grants.ping.ready:
                     raise Refused("PING ACK pending")
                 request_deadline = grants.available(request_id)
@@ -198,6 +220,9 @@ class DirectedReplies:
                 raise Refused("command or subscription changed")
         elif op == "send" and quote.grant_source is not None:
             raise Refused("authorization mode changed")
+        if op == "send" and quote.deadline <= time.monotonic():
+            quote.abandon()
+            raise Untransmitted("quote expired")
         # The station's grant identifies follow-ups even for a visitor's first DM.
         airtime_share = None
         if request_bound and not linktest:
@@ -219,16 +244,21 @@ class DirectedReplies:
         if fallback and (not (visitor or linktest) or text != PING_FALLBACK_REPLY
                          or time.monotonic() < self.ping_flood_until):
             raise Refused("PING fallback unavailable")
-        # A new visitor may reach us through relays before openHop has learned
+        # Either handset may arrive through relays before openHop has learned
         # a return route. Only the station's grant can supply that missing path.
         relays = grants.return_path(request_id) if request_bound and not flood else ()
-        allow_unknown = flood or ping or (visitor and bool(relays))
+        allow_unknown = flood or ping or bool(relays) or (op == "send" and request_bound)
         proxy, n, path = contact_route(bridge, peer, allow_unknown=allow_unknown)
-        if ping and n in (-1, 255) and not relays:
-            if op == "quote":
+        alternate = request_bound and not flood and grants.alternate(request_id, n, path)
+        track_saved = (request_bound and path and not (flood or alternate or grants.is_follow_up(request_id))
+                       and not grants.entries[request_id].route.leaving)
+        missing = not flood and n in (-1, 255) and not relays
+        if missing and op == "quote":
+            if ping:
                 grants.offer_ping_fallback(request_id)
             raise Refused("unknown route")
-        if fallback and grants.ping.ack is None and (n not in (-1, 255) or grants.return_path(request_id)):
+        learned = fallback and grants.ping.ack is None and (n not in (-1, 255) or grants.return_path(request_id))
+        if learned and op == "quote":
             raise Refused("direct route available")
         pkt, ack = PacketBuilder.create_text_message(
             contact=proxy, local_identity=bridge._identity, message=text, attempt=0,
@@ -238,17 +268,22 @@ class DirectedReplies:
         # A moving handset can still have a zero-hop contact after leaving range.
         # Keep that contact for revalidation. Only the quoted wire uses the return
         # path from this request, never a route supplied by the worker.
-        reply_n, reply_path = n, path
+        reply_n, reply_path = (0 if missing else n), path
         if flood:
             # Resolve the companion's configured region before quoting the wire.
             bridge._apply_flood_scope(pkt)
             reply_n, reply_path = 0, b""
-        elif not path and relays:
+        elif (not path and relays) or alternate:
             reply_n = PathUtils.encode_path_len(len(relays[0]), len(relays))
             reply_path = b"".join(relays)
             pkt.set_path(reply_path, reply_n)
         bridge._apply_path_hash_mode(pkt)
         wire = pkt.write_to()
+        # The ACK hash doesn't include the recipient. Equal text in the same
+        # second can reuse even an already settled tag across two radios.
+        # Leave the grant open for a fresh timestamp before charging either role.
+        if op == "quote" and (ack in self.recent_acks or len(self.recent_acks) >= MAX_RECENT_ACKS):
+            raise Refused(BUSY)
         route_ok = pkt.is_route_flood() if flood else pkt.get_route_type() == ROUTE_TYPE_DIRECT
         if (not route_ok or pkt.get_payload_type() != PAYLOAD_TYPE_TXT_MSG
                 or getattr(pkt, "_dest_pubkey", None) != peer
@@ -257,12 +292,23 @@ class DirectedReplies:
                 or (reply_path and pkt.path_len != reply_n) or len(wire) != pkt.get_raw_length()
                 or not 0 < len(wire) <= 255 or not ack or ack in bridge._pending_ack_crcs):
             raise Refused("packet or ACK ambiguity")
+        reservation = None
+
         def reopen(reason):
-            # Nothing was handed to the radio for this request.
-            bridge._pending_ack_crcs.pop(ack, None)
-            if request_bound:
-                grants.release(request_id)
+            if reservation is not None:
+                release_ack(reservation)
+            quote.abandon()
             return Untransmitted(reason)
+
+        wire_path = bytes(pkt.path), pkt.path_len
+        if op == "send":
+            route_changed = (n, path) != quote.path or wire_path != quote.wire_path
+            if route_changed:
+                # Restore only the route to verify every other quoted byte.
+                # Never submit this packet, even if the two paths were identical.
+                pkt.set_path(*quote.wire_path)
+            if quote.ack != ack or pkt.write_to() != quote.wire:
+                raise Refused("quote changed")
 
         try:
             profile, cost, pct = radio_state(daemon, len(wire), airtime_share=airtime_share)
@@ -273,12 +319,17 @@ class DirectedReplies:
         if op == "quote":
             if request_bound and grants.claim(request_id) is None:
                 raise Refused("authenticated command consumed or expired")
+            if quote:
+                quote.abandon()  # Replacing a never-submitted token invalidates it.
             quote = Quote(secrets.token_hex(16), deadline, peer, sender,
-                          wire, profile, (n, path), pct, ref(bridge), request_id, grants)
+                          wire, profile, (n, path), wire_path, ack, pct, ref(bridge), request_id, grants)
             self.quote = quote
-        elif quote.bridge_ref() is not bridge or (quote.peer, quote.sender, quote.wire, quote.profile, quote.path) != (
-                peer, sender, wire, profile, (n, path)):
+        elif quote.profile != profile:
             raise Refused("quote changed")
+        elif learned:
+            raise reopen("direct route available")
+        elif route_changed or missing:
+            raise reopen("quote changed")
         elif pct > quote.local_tx_pct:
             raise reopen("local airtime changed")
         hops = pkt.get_path_hash_count()
@@ -295,6 +346,11 @@ class DirectedReplies:
         if op == "quote":
             return data
 
+        # Reserve the scoped worker's place before injection. A quote alone
+        # never occupies a slot. A definitive pre-radio rejection returns it.
+        reservation = track_quote(bridge, peer.hex(), ack, visitor=visitor)
+        if reservation is None:
+            raise reopen(BUSY)
         admitted = []
 
         def admit(candidate):
@@ -311,7 +367,9 @@ class DirectedReplies:
                 return False
             try:
                 _, current_n, current_path = contact_route(bridge, peer, allow_unknown=allow_unknown)
-                if not path and relays and grants.return_path(request_id) != relays:
+                if ((not path and relays) or alternate) and grants.return_path(request_id) != relays:
+                    return False
+                if alternate and not grants.alternate(request_id, n, path):
                     return False
                 current_profile, current_cost, current_pct = radio_state(
                     daemon, len(wire), inside_inject=True, airtime_share=airtime_share)
@@ -320,6 +378,17 @@ class DirectedReplies:
             except (Refused, AttributeError, ValueError):
                 return False
             if ok:
+                # Register with the native bridge only at final admission,
+                # before the driver can receive even an immediate ACK.
+                if (ack in self.recent_acks or len(self.recent_acks) >= MAX_RECENT_ACKS
+                        or not activate_ack(reservation)):
+                    return False
+                self.recent_acks.add(ack)
+                asyncio.get_running_loop().call_later(ACK_SECONDS, self.recent_acks.discard, ack)
+                if alternate:
+                    # A trial replaces one normal send. Even an uncertain
+                    # handoff consumes it. Never update the stored contact.
+                    grants.routes.clear()
                 if fallback:
                     # Reserve across all keys before the single physical attempt.
                     self.ping_flood_until = time.monotonic() + PING_FALLBACK_SECONDS
@@ -329,7 +398,6 @@ class DirectedReplies:
                 admitted.append(True)
             return ok
 
-        bridge._track_pending_ack(ack)
         try:
             guard = {"repath_guard": admit} if flood else {"directed_guard": admit}
             sent = await bridge._packet_injector(pkt, wait_for_ack=False, **guard)
@@ -344,6 +412,8 @@ class DirectedReplies:
             raise Refused("handoff unconfirmed")
         if ping and admitted:
             grants.offer_ping_fallback(request_id, timeout_ms=timeout)
+        if admitted and track_saved:
+            grants.routes.sent(n, path, reservation[-1], timeout)
         bridge.stats.record_tx(is_flood=flood)
         data["sent"] = True
         return data

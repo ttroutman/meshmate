@@ -121,15 +121,13 @@
  
          http_cfg = self.config.get("http", {}) if isinstance(self.config, dict) else {}
          self._sse_queue_maxsize = max(32, int(http_cfg.get("sse_queue_maxsize", 64)))
-@@ -535,6 +541,29 @@
+@@ -535,6 +541,25 @@
  
      @cherrypy.expose
      @cherrypy.tools.json_out()
 +    @require_pilot
 +    def directed_text(self, **kwargs):
 +        """Quote or submit a single learned-route DM from the local edge worker."""
-+        from repeater.web.pilot_events import track_quote
-+
 +        self._require_post()
 +        if cherrypy.request.remote.ip not in ("127.0.0.1", "::1"):
 +            raise cherrypy.HTTPError(403, "Local worker required")
@@ -142,8 +140,6 @@
 +        peer = self._pub_key_from_hex(body.get("pub_key"))
 +        data = self._run_async(self._directed_replies.process(
 +            self.daemon_instance, bridge, body, sender, peer, request_bound=request_bound))
-+        if body.get("operation") == "quote" and "quote_token" in data:
-+            track_quote(bridge, peer.hex(), data["expected_ack"])
 +        return self._success(data)
 +
 +    @cherrypy.expose
