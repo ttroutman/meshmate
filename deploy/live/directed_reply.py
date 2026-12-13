@@ -208,7 +208,11 @@ class DirectedReplies:
         if repath and (not linktest or text != REPATH_REPLY or grants.is_follow_up(request_id)
                        or not getattr(daemon.repeater_handler, "repath_single_attempt", False)):
             raise Refused("invalid route check")
-        proxy, n, path = contact_route(bridge, peer, allow_unknown=repath)
+        # A new visitor may reach us through relays before openHop has learned
+        # a return route. Only the station's grant can supply that missing path.
+        relays = grants.return_path(request_id) if request_bound and not repath else ()
+        allow_unknown = repath or (visitor and bool(relays))
+        proxy, n, path = contact_route(bridge, peer, allow_unknown=allow_unknown)
         pkt, ack = PacketBuilder.create_text_message(
             contact=proxy, local_identity=bridge._identity, message=text, attempt=0,
             message_type="flood" if repath else "direct", out_path=[] if repath else None,
@@ -222,7 +226,7 @@ class DirectedReplies:
             # Resolve the companion's configured region before quoting the wire.
             bridge._apply_flood_scope(pkt)
             reply_n, reply_path = 0, b""
-        elif request_bound and not path and (relays := grants.return_path(request_id)):
+        elif not path and relays:
             reply_n = PathUtils.encode_path_len(len(relays[0]), len(relays))
             reply_path = b"".join(relays)
             pkt.set_path(reply_path, reply_n)
@@ -285,7 +289,9 @@ class DirectedReplies:
                     or not active_bridge(daemon, bridge, sender, name)):
                 return False
             try:
-                _, current_n, current_path = contact_route(bridge, peer, allow_unknown=repath)
+                _, current_n, current_path = contact_route(bridge, peer, allow_unknown=allow_unknown)
+                if not path and relays and grants.return_path(request_id) != relays:
+                    return False
                 current_profile, current_cost, current_pct = radio_state(
                     daemon, len(wire), inside_inject=True, airtime_share=airtime_share)
                 ok = ((current_n, current_path) == quote.path and current_profile == profile

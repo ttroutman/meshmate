@@ -660,6 +660,79 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
         packet.read_from(self.radio.wires[0])
         self.assertEqual((packet.get_route_type(), bytes(packet.path)), (ROUTE_TYPE_DIRECT, b"\x21"))
 
+    async def test_unknown_visitor_route_uses_only_relays_from_the_grant(self):
+        keys, table, _ = self.visitors(64, 128)
+        observation = dict(route="relayed", hops=2, path_hashes=["1234", "5678"])
+        for index, (key, unknown) in enumerate(zip(keys, (-1, 255)), 1):
+            with self.subTest(unknown=unknown):
+                self.bridge.contacts.update(Contact(public_key=key, out_path_len=unknown, out_path=b""))
+                args = dict(request_id="d4"*32, timestamp=1900000000 + index)
+                self.assertTrue(table[key.hex()].offer(args["request_id"], observation))
+                quote = await self.visitor_request("quote", key, **args)
+                self.assertIn("quote_token", quote)
+                self.assertEqual((quote["is_flood"], quote["route_hops"]), (False, 2))
+                sent = await self.visitor_request("send", key, quote_token=quote["quote_token"], **args)
+                self.assertTrue(sent["sent"], sent)
+                await self.settled()
+                self.assertEqual(len(self.radio.wires), index)
+                wire = self.radio.wires[-1]
+                packet = Packet()
+                packet.read_from(wire)
+                self.assertEqual((packet.get_route_type(), packet.get_payload_type()), (ROUTE_TYPE_DIRECT, 2))
+                self.assertEqual(packet.get_path_hashes(), [bytes.fromhex("5678"), bytes.fromhex("1234")])
+                self.assertEqual(quote["encoded_bytes"], len(wire))
+                saved = self.bridge.contacts.get_by_key(key)
+                self.assertEqual((saved.out_path_len, bytes(saved.out_path)), (unknown, b""))
+
+    async def test_unknown_route_needs_a_visitor_grant_with_a_real_relay_path(self):
+        (key,), table, approved = self.visitors(64)
+        self.bridge.contacts.update(Contact(public_key=key, out_path_len=-1, out_path=b""))
+        relayed = dict(route="relayed", hops=2, path_hashes=["13", "37"])
+        grants = table[key.hex()]
+        for number, observed in enumerate((None, dict(route="direct", hops=0), dict(relayed, hops=3))):
+            request_id = f"{number:064x}"
+            self.assertTrue(grants.offer(request_id, observed))
+            refused = await self.visitor_request("quote", key, request_id=request_id, observation=relayed,
+                                                 path_hashes=["13", "37"], out_path="3713")
+            self.assertNotIn("quote_token", refused)
+            self.assertIsNotNone(grants.available(request_id))
+        self.assertTrue(grants.offer("d6"*32, relayed))
+        body = dict(operation="quote", timestamp=1900000000, text="reply", companion_name="console",
+                    visitor=True, request_id="d6"*32)
+        unbound = await self.worker.process(self.daemon, self.bridge, body, self.sender, key, request_bound=False)
+        self.assertNotIn("quote_token", unbound)
+        rid = "d5"*32
+        self.assertTrue(grants.offer(rid, relayed, repath=True))
+        self.assertNotIn("quote_token", await self.visitor_request("quote", key, request_id=rid,
+                                                                   linktest=True, text=REPATH_REPLY))
+        self.assertTrue(approved.offer(rid, relayed))
+        self.set_route(255, b"")
+        for bound in (True, False):
+            refused = await self.request("quote", request_bound=bound, request_id=rid, observation=relayed)
+            self.assertEqual(refused["reason"], "unknown route")
+        self.assertTrue(self.bridge.contacts.remove(key))
+        self.assertNotIn("quote_token", await self.visitor_request("quote", key, request_id="d6"*32))
+        self.assertFalse(self.radio.wires)
+
+    async def test_unknown_visitor_route_is_revalidated_before_send(self):
+        (key,), table, _ = self.visitors(64)
+        grants = table[key.hex()]
+        for number, replacement in enumerate(((), (b"Z",), None)):
+            with self.subTest(replacement=replacement):
+                self.bridge.contacts.update(Contact(public_key=key, out_path_len=-1, out_path=b""))
+                rid = f"{number:064x}"
+                self.assertTrue(grants.offer(rid, dict(route="relayed", hops=1, path_hashes=["41"])))
+                quote = await self.visitor_request("quote", key, request_id=rid)
+                self.assertIn("quote_token", quote)
+                if replacement is None:
+                    # Same wire path, different contact state.
+                    self.bridge.contacts.update(Contact(public_key=key, out_path_len=1, out_path=b"A"))
+                else:
+                    grants.entries[rid].route.path = replacement
+                result = await self.visitor_request("send", key, request_id=rid, quote_token=quote["quote_token"])
+                self.assertFalse(result["sent"], result)
+                self.assertFalse(self.radio.wires)
+
     async def test_a_visitors_initial_reply_leaves_a_quarter_of_the_transmit_budget_free(self):
         from repeater import directed_reply
         (a,), table, approved = self.visitors(64)

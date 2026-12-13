@@ -74,7 +74,7 @@ The MeshMate login covers its own panels. G3's host GUI also has a read-only API
 
 ### Reply records
 
-If the saved route says zero hops, MeshMate can reuse the repeaters that carried your last relayed DM. They may carry both delivery receipts and encrypted replies and can see the timing and route of each packet. MeshMate keeps each eligible radio’s temporary route separate by full public key, even if two radios have the same name.
+If the saved route says zero hops, MeshMate can reuse the repeaters that carried your last relayed DM. They may carry both delivery receipts and encrypted replies and can see the timing and route of each packet. For visitors, those repeaters can carry the reply even before G3 has saved a route back. MeshMate keeps each eligible radio’s temporary route separate by full public key, even if two radios have the same name.
 
 The route is available in memory for 60 seconds after an ordinary relayed DM. Only the operator’s approved handset can request up to ten minutes with a relayed [`REPATH` request](LINKTEST.md#repair-a-route). Directed messages do not extend that window. A newer flood replaces the route. A direct zero-hop flood, `LEAVE` or a disconnect clears it for future requests.
 

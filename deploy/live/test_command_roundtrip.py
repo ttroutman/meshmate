@@ -1451,6 +1451,21 @@ class VisitorRoundTrip(VisitorHarness):
         reply.set_path(b"", PathUtils.encode_path_len(3, 0))
         self.assertIn("Hi", self.reads(reply))
 
+    def test_relayed_visitor_can_receive_a_reply_before_a_route_is_saved(self):
+        key = self.visitor_key
+        self.native.bridge.contacts.update(Contact(public_key=key, out_path_len=-1, out_path=b""))
+        hashes = [b"AB", b"CD", b"EF", b"GH"]
+        self.receive_relayed_dm(self.visitor, "PING", hashes)
+        self.assertEqual(self.pump(), ["visitors", "visitor"])
+        self.session.drain()
+        (reply,) = self.after(2)
+        self.assertTrue(reply.is_route_direct())
+        self.assertEqual(reply.get_path_hashes(), hashes[::-1])
+        reply.set_path(b"", PathUtils.encode_path_len(2, 0))
+        self.assertIn("Pong", self.reads(reply))
+        self.assertEqual(self.today()["acknowledged"], 1)
+        self.assertEqual(self.native.bridge.contacts.get_by_key(key).out_path_len, -1)
+
     def test_visitor_directed_ping_uses_own_recent_relays_for_receipt_and_reply(self):
         hashes = [b"AB", b"CD"]
         self.receive_relayed_dm(self.visitor, "PING", hashes)

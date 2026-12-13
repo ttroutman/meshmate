@@ -43,6 +43,8 @@ Ordinary replies use the contact’s saved route. If it says zero hops and the a
 
 A directed DM carries no history of the relays it traversed. If the saved route says zero hops, G3 can reuse that radio’s last relayed DM path for 60 seconds. Each eligible visitor’s path comes from a reply opportunity tied to their full public key. Only the operator’s approved handset can extend the window to ten minutes with a relayed `REPATH`. The temporary path stays in memory and leaves the contact unchanged. A directly heard flood clears it.
 
+For a visitor already in the contact table, the first DM can arrive before openHop learns a return route. A valid, nonempty relay list from that visitor’s reply opportunity also permits a directed reply in this case. The station checks the contact and route again before transmission. Without a usable list it waits for a route. It never assumes an unknown route is direct.
+
 The delivery receipt for a directed DM and the application reply are separate packets. The station can use the same temporary path for both. The receipt hook runs on this companion only, after openHop authenticates the full sender key and applies its acknowledgment policy. It preserves the receipt count, timing and tags. Detaching the subscription removes the hook.
 
 Only a literal `REPATH` DM from the approved handset can authorize a flood-routed reply. The native plugin binds the request to the fixed encrypted route check. The worker records a ten-minute cooldown before handoff. No visitor, channel, welcome page or automatic retry can request this route check.

@@ -45,6 +45,8 @@ Only the “Route check. Send PING.” reply uses flood routing. This lets the m
 
 If G3 still has your radio saved as zero hops away, it can use the repeaters that carried your last relayed DM in reverse order. This works for visitors too. For 60 seconds, those repeaters can carry both the delivery receipt on your next `PING` and the incoming “Pong.” Those two packets can arrive independently. On the operator’s approved handset, a relayed `REPATH` gives G3 up to ten minutes.
 
+If you’re a new visitor, G3 may recognize your radio before it learns a route back. It can still send a directed reply if it saw which repeaters carried your DM. Without a usable path it can wait up to 75 seconds for one.
+
 Your radio can get just “Pong.” to save airtime. Sending another directed DM won’t extend the temporary route. A new flood from your radio replaces it. Rebooting G3 clears it and reloads the saved route.
 
 ## Compare signals with LinkIQ
