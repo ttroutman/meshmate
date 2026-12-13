@@ -2,29 +2,11 @@
 
 MeshMate is a **proof-of-concept test system** for trying out new MeshCore features by direct message.
 
-Our goal is **practical message storage that respects your privacy and uses mesh airtime efficiently**. You opt in and choose which channels to watch. MeshMate sends you saved mentions only when you ask for them.
-
-[ttroutman](https://github.com/ttroutman) welcomes feedback, ideas and bug reports. [Open a GitHub issue](https://github.com/ttroutman/meshmate/issues/new) to share what worked, what didn’t or what you’d change. Please [report sensitive issues privately](SECURITY.md).
-
-In Austin, we run MeshMate on a [Radxa Cubie A7Z](https://docs.radxa.com/en/cubie/a7z) with 2 GB of RAM inside a [BQ Voyage Station G3](https://pro.bqvoy.com/product/motherboard-for-station-g3/). The board runs Debian 13 and uses openHop to control the G3’s SX1262 LoRa radio.
-
-[Add G3-Console](#add-g3-console) · [Set up your inbox](#send-your-first-dm) · [Pair a second radio](#pair-a-second-radio) · [Explore other features](#what-else-can-i-try) · [Run MeshMate yourself](#run-meshmate-yourself)
-
-**Before you send a DM**, know that the station operator can read it. G3’s dashboard can keep incoming messages for 30 days, even a `PING` sent without signing up. [See what the operator can learn, what goes online and how to delete your data](PRIVACY.md).
-
-## While You Were Out
-
-**Set up While You Were Out (WYWO) before you go offline.** For a new community inbox, [send `REG` to G3-Console](#send-your-first-dm) and confirm with `YES`. If you own the station’s approved handset and want to use a second radio with the same name, [pair the radios](#pair-a-second-radio).
-
-Your inbox starts empty. G3-Console only saves new mentions it hears after you sign up. When you’re back, DM `?` to read the first saved mention and `M` for more.
-
-If you see two G3 contacts on Austin’s MeshCore network, **G3-Rover** is the repeater. **G3-Console** is the bot that answers your DMs.
-
 ## Add G3-Console
 
-Connect the MeshCore app to your radio. You’ll need a route to the station over the mesh. [New to Austin Mesh? Start here.](https://www.austinmesh.org/join/meshcore-setup/)
+On Austin’s MeshCore network, **G3-Console** is the bot that answers your DMs. **G3-Rover** is the repeater.
 
-**On your phone**, copy the entire contact URL below. In MeshCore, tap **⋮ → Add Contact → Import from Clipboard Link** and save **G3-Console**.
+**On your phone**, connect MeshCore to your radio and copy the entire link below. Tap **⋮ → Add Contact → Import from Clipboard Link** and save **G3-Console**.
 
 ```text
 meshcore://contact/add?name=G3-Console&public_key=7bddde84b727ae01a05c92b4ed3dbb9e9d2738e086d7cc72fa5378aee29cd5d7&type=1
@@ -33,6 +15,20 @@ meshcore://contact/add?name=G3-Console&public_key=7bddde84b727ae01a05c92b4ed3dbb
 **Reading this on a computer?** In MeshCore on your phone, tap **⋮ → Add Contact → Scan QR Code** and scan the code below.
 
 <img src="docs/g3-console.png" alt="MeshCore contact QR code for G3-Console" width="244" height="244">
+
+You’ll need a route to the station over the mesh. [New to Austin Mesh? Start here.](https://www.austinmesh.org/join/meshcore-setup/)
+
+**Before you send a DM**, know that the station operator can read it. G3’s dashboard can keep incoming messages for 30 days, even a `PING` sent without signing up. [See what the operator can learn, what goes online and how to delete your data](PRIVACY.md).
+
+[Set up your inbox](#send-your-first-dm) · [Pair a second radio](#pair-a-second-radio) · [Explore other features](#what-else-can-i-try) · [Run MeshMate yourself](#run-meshmate-yourself)
+
+## While You Were Out
+
+Our goal is **practical message storage that respects your privacy and uses mesh airtime efficiently**. You opt in and choose which channels to watch. MeshMate sends you saved mentions only when you ask for them.
+
+**Set up While You Were Out (WYWO) before you go offline.** For a new community inbox, [send `REG` to G3-Console](#send-your-first-dm) and confirm with `YES`. If you own the station’s approved handset and want to use a second radio with the same name, [pair the radios](#pair-a-second-radio).
+
+Your inbox starts empty. G3-Console only saves new mentions it hears after you sign up. When you’re back, DM `?` to read the first saved mention and `M` for more.
 
 ## Send your first DM
 
@@ -134,6 +130,12 @@ Once you’ve [added G3-Console](#add-g3-console) and advertised your radio, ope
 | What do the numbers mean? | `What is SNR?` | [Try a few questions in plain English](LINKTEST.md#plain-questions) |
 
 The **operator’s approved handset** can also [compare signal readings over time with LinkIQ](LINKTEST.md#compare-signals-with-linkiq), [check for multiple routes](LINKTEST.md#more-tests-for-the-approved-handset) and [play a text adventure with the local AI](LINKTEST.md#chat-with-the-on-board-model). See the [full DM guide](LIVE_HELP.md#approved-handset) for commands and permissions.
+
+## About MeshMate
+
+In Austin, we run MeshMate on a [Radxa Cubie A7Z](https://docs.radxa.com/en/cubie/a7z) with 2 GB of RAM inside a [BQ Voyage Station G3](https://pro.bqvoy.com/product/motherboard-for-station-g3/). The board runs Debian 13 and uses openHop to control the G3’s SX1262 LoRa radio.
+
+[ttroutman](https://github.com/ttroutman) welcomes feedback, ideas and bug reports. [Open a GitHub issue](https://github.com/ttroutman/meshmate/issues/new) to share what worked, what didn’t or what you’d change. Please [report sensitive issues privately](SECURITY.md).
 
 ## Run MeshMate yourself
 
