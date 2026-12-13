@@ -945,6 +945,51 @@ class ReceiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sub.grants.return_path(request), ())
         self.assertNotIn("path_hashes", event["observation"])
 
+    async def test_visitor_paths_stay_with_one_full_key_and_the_original_reception(self):
+        visitors = await self.visitors("open")
+        alice, bob = self.person(64, "Same"), self.person(65, "Same")
+        await self.receive(self.dm_from(alice, "HELP", flood=b"AB"))
+        await self.receive(self.dm_from(bob, "HELP", flood=b"CD"))
+        key = alice[0].get_public_key().hex()
+        stamp, origin = visitors.people[key]["last_flood"]
+        for who, expected in ((alice, [b"B", b"A"]), (bob, [b"D", b"C"])):
+            (ack,) = await self.planned_acks(self.dm_from(who, "PING"))
+            self.assertEqual(ack[0].get_path_hashes(), expected)
+            event = self.sub.queue.get_nowait()
+            grants = visitor_grants(self.bridge, event["public_key"])
+            self.assertEqual(grants.return_path(event["request_id"]), tuple(expected))
+        self.assertIsNone(self.sub.last_relayed_dm)
+        self.assertEqual(visitors.people[key]["last_flood"], (stamp, origin))
+        visitors.people[key]["last_flood"] = (stamp - 60, origin)
+        (ack,) = await self.planned_acks(self.dm_from(alice, "PING"))
+        self.assertEqual(ack[0].get_path_hashes(), [])
+        event = self.sub.queue.get_nowait()
+        self.assertEqual(visitors.grants_for(key).return_path(event["request_id"]), ())
+        self.assertTrue(await self.sub.registered())
+        self.assertNotIn("last_flood", visitors.people[key])
+        self.assertEqual(visitors.recent_path(bob[0].get_public_key().hex()), (b"D", b"C"))
+        await self.sub.detach()
+        self.assertFalse(visitors.people)
+
+    async def test_visitor_hint_requires_a_listed_radio_and_physical_reception(self):
+        visitor, other = self.person(64), self.person(65)
+        key = visitor[0].get_public_key().hex()
+        visitors = await self.visitors("named", [key])
+        await self.receive(self.dm_from(other, "HELP", flood=b"CD"))
+        self.assertEqual(visitors.recent_path(other[0].get_public_key().hex()), ())
+        await self.receive(self.dm_from(visitor, "HELP", flood=b"AB"))
+        (unmarked,) = await self.planned_acks(self.dm_from(visitor, "HELP"), marked=False)
+        self.assertEqual(unmarked[0].get_path_hashes(), [])
+        event = self.sub.queue.get_nowait()
+        self.assertEqual(visitors.grants_for(key).return_path(event["request_id"]), ())
+        await self.receive(self.dm_from(visitor, "HELP", flood=b"XY"))
+        self.assertEqual(visitors.recent_path(key), (b"Y", b"X"))
+        await self.receive(self.dm_from(visitor, "LEAVE"))
+        self.assertEqual(visitors.recent_path(key), ())
+        await self.receive(self.dm_from(visitor, "HELP", flood=b"EF"))
+        await self.receive(self.dm_from(visitor, "HELP", flood=b""))
+        self.assertEqual(visitors.recent_path(key), ())
+
     async def test_one_path_return_for_every_copy_of_one_flooded_dm(self):
         # The repeater daemon runs its dispatcher with duplicate filtering off
         # (repeater.dispatcher_dedupe_enabled defaults to false), so every relayed

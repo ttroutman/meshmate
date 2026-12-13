@@ -43,7 +43,7 @@ Look for an **incoming** “Pong.” The “Delivered” label on your outgoing 
 
 Only the “Route check. Send PING.” reply uses flood routing. This lets the mesh find a way back without relying on a saved route. The handset’s acknowledgment can teach G3 a route for subsequent directed replies. A working path in both directions still depends on radio conditions. G3 allows one check every ten minutes because several repeaters can carry the same packet. A lost acknowledgment still counts. The command is unavailable to visitors and on public channels.
 
-If the route check arrives but its acknowledgment gets lost, G3 may still have your radio saved as zero hops away. For up to ten minutes after a relayed `REPATH`, G3 can use the repeaters in reverse order for both the delivery receipt on your next `PING` and the incoming “Pong.” Those two packets can arrive independently. An ordinary relayed DM gives G3 the same option for 60 seconds.
+If G3 still has your radio saved as zero hops away, it can use the repeaters that carried your last relayed DM in reverse order. This works for visitors too. For 60 seconds, those repeaters can carry both the delivery receipt on your next `PING` and the incoming “Pong.” Those two packets can arrive independently. On the operator’s approved handset, a relayed `REPATH` gives G3 up to ten minutes.
 
 Your radio can get just “Pong.” to save airtime. Sending another directed DM won’t extend the temporary route. A new flood from your radio replaces it. Rebooting G3 clears it and reloads the saved route.
 

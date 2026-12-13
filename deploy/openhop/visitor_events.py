@@ -174,6 +174,20 @@ class VisitorIngress:
         person = self.people.get(key)
         return person["grants"] if person else None
 
+    def recent_path(self, key):
+        """Read only the matching visitor's original grant. Never refresh it."""
+        person = self.people.get(key) if self.listed(key) else None
+        recent = person and person.get("last_flood")
+        if recent and 0 <= time.monotonic() - recent[0] < 60:
+            return person["grants"].return_path(recent[1])
+        return ()
+
+    def expire_paths(self, now):
+        for person in self.people.values():
+            recent = person.get("last_flood")
+            if recent and not 0 <= now - recent[0] < 60:
+                del person["last_flood"]
+
     def _prune(self, now):
         while self.recent and next(iter(self.recent.values()))[0] <= now:
             self.recent.popitem(last=False)
@@ -209,11 +223,17 @@ class VisitorIngress:
         if self.stage == "count":
             return
         text = event.text
-        if len(text) > 255 or text.strip().upper() == "REPATH":
-            return
+        person = self.people.get(sender)
         observation = None
         if capture and capture[0] is sub and capture[1] == digest and isinstance(capture[2], dict):
             observation = dict(capture[2])
+        physical = observation is not None and len(capture) == 5
+        # Even an unanswered flood supersedes an older path. Directed packets
+        # carry no relay history and cannot refresh the original timestamp.
+        if person and physical and not capture[3]:
+            person.pop("last_flood", None)
+        if len(text) > 255 or text.strip().upper() == "REPATH":
+            return
         if len(text) <= 32:
             command = self.canonical(text)
         elif sub.visitor_wywo and self.listed(sender) and text == " ".join(text.split()):
@@ -227,7 +247,9 @@ class VisitorIngress:
             fields = plain_command(text, sub.name, "dm") if observation is not None else None
             if not fields:
                 return
-        person = self.people.get(sender)
+        recent_path = self.recent_path(sender) if physical and capture[3] else ()
+        if person and command == "LEAVE":
+            person.pop("last_flood", None)
         times = [stamp for stamp in person["times"] if stamp > now - WINDOW] if person else []
         if (len(times) >= PER_KEY or len(self.passed) >= ALL_KEYS
                 or (person is None and len(self.people) >= MAX_KEYS)
@@ -246,9 +268,11 @@ class VisitorIngress:
             grants = person["grants"]
             # Anything new from a person withdraws what was left of their welcome.
             grants.drop_follow_ups()
-            if not grants.offer(digest, observation):
+            if not grants.offer(digest, observation, recent_path=recent_path):
                 return
             self.recent[digest] = (now + 60, grants)
+            if physical and not capture[3] and command != "LEAVE" and grants.return_path(digest):
+                person["last_flood"] = (capture[4], digest)
             if sub.visitor_wywo:
                 # Use only the contact found by the authenticated full key. Never
                 # take the name from the DM text, its prefix, or an unverified label.

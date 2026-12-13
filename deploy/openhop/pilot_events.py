@@ -748,9 +748,9 @@ class Subscription:
         # building receipts, but publishes on_dm afterwards. Only plain DMs have
         # a six-byte ACK. A one-byte sender hash alone cannot identify the peer.
         capture = _receiving.get()
-        if (not self.last_relayed_dm or not capture or capture[0] is not self
+        if (not capture or capture[0] is not self
                 or not capture[3] or not packet.is_route_direct() or len(ack_hash) != 6
-                or pubkey.hex() != self.peer or packet.calculate_packet_hash().hex() != capture[1]
+                or packet.calculate_packet_hash().hex() != capture[1]
                 or self.overflow.is_set() or not self.active() or self.bridge.get_public_key().hex() != self.station):
             return ()
         # All three encoded zero-hop widths are valid. Unknown paths and
@@ -758,6 +758,8 @@ class Subscription:
         n = matched_contact.out_path_len
         if type(n) is not int or n not in (0, 64, 128) or matched_contact.out_path:
             return ()
+        if pubkey.hex() != self.peer:
+            return self.visitors.recent_path(pubkey.hex()) if self.visitors is not None else ()
         self.prune_receptions(time.monotonic())
         return self.last_relayed_dm[1].path if self.last_relayed_dm else ()
 
@@ -787,7 +789,10 @@ class Subscription:
         self._ack_hook = handler, build
 
     async def registered(self):
-        self.prune_receptions(time.monotonic())
+        now = time.monotonic()
+        self.prune_receptions(now)
+        if self.visitors is not None:
+            self.visitors.expire_paths(now)
         return self.active() and self.bridge.get_public_key().hex() == self.station
 
     async def attach(self):

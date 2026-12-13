@@ -1451,6 +1451,32 @@ class VisitorRoundTrip(VisitorHarness):
         reply.set_path(b"", PathUtils.encode_path_len(3, 0))
         self.assertIn("Hi", self.reads(reply))
 
+    def test_visitor_directed_ping_uses_own_recent_relays_for_receipt_and_reply(self):
+        hashes = [b"AB", b"CD"]
+        self.receive_relayed_dm(self.visitor, "PING", hashes)
+        self.assertEqual(self.pump(), ["visitors", "visitor"])
+        self.session.drain()
+        (first,) = self.after(2)
+        self.assertEqual(first.get_path_hashes(), hashes[::-1])
+        first.set_path(b"", PathUtils.encode_path_len(2, 0))
+        self.assertIn("Pong", self.reads(first))
+
+        # The reciprocal PATH was lost. The next PING arrives with its hops consumed.
+        start = len(self.native.radio.wires)
+        self.assertEqual(self.says_soon("PING", step=5), ["visitors", "visitor"])
+        (wire,) = self.native.radio.wires[start:]  # says_soon matched the request's ACK tag
+        (reply,) = self.after(2)
+        for kind, packet in (("receipt", self.packet(wire)), ("reply", reply)):
+            with self.subTest(kind=kind):
+                self.assertTrue(packet.is_route_direct())
+                self.assertEqual(packet.get_path_hashes(), hashes[::-1])
+        reply.set_path(b"", PathUtils.encode_path_len(2, 0))
+        self.assertIn("Pong", self.reads(reply))
+        self.assertEqual(self.today()["acknowledged"], 2)
+        self.assertIsNone(self.sub.last_relayed_dm)
+        saved = self.native.bridge.contacts.get_proxy_by_key(self.visitor_key)
+        self.assertEqual((saved.out_path_len, bytes(saved.out_path)), (0, b""))
+
     def says_soon(self, text, sender=None, step=1):
         """As says(), a moment after the last message instead of a minute."""
         bridge = sender or self.visitor

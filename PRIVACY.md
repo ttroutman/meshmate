@@ -74,7 +74,9 @@ The MeshMate login covers its own panels. G3's host GUI also has a read-only API
 
 ### Reply records
 
-For the operator’s approved radio, MeshMate can reuse one relay list in memory on the current connection. If the saved route says zero hops, repeaters on that list may carry both delivery receipts and encrypted replies. They can see the timing and route of each packet. The list is available for 60 seconds after an ordinary relayed DM or for up to ten minutes after a relayed [`REPATH` request](LINKTEST.md#repair-a-route). Directed messages do not extend that window. A newer flood replaces the list. A direct zero-hop flood, `LEAVE` or a disconnect clears it.
+If the saved route says zero hops, MeshMate can reuse the repeaters that carried your last relayed DM. They may carry both delivery receipts and encrypted replies and can see the timing and route of each packet. MeshMate keeps each eligible radio’s temporary route separate by full public key, even if two radios have the same name.
+
+The route is available in memory for 60 seconds after an ordinary relayed DM. Only the operator’s approved handset can request up to ten minutes with a relayed [`REPATH` request](LINKTEST.md#repair-a-route). Directed messages do not extend that window. A newer flood replaces the route. A direct zero-hop flood, `LEAVE` or a disconnect clears it for future requests.
 
 `REPATH` sends one fixed encrypted reply using flood routing. More listeners may see its timing, addresses and route than with a directed reply. Its text contains no inbox items or chat history. The radio can save the route it learns from an acknowledgment separately from MeshMate’s temporary relay list.
 
