@@ -65,14 +65,16 @@ class LinktestFacts(unittest.TestCase):
 
     def test_unknown_route_and_relay_never_attribute_measurements_to_origin(self):
         shown, facts = measurement("ping", Observation("unknown", None, 8, None, PROFILE))
+        # No advice to reset the path: given on every PING, it would keep a radio from ever
+        # holding a route. PATH gives it.
         self.assertEqual(shown, "Pong. SNR +8.0 dB, but this DM used a saved path, so I can't tell if I heard you "
-                                "or a repeater. Reset Path on my contact, then ping.")
+                                "or a repeater.")
         self.assertIn("origin signal unknown", facts["link"])
         # On a channel an unreadable route is not explained by a saved path.
         self.assertEqual(measurement("ping", Observation("unknown", None, 8, None, PROFILE), dm=False)[0],
                          "Pong. SNR +8.0 dB, but I could not read the route, so I can't tell whose signal that is.")
         shown, facts = measurement("ping", relay("12", "34", snr=7.25))
-        self.assertEqual(shown, "Pong via 2 repeaters (12>34). I heard the last one, 34, at SNR +7.25 dB: its signal, not yours.")
+        self.assertEqual(shown, "Pong via 2 repeaters (12>34). SNR +7.25 dB is 34's signal, not yours.")
         self.assertIn("final hop (34)", facts["link"])
         # A contradictory or forged observation is reported as unusable. Nothing is read from it,
         # and it is not blamed on a saved path.

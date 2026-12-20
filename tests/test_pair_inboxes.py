@@ -2,6 +2,7 @@
 
 import re
 
+from mesh_edge import visitors
 from mesh_edge.tour import GAP_SECONDS
 from mesh_edge.community_wywo import CommunityWYWO
 from tests.test_visitors import CONSOLE, HANDSET, REVIEW, SECOND, VISITOR, DeskCase, config
@@ -81,8 +82,10 @@ class PairedInboxes(DeskCase):
         self.answered("YES")
         self.assertEqual(self.desk.paired_channels(), ("Public",))
 
-    def test_g3_limits_leave_room_for_another_registration(self):
+    def test_the_owners_second_radio_has_the_owners_limits_and_leaves_the_guests_theirs(self):
         self.set_limits(per_10m=12, all_per_10m=20, per_day=20, all_per_day=120)
+        self.cfg = self.gov.config = self.cfg.updated({"user_per_10m": 8})
+        ref = self.desk._ref(VISITOR)
         self.answered("LLM PING", follow_ups=2)
         for _ in range(2):
             self.assertIsNone(self.desk.step())
@@ -90,14 +93,30 @@ class PairedInboxes(DeskCase):
             self.assertEqual(self.desk.step(), "IN_FLIGHT")
             self.assertTrue(self.ack())
         self.answered("HELP")
+        # Until it is paired it is a guest like any other, inside the limits for all visitors.
+        self.assertEqual(self.desk._caps(VISITOR), visitors.guest_caps(self.cfg))
+        self.assertIsNone(self.desk._apart())
+        self.assertEqual(self.desk.status()["replies_10m"], 4)
+        self.assertIsNone(self.desk.status()["second_radio_10m"])
         self.accept()
+        # Paired, it is the owner's own radio: the approved handset's numbers, counted apart.
+        self.assertEqual(self.desk._caps(VISITOR), visitors.owner_caps(self.cfg))
+        self.assertEqual(self.desk._caps(SECOND), visitors.guest_caps(self.cfg))
+        self.assertEqual(self.desk._apart(), ref)
+        # What it was sent as a guest stays in the guests' count.
+        guests = self.desk.status()["replies_10m"]
+        self.assertGreaterEqual(guests, 4)
         self.answered("WYWO ADD #austin")
         self.receive(self.packet())
         self.assertIn("meet at seven", self.answered("?"))
-        for _ in range(5):
-            self.answered("?")
+        self.assertNotIn("limit", self.answered("?"))
+        # Its eighth answer in ten minutes is the approved handset's limit (user_per_10m), not a guest's twelfth.
+        self.assertEqual((self.desk.ledger.own(ref, self.now), self.desk.ledger.sent(ref, self.now)), ((7, 7), (9, 9)))
         self.assertIn("Reply limit reached", self.answered("?"))
         self.assertEqual(self.say("?")[0], "visitor limit")
+        # None of it used the guests' limits: another person registers and has a guest's twelve.
+        self.assertEqual(self.desk.status()["replies_10m"], guests)
+        self.assertEqual(self.desk.status()["second_radio_10m"], 9 + guests - 4)
         for command in ("REG", "YES"):
             request = self.message(command, SECOND) | {"alias": "Neighbor"}
             self.assertEqual(self.desk.offer(request), "QUEUED")
@@ -105,10 +124,65 @@ class PairedInboxes(DeskCase):
             self.assertEqual(self.desk.step(), "IN_FLIGHT")
             self.assertTrue(self.ack())
         self.assertEqual(self.mail.saved_channels(SECOND), ("Public",))
-        self.assertEqual(self.desk.status()["replies_10m"], 16)
-        for _ in range(4):
-            self.answered("?", SECOND)
-        self.assertEqual(self.say("?", SECOND)[0], "all visitors limit")
+        for _ in range(9):
+            self.assertNotIn("limit", self.answered("?", SECOND))
+        self.assertIn("Reply limit reached", self.answered("?", SECOND))
+        self.assertEqual(self.say("?", SECOND)[0], "visitor limit")
+        self.assertEqual(self.desk.status()["replies_10m"], guests + 12)
+        # Pausing its mentions does not make it a guest again. Unpairing does.
+        self.now += 601
+        self.answered("PAUSE")
+        self.assertEqual(self.desk._caps(VISITOR), visitors.owner_caps(self.cfg))
+        day = self.desk.status()["replies_24h"]
+        self.owner("WYWO UNPAIR")
+        self.assertEqual(self.desk._caps(VISITOR), visitors.guest_caps(self.cfg))
+        self.assertIsNone(self.desk._apart())
+        # What it was sent while paired stays out of the guests' count after the pairing ends.
+        self.assertEqual(self.desk.status()["replies_24h"], day)
+        self.assertIsNone(self.desk.status()["second_radio_24h"])
+
+    def test_the_owners_second_radio_is_held_to_the_owners_transmissions_and_never_to_the_guests(self):
+        self.set_limits(per_10m=3, all_per_10m=6, per_day=10, all_per_day=60)
+        self.cfg = self.gov.config = self.cfg.updated({"user_per_10m": 30, "global_per_10m": 7})
+        self.accept()
+        ledger, ref, other = self.desk.ledger, self.desk._ref(VISITOR), self.desk._ref(SECOND)
+        caps = self.desk._caps(VISITOR)
+        self.assertEqual(ledger.sent(ref, self.now), (2, 2))
+        before = ledger.pool(self.now)
+
+        def refusal(who, kind="reply", **fields):
+            return ledger.refusal(who, kind, self.now, self.cfg, **fields)
+
+        with self.db:
+            for n in range(6):
+                ledger.record(f"guest{n}", other if n < 3 else None, None, self.now, "ACKNOWLEDGED", 300, None, "reply")
+        # The guests' ten minutes are full. The owner's radio is answered all the same.
+        self.assertEqual(refusal(other), "visitor limit")
+        self.assertEqual(refusal(None, "welcome"), "all visitors limit")
+        self.assertIsNone(refusal(ref, caps=caps))
+        with self.db:
+            for n in range(4):
+                ledger.record(f"owner{n}", ref, None, self.now, "UNKNOWN_DELIVERY", 300, None,
+                              "reply" if n % 2 else "resend", owner=True)
+        # Six transmissions to it, of seven: four answers, two of them sent twice.
+        self.assertEqual((ledger.own(ref, self.now), ledger.sent(ref, self.now)), ((6, 4), (6, 6)))
+        self.assertIsNone(refusal(ref, caps=caps))
+        self.assertIsNone(refusal(ref, "resend", caps=caps))
+        # The seventh is the last one for these ten minutes, and says so.
+        self.assertEqual(ledger.limit_wait(ref, "reply", self.now, self.cfg, (), 0, caps), ("Reply", 600))
+        self.assertEqual(ledger.limit_wait(None, "welcome", self.now, self.cfg, (), 0, None), ("Shared reply", 600))
+        with self.db:
+            ledger.record("owner4", ref, None, self.now, "UNKNOWN_DELIVERY", 300, None, "reply", owner=True)
+        self.assertEqual(refusal(ref, caps=caps), "owner limit")
+        self.assertEqual(refusal(ref, "resend", caps=caps), "owner limit")
+        # And the guests' count never moved, though its airtime counts for everyone.
+        self.assertEqual(ledger.pool(self.now)[:3], (before[0] + 6, before[1] + 6, before[2] + 11 * 300))
+        # Nor does it once the pairing ends, or the radio leaves.
+        self.owner("WYWO UNPAIR")
+        self.assertEqual(ledger.pool(self.now)[:2], (before[0] + 6, before[1] + 6))
+        with self.db:
+            ledger.forget(ref)
+        self.assertEqual(ledger.pool(self.now)[:2], (before[0] + 6, before[1] + 6))
 
     def test_restarting_preserves_accepted_pair_only(self):
         invitation = self.invitation()

@@ -125,6 +125,9 @@ class PilotSession:
                         with self.lock:
                             for name in ("seen", "passed", "limited"):
                                 self.visitor_counts[name] = self.visitor_counts.get(name, 0) + event[name]
+                            if event.get("repeats"):
+                                self.visitor_counts["repeats"] = (self.visitor_counts.get("repeats", 0)
+                                                                  + event["repeats"])
                     elif kind == "heartbeat":
                         continue
             except Exception as exc:
@@ -311,7 +314,8 @@ class PilotSession:
 
     def _resume(self):
         """Give a reply the radio refused a moment ago its next try."""
-        if not self.retrying:
+        # A reply handed to the radio can leave its one flood standing by for the receipt.
+        if not self.retrying and not isinstance(getattr(getattr(self.responder, "governor", None), "standby", None), dict):
             return
         outcome = self.responder.resume()
         if outcome is None:
@@ -320,17 +324,25 @@ class PilotSession:
             return
         job, decision = outcome
         self.retrying = decision == DEFERRED
+        first = job.get("initial_ping", job)["event"]
+        if "initial_ping" in job:
+            # A reply flooded in place of the directed one is still the first reply to its
+            # message. What follows it waits for the flood's receipt.
+            first = dict(first, first_reply=job["request"])
         if not job["linktest"]:
             self.last_decision = decision
-            self._follow(job["event"], decision)
+            self._follow(first, decision)
             return
-        if job.get("ping_fallback"):
-            # An alternate route for one Pong, never another welcome or command.
+        if job.get("flood_fallback") and "initial_ping" not in job:
+            # The same reply again as a flood, never another welcome or command.
             self.last_linktest_decision = decision
             self.last_linktest_request = job["request"]
             return
         try:
-            self._linktest_decided(job["event"], job["reply"].text, decision)
+            self._linktest_decided(first, job["reply"].text, decision)
+            if decision == "IN_FLIGHT" and job.get("flood_fallback"):
+                # The ledger holds a flooded reply under the flood's own request.
+                self.last_linktest_request = job["request"]
         except Exception as exc:
             self.last_linktest_error = type(exc).__name__
 
@@ -417,13 +429,28 @@ class PilotSession:
         # under way. A visitor's reply could use up the airtime the next page needs.
         follow = getattr(self.responder, "follow", None)
         touring = isinstance(follow, FollowUps) and follow.run is not None
+        governor = self.responder.governor
         if (generation and desk.busy() and self.pending_dm is None and self.pending_linktest is None
-                and not touring
-                and not self.retrying and not self.responder.governor.db.execute(
-                    "SELECT 1 FROM delivery_transactions WHERE state='IN_FLIGHT' LIMIT 1").fetchone()):
+                and not touring and not self.retrying
+                # A directed reply's flood stands by until its receipt time runs out.
+                and not isinstance(getattr(governor, "standby", None), dict)
+                and not self._approved_in_flight(governor)):
             # step() expires outstanding replies before sending the next one.
             self.drain_receipts()
             self._visitors(desk.step)
+
+    @staticmethod
+    def _approved_in_flight(governor):
+        """An approved reply still waits for its receipt.
+
+        One whose receipt time has run out is settled now, as the next tick would settle it
+        (service.py), so that visitors are not held up to one more interval after it.
+        """
+        query = "SELECT 1 FROM delivery_transactions WHERE state='IN_FLIGHT' LIMIT 1"
+        if governor.db.execute(query).fetchone() is None:
+            return False
+        governor.prune()
+        return governor.db.execute(query).fetchone() is not None
 
     def _sync_wywo(self):
         self.paired_channels = ()
@@ -511,7 +538,7 @@ class PilotSession:
                 # The person sent something new. Nothing more of a tour is sent, whether or
                 # not this message is still fresh enough to be answered.
                 follow.cancel("superseded by a newer request")
-                self.responder.governor.cancel_ping_fallback()
+                self.responder.governor.cancel_flood_fallback()
             with self.lock:
                 valid = self.connected and epoch == self.generation == generation
             if event["type"] == "ack":
@@ -686,9 +713,9 @@ def create_session(config, governor, mesh_summary=None, station_channels=None, *
     )
 
 
-def control(path, operation, args=None):
+def control(path, operation, args=None, timeout=12):
     with socket.socket(socket.AF_UNIX) as conn:
-        conn.settimeout(12)
+        conn.settimeout(timeout)
         conn.connect(str(path))
         conn.sendall(json.dumps({"op": operation, "args": args or {}}).encode() + b"\n")
         with conn.makefile("rb") as stream:

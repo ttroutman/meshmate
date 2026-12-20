@@ -59,7 +59,7 @@ You can keep the same name on both radios. Only the station’s **approved hands
 
 Each radio has its own watches and saved posts. Ask a friend to [post a new mention](#what-gets-saved) on a channel both radios watch, then DM `?` from each radio. Reading one copy leaves the other unread.
 
-The second radio doesn’t inherit old messages or operator privileges. To stop future copies, send `WYWO UNPAIR` from the approved handset. [More about pairing and unpairing](LIVE_HELP.md#pair-a-second-radio) · [What the station stores](PRIVACY.md#paired-radios)
+The second radio doesn’t inherit old messages or operator privileges. While paired, it has the approved handset’s reply limits rather than a visitor’s. To stop future copies, send `WYWO UNPAIR` from the approved handset. [More about pairing and unpairing](LIVE_HELP.md#pair-a-second-radio) · [What the station stores](PRIVACY.md#paired-radios)
 
 ## Choose your channels
 
@@ -112,7 +112,7 @@ The 72-hour limit applies only to the inbox copy. The original post can remain o
 
 **Did replies stop after you moved?** In MeshCore, choose **Reset Path** for G3-Console, then send one `PING`. Wait up to 75 seconds for an incoming **Pong**. “Delivered” on your outgoing message only confirms that G3 heard you.
 
-G3 tries a directed reply first. If the route is missing or your radio’s acknowledgment doesn’t come back, G3 can [try one encrypted “Pong.” by flood](LINKTEST.md#repair-a-route). This can teach G3 a new route. All radios share one such attempt every ten minutes, so give your first `PING` time to work.
+If your DM arrived as a flood, your radio has no working route to G3. G3 then answers along the route your radio teaches it in the next few seconds, or back through the repeaters that carried that DM, and not along a route it saved earlier. Otherwise G3 tries a directed reply over the saved route first. If the route is missing or your radio’s acknowledgment doesn’t come back, G3 [sends the same encrypted reply once by flood](LINKTEST.md#repair-a-route), as a companion radio does. Your radio’s answer to that flood teaches G3 a new route. Floods are limited to six per radio and twelve for everyone in ten minutes.
 
 **Got a Pong?** Send `HELP` once. Seeing an incoming command list confirms an ordinary directed reply can reach you. The “Delivered” label on your outgoing DM only tells you that G3 acknowledged your request.
 

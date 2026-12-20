@@ -147,6 +147,20 @@ class OperatingModes(unittest.TestCase):
         self.assertEqual(self.platform(Config()).config.mode, "OFF")
         self.assertFalse(self.sessions)
 
+    def test_operator_advert_is_zero_hop_unless_the_request_says_flood(self):
+        p = self.platform(policy())
+        p.pilot.generation, p.pilot.connected = 1, True
+        request = {"request_id": "a" * 32}
+        with patch.object(p.governor, "manual_advert", return_value="decided") as advert:
+            for args in (request, request | {"flood": False}, request | {"flood": True}):
+                self.assertEqual(p.admin("manual_advert", args), {"decision": "decided"})
+            for route in (1, "true", None):
+                with self.assertRaises(ValueError):
+                    p.admin("manual_advert", request | {"flood": route})
+        self.assertEqual([call.kwargs for call in advert.call_args_list],
+                         [{"flood": False}, {"flood": False}, {"flood": True}])
+        self.assertEqual(advert.call_args.args, (STATION, p.pilot.transport, "a" * 32))
+
     def test_deployment_checks_accept_offline_state_and_reject_lost_stream(self):
         self.assertTrue(ready({"connected": True, "armed": False}, disarmed=True))
         self.assertTrue(ready({"mode": "PASSIVE", "enabled": False, "killed": True}, disarmed=True))

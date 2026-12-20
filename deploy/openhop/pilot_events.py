@@ -17,12 +17,12 @@ from dataclasses import dataclass
 
 if __package__ == "repeater.web":
     from .wywo_channels import MAX_CHANNELS, all_post_text, channel_command, public_channel_name
-    from .pilot_requests import REPATH_SECONDS, RequestGrants
+    from .pilot_requests import REPATH_SECONDS, Messages, RequestGrants, ReturnPath, message_id, saved_route
     from .bot_events import BOT_TAG, BotIngress, command as bot_command, public_command
     from .visitor_events import VisitorIngress, scope as visitor_scope
 else:
     from mesh_edge.wywo_channels import MAX_CHANNELS, all_post_text, channel_command, public_channel_name
-    from deploy.live.pilot_requests import REPATH_SECONDS, RequestGrants
+    from deploy.live.pilot_requests import REPATH_SECONDS, Messages, RequestGrants, ReturnPath, message_id, saved_route
     from deploy.openhop.bot_events import BOT_TAG, BotIngress, command as bot_command, public_command
     from deploy.openhop.visitor_events import VisitorIngress, scope as visitor_scope
 
@@ -257,6 +257,7 @@ class Subscription:
         # wait for an acknowledgement, the approved handset's replies keep every place above.
         self.visitor_tags = {}
         self.grants = RequestGrants()
+        self.messages = Messages()
         self.last_relayed_dm = None
         self._ack_hook = None
         self.receptions = OrderedDict()
@@ -351,6 +352,18 @@ class Subscription:
             return
         kind = packet.get_payload_type()
         payload = packet.get_payload()
+        if kind in (2, 8) and packet.is_route_flood() and len(payload) >= 2:
+            # A flooded copy of a DM exchange between this companion and one key, in either
+            # direction: the DM, the PATH return that answered it, or a repeater's altered copy
+            # of either. The first reply to a flooded DM waits until these have stopped
+            # (pilot_requests.py, SETTLE_MIN).
+            station, pair = bytes.fromhex(self.station[:2]), bytes(payload[:2])
+            other = pair[1:] if pair[:1] == station else pair[:1] if pair[1:] == station else None
+            if other == bytes.fromhex(self.peer[:2]):
+                self.grants.heard_exchange()
+                self.bot_dm_grants.heard_exchange()
+            elif other is not None and self.visitors is not None:
+                self.visitors.heard_exchange(other.hex())
         dm = kind == 2 and payload[:2] == bytes.fromhex(self.station[:2] + self.peer[:2])
         # A DM to this companion from another sender. Its reception is kept for five seconds
         # like the approved handset's, and only where a visitor's message is passed on.
@@ -669,7 +682,8 @@ class Subscription:
         elif matching:
             path_until = capture[4] + lifetime
         if not grants.offer(digest, observation, repath=repath, recent_path=recent_path, path_until=path_until,
-                            ping=ping and matching, leaving=leaving, observed_at=capture[4] if matching else None):
+                            ping=ping and matching, leaving=leaving, observed_at=capture[4] if matching else None,
+                            saved=saved_route(self.bridge, bytes.fromhex(self.peer))):
             return False
         if matching and not capture[3]:
             # A queued REPATH and the handset's next DM can be minutes apart.
@@ -700,8 +714,39 @@ class Subscription:
         if not isinstance(packet_hash, str) or not KEY.fullmatch(packet_hash.lower()):
             return
         digest = packet_hash.lower()
-        if not self.bot_dm_grants.is_ping(digest):
-            self.bot_dm_grants.drop_ping()
+        ident = message_id(self.peer, getattr(event, "timestamp", None), event.text)
+        now = time.monotonic()
+        first = self.messages.repeat_of(ident, now, self.grants, self.bot_dm_grants)
+        if first is not None:
+            # The handset's retry of a message that has its reply opportunity already: the
+            # same words and timestamp under the next attempt number. The companion has
+            # acknowledged it. Nothing is opened for it and nothing is withdrawn.
+            capture = _receiving.get()
+            if (capture and len(capture) == 5 and capture[0] is self and capture[1] == digest
+                    and isinstance(capture[2], dict) and not capture[3]):
+                for table in (self.grants, self.bot_dm_grants):
+                    table.repeated(first, digest, capture[2], observed_at=capture[4])
+                # A flooded attempt is newer evidence of the way back than the flood before it.
+                # As a new flooded DM does (offer_dm), it replaces the relay path kept for the
+                # handset's next directed DMs, or clears it when it came with no repeater. A
+                # REPATH's path is kept as long as its own. LEAVE cleared it, and so does its retry.
+                entry = self.grants.entries.get(first) or self.bot_dm_grants.entries.get(first)
+                lifetime = REPATH_SECONDS if entry is not None and entry.repath else 60
+                if entry is not None and getattr(entry.route, "packet", None) == digest:
+                    route = entry.route  # repeated() moved the first attempt's way back to this one.
+                else:
+                    route = ReturnPath(capture[2], capture[4], capture[4] + lifetime)
+                leaving = entry is not None and getattr(entry.route, "leaving", False)
+                self.last_relayed_dm = (capture[4], route, lifetime) if route.path and not leaving else None
+            return
+        # Anything new from the handset withdraws the recovery of an older reply, whichever
+        # of the two tables held it. A later copy of the same message leaves it alone.
+        for table in (self.grants, self.bot_dm_grants):
+            if not table.recoverable(digest):
+                table.drop_recovery()
+        # A directed reply left without its receipt counts for the handset, whichever table held it.
+        self.grants.missed = self.bot_dm_grants.missed = max(
+            (table.missed for table in (self.grants, self.bot_dm_grants) if table.missed), default=None)
         capture = _receiving.get()
         observation = None
         if capture and capture[0] is self and capture[1] == digest and isinstance(capture[2], dict):
@@ -723,6 +768,11 @@ class Subscription:
                         fields = bot_command(event.text, self.name, "dm")
                     if fields:
                         self.bot.begin(digest, observation, dict(via="dm", **fields))
+                        # Remembered only once it has its reply opportunity (a MULTI gets its
+                        # own when its copies are in), so that a retry of a message given
+                        # nothing is a new request.
+                        if digest in self.bot_dm_grants.entries or digest in self.bot.pending:
+                            self.messages.remember(ident, digest, now)
                 return
             command = _shadow_command(event.text, self.name) if self.shadow else None
             if command is None or self.shadow_pending.is_set():
@@ -730,6 +780,8 @@ class Subscription:
             shadow = True
         if self.full and not shadow and not self.offer_dm(self.grants, digest, observation, leaving=command == "LEAVE"):
             return
+        if self.full and not shadow:
+            self.messages.remember(ident, digest, now)
         if command == "LEAVE":
             self.last_relayed_dm = None
             self.grants.routes.clear()
@@ -783,9 +835,11 @@ class Subscription:
         received_at = time.time()
         now = time.monotonic()
         # Even if the worker queue is full, a matching ACK cancels route recovery.
-        self.bot_dm_grants.acknowledge_ping(tag)
+        if any([self.grants.acknowledge_recovery(tag), self.bot_dm_grants.acknowledge_recovery(tag)]):
+            # The last directed reply to the handset got its receipt, whichever table held it.
+            self.grants.missed = self.bot_dm_grants.missed = None
         if self.visitors is not None:
-            self.visitors.acknowledge_ping(tag)
+            self.visitors.acknowledge_recovery(tag)
         with _lock:
             slot = self.tags.pop(tag, None)
             visitor = slot is None

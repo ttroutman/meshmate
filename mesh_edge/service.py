@@ -119,6 +119,7 @@ class Platform:
                                                   reference=lambda: self.config.snr_reference,
                                                   chat=self.chat,
                                                   pair_command=self.pair_command,
+                                                  usage=self.usage_reply,
                                                   topic_shadow=TopicShadow(self.chat.available),
                                                   welcome=lambda: (self.commands.tour_intro()
                                                                    if self.governor.welcome_owed() else None),
@@ -234,6 +235,27 @@ class Platform:
             "messages": lambda key, obs: self.commands.held_summary(key) if on("wywo") else "",
             "about_messages": lambda key, obs: self.about_wywo() if on("wywo") else "",
         }
+
+    def usage_reply(self, question):
+        """The approved handset's question about who used the station, answered from counts, or None.
+
+        Runs on the session thread, which owns the database. The direct count is the archive's
+        latest reading, and is not told once it is more than 15 minutes old.
+        """
+        from . import usage
+
+        parts = usage.asks(question)
+        if not parts:
+            return None
+        now = self.clock()
+        direct = None
+        latest = self.latest
+        if (self.config.meshdiag and isinstance(latest.get("timestamp"), (int, float))
+                and 0 <= now - latest["timestamp"] <= 900):
+            value = latest.get("values", {}).get("direct_companions")
+            direct = value if type(value) is int and value >= 0 else None
+        dm = usage.dm_counts(self.db, now, self.config.visitors) if "dm" in parts else None
+        return usage.reply(parts, name=self.config.pilot_companion_name, dm=dm, direct=direct)
 
     def about_wywo(self):
         """What the held-replies service is, for "what is WYWO?": its name in full, then its help line."""
@@ -672,9 +694,12 @@ class Platform:
         if op == "kill":
             self.governor.kill()
             return {"tx_killed": True}
-        if op == "manual_advert" and self.pilot and self.pilot.connected:
+        if (op == "manual_advert" and self.pilot and self.pilot.connected
+                and type(args.get("flood", False)) is bool):
+            # Zero-hop reaches direct neighbors. A flood asks the mesh to repeat it.
             return {"decision": self.governor.manual_advert(
-                self.config.pilot_companion_key, self.pilot.transport, args.get("request_id")
+                self.config.pilot_companion_key, self.pilot.transport, args.get("request_id"),
+                flood=args.get("flood", False),
             )}
         if op == "delete_user":
             self.commands.delete_user(args["public_key"])

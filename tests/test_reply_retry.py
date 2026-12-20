@@ -7,13 +7,27 @@ from unittest.mock import Mock, patch
 from mesh_edge.commands import Commands
 from mesh_edge.config import Config
 from mesh_edge.governor import AIRTIME, DEFER_SECONDS, Governor
-from mesh_edge.live_help import ACK_WINDOW, BUSY, STRAINED, LiveHelp, quote_reason
+from mesh_edge.live_help import ACK_WINDOW, BUSY, STRAINED, LiveHelp, flood_fallback_id, quote_reason
 from mesh_edge.pilot import PilotSession
 from mesh_edge.storage import connect
 from tests.test_live_commands import RequestTransport
 from tests.test_live_help import CONSOLE, HANDSET
 
 DECLINED = {"sent": False, "untransmitted": True, "reason": "declined before transmit"}
+
+
+class FloodTransport(RequestTransport):
+    """A station that is also asked to flood a reply, and here always refuses to."""
+
+    def __init__(self, clock):
+        super().__init__(clock)
+        self.floods, self.flood_refusal = [], "receipt pending"
+
+    def quote(self, key, text, timestamp, *, request_id, flood_fallback=False):
+        if flood_fallback:
+            self.floods.append((request_id, text))
+            return {"learned_directed": False, "refusal": self.flood_refusal}
+        return super().quote(key, text, timestamp, request_id=request_id)
 
 
 class ReplyRetryTests(unittest.TestCase):
@@ -30,7 +44,7 @@ class ReplyRetryTests(unittest.TestCase):
         self.cmd = Commands(self.db, self.cfg, self.clock)
         self.gov = Governor(self.db, self.cfg, self.cmd, self.clock)
         self.cmd.on_leave = self.gov.forget
-        self.transport = RequestTransport(self.clock)
+        self.transport = FloodTransport(self.clock)
         self.live = LiveHelp(self.gov, self.transport, CONSOLE, mesh_summary=lambda: "Local RX 6/min.")
         self.live.arm()
 
@@ -207,10 +221,17 @@ class ReplyRetryTests(unittest.TestCase):
             self.assertEqual(self.live.handle(event), "DEFERRED")
             self.assertEqual(self.rows(), 0)
             self.assertFalse(self.transport.handoffs)
+            # The reply stands by to be flooded. The station learns the route and refuses the flood.
             self.transport.overrides = {}
+            self.transport.flood_refusal = "direct route available"
             self.transport.result = dict(DECLINED, reason="quote changed")
             self.now += 1
             self.assertEqual(self.resume(), "DEFERRED")
+            self.assertEqual([ident for ident, _ in self.transport.floods], [flood_fallback_id(event["request_id"])])
+            self.assertFalse(self.transport.handoffs)
+            self.now += 1
+            self.assertEqual(self.resume(), "DEFERRED")
+            self.assertEqual(len(self.transport.handoffs), 1)
             self.assertEqual(self.rows(), 0)
             self.assertFalse(self.gov.ack_waits)
             self.assertEqual(self.transport.last_request, event["request_id"])
@@ -218,7 +239,8 @@ class ReplyRetryTests(unittest.TestCase):
             self.now += 1
             self.assertEqual(self.resume(), "IN_FLIGHT")
             self.assertEqual(self.transport.last_request, event["request_id"])
-            self.assertEqual(len({text for _, text, _ in self.transport.quoted}), 1)
+            self.assertEqual({text for _, text, _ in self.transport.quoted}, {text for _, text in self.transport.floods})
+            self.assertEqual(len(self.transport.floods), 1)
             dispatch.assert_called_once()
         self.assertEqual(self.rows(), 1)
         self.assertEqual(self.live.handle(event), "duplicate request")
@@ -233,8 +255,12 @@ class ReplyRetryTests(unittest.TestCase):
         self.now += DEFER_SECONDS - 1
         self.assertEqual(self.resume(), "DEFERRED")
         self.now += 1
-        self.assertEqual(self.resume(), "unknown route")
+        # The directed quote is asked once more, then the flood, and neither gets more time.
+        self.assertEqual(self.resume(), "DEFERRED")
+        self.assertEqual(self.resume(), "receipt pending")
         self.assertIsNone(self.gov.deferred)
+        self.assertIsNone(self.gov.standby)
+        self.assertEqual((len(self.transport.quoted), len(self.transport.floods)), (3, 2))
         self.assertFalse(self.transport.handoffs)
         self.assertEqual(self.rows(), 0)
 
@@ -451,7 +477,7 @@ class ReplyRetryTests(unittest.TestCase):
         def state():
             return self.db.execute("SELECT state FROM delivery_transactions ORDER BY created DESC").fetchone()[0]
 
-        # Six hops and more: the firmware waits longer than 20 s for this ACK, so the worker does too.
+        # Six hops and more: the firmware waits longer than the ACK_WINDOW floor for this ACK, so the worker does too.
         self.transport.overrides = {"timeout_ms": 27_700}
         self.assertEqual(self.live.handle(self.dm("MESH")), "IN_FLIGHT")
         tag = self.transport.handoffs[-1][2]
@@ -469,7 +495,7 @@ class ReplyRetryTests(unittest.TestCase):
         self.gov.prune()
         self.assertEqual(state(), "UNKNOWN_DELIVERY")
         self.assertFalse(self.live.acknowledge(tag))
-        # A short route keeps the 20 s floor, whatever smaller time the station reports.
+        # A short route keeps the ACK_WINDOW floor, whatever smaller time the station reports.
         self.transport.overrides = {"timeout_ms": 3500}
         self.assertEqual(self.live.handle(self.dm("MESH")), "IN_FLIGHT")
         tag = self.transport.handoffs[-1][2]

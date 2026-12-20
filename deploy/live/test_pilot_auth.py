@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import cherrypy
 from repeater.web.pilot_auth import require_pilot, check_reply
-from repeater.web.pilot_requests import GRANT_SECONDS, RequestGrants
+from repeater.web.pilot_requests import GRANT_SECONDS, SETTLE_MAX, RequestGrants
 
 
 class PilotAuthTests(unittest.TestCase):
@@ -318,17 +318,21 @@ class PilotAuthTests(unittest.TestCase):
 
     def test_copy_requires_a_live_matching_relay_observation_of_the_same_width(self):
         grants = RequestGrants()
-        first, direct, other = "ab"*32, "cd"*32, "ef"*32
+        first, direct, weak, other = "ab"*32, "cd"*32, "0d"*32, "ef"*32
         shorter = dict(route="relayed", hops=1, path_hashes=["99"])
         with patch("time.monotonic", return_value=100):
             self.assertTrue(grants.offer(first, dict(route="relayed", hops=2, path_hashes=["10", "20"])))
-            self.assertTrue(grants.offer(direct, dict(route="direct", hops=0)))
+            self.assertTrue(grants.offer(direct, dict(route="direct", hops=0, snr_db=12.5)))
+            self.assertTrue(grants.offer(weak, dict(route="direct", hops=0, snr_db=0.0)))
             grants.observe_copy(first, shorter | {"path_hashes": ["aa99"]})
             grants.observe_copy(other, shorter)
             grants.observe_copy(direct, shorter)
+            grants.observe_copy(weak, shorter)
+            # Heard clearly with no relay between: later copies add no relay. Heard weakly: they do.
             self.assertEqual(grants.return_path(direct), ())
+            self.assertEqual(grants.return_path(weak), (bytes([0x99]),))
             self.assertIsNone(grants.available(other))
-        with patch("time.monotonic", return_value=104):
+        with patch("time.monotonic", return_value=100 + SETTLE_MAX):
             grants.observe_copy(first, shorter)
             self.assertEqual(grants.return_path(first), (bytes([32]), bytes([16])))
 

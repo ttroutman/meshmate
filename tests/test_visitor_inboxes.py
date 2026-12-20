@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from mesh_edge import features
+from mesh_edge.live_help import ACK_WINDOW
 from mesh_edge.live_openhop import OpenHopPilot
 from tests.test_visitors import CONSOLE, HANDSET, REVIEW, SECOND, VISITOR, DeskCase, config
 
@@ -104,6 +105,27 @@ class VisitorMail(DeskCase):
         self.now += 601
         self.enroll()
 
+    def test_a_signup_question_keeps_its_wait_after_a_missed_reply(self):
+        """A YES sent at once meets the limit. The question says how long to wait, even after a miss."""
+        self.set_limits(per_10m=3)
+        event = self.message("LLM PING")
+        event["observation"].update(route="relayed", hops=2, path_hashes=["a57e", "06be"], snr_db=-3.5)
+        self.assertEqual(self.desk.offer(event), "QUEUED")
+        self.now += 1.1
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        # Neither the reply nor its flood is confirmed.
+        self.now += ACK_WINDOW + 1
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.now += ACK_WINDOW + 1
+        self.desk.step()
+        self.now += 280
+        question = self.answered("REG")
+        self.assertIn("YES in 10 min.", question)
+        self.assertTrue(question.endswith(" Reply limit. Wait 5m."), question)
+        self.assertEqual(self.say("YES"), ("visitor limit", None))
+        self.now += 300
+        self.assertIn("mentions only", self.answered("YES"))
+
     def test_only_acknowledged_delivery_changes_one_inbox(self):
         self.enroll()
         self.enroll(SECOND)
@@ -165,15 +187,15 @@ class VisitorMail(DeskCase):
         self.assertIsNotNone(page.next_offset)
         self.assertEqual(self.say("?")[0], "IN_FLIGHT")
         handed = self.now
-        self.now += 26
-        self.assertFalse(self.desk.acknowledge(self.transport.sent[-1][3], handed + 20))
+        self.now += ACK_WINDOW + 6
+        self.assertFalse(self.desk.acknowledge(self.transport.sent[-1][3], handed + ACK_WINDOW))
         self.assertEqual(self.cmd.wywo.retrieve(VISITOR, self.now), page)
         self.now += 601
         self.assertEqual(self.say("M")[0], "IN_FLIGHT")
         tag, handed = self.transport.sent[-1][3], self.now
-        self.now += 26
-        self.assertTrue(self.desk.acknowledge(tag, handed + 19))
-        self.assertFalse(self.desk.acknowledge(tag, handed + 19))
+        self.now += ACK_WINDOW + 6
+        self.assertTrue(self.desk.acknowledge(tag, handed + ACK_WINDOW - 1))
+        self.assertFalse(self.desk.acknowledge(tag, handed + ACK_WINDOW - 1))
         self.assertEqual(self.cmd.wywo.retrieve(VISITOR, self.now).held_offset, page.next_offset)
 
     def test_revoke_or_pause_works_with_no_transmit_budget(self):

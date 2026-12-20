@@ -813,7 +813,7 @@ class ReceiveTests(unittest.IsolatedAsyncioTestCase):
                                             "participant_consented": True})
         platform.linktest.native(event)
         row = platform.admin("linktest_status", {})["recent"][0]
-        self.assertIn("I heard the last one, 34, at SNR -3.75 dB: its signal, not yours", row["would_send"])
+        self.assertIn("SNR -3.75 dB is 34's signal, not yours", row["would_send"])
         self.assertEqual(row["rf_transmissions"], 0)
         self.assertIsNone(self.sub.grants.claim(event["request_id"]))
         history = platform.linktest.store.history(key, event["received_at"])
@@ -1031,22 +1031,32 @@ class ReceiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(grants.return_path(request), best)
         self.assertEqual(self.sub.grants.return_path(page), best)
 
-    async def test_ping_fallback_belongs_to_one_received_dm_and_ends_on_a_new_one(self):
+    async def test_flood_fallback_belongs_to_one_received_dm_and_ends_on_a_new_one(self):
         visitors = await self.visitors("open")
         alice, bob = self.person(64, "Same"), self.person(65, "Same")
         first = await self.receive(self.dm_from(alice, "PING"))
         grants = visitors.grants_for(first["public_key"])
         request = first["request_id"]
-        self.assertTrue(grants.is_ping(request))
+        self.assertTrue(grants.recoverable(request))
+        # Any command's reply has it, each under its own sender's key.
         other = await self.receive(self.dm_from(bob, "HELP PING"))
-        self.assertFalse(visitors.grants_for(other["public_key"]).is_ping(other["request_id"]))
-        self.assertTrue(grants.is_ping(request))
-        await self.receive(self.dm_from(alice, "LEAVE"))
-        self.assertFalse(grants.is_ping(request))
+        theirs = visitors.grants_for(other["public_key"])
+        self.assertTrue(theirs.recoverable(other["request_id"]))
+        self.assertFalse(theirs.recoverable(request) or grants.recoverable(other["request_id"]))
+        self.assertTrue(grants.recoverable(request))
+        leave = await self.receive(self.dm_from(alice, "LEAVE"))
+        self.assertFalse(grants.recoverable(request))
+        self.assertTrue(grants.recoverable(leave["request_id"]))
+        self.assertTrue(theirs.recoverable(other["request_id"]))
+        # The approved handset's link tests and plain commands are held in two tables. A new
+        # message ends the older one's recovery in whichever held it.
         owner = await self.receive(self.dm("PING"))
-        self.assertTrue(self.sub.bot_dm_grants.is_ping(owner["request_id"]))
-        await self.receive(self.dm("HELP"))
-        self.assertFalse(self.sub.bot_dm_grants.is_ping(owner["request_id"]))
+        self.assertTrue(self.sub.bot_dm_grants.recoverable(owner["request_id"]))
+        plain = await self.receive(self.dm("HELP"))
+        self.assertFalse(self.sub.bot_dm_grants.recoverable(owner["request_id"]))
+        self.assertTrue(self.sub.grants.recoverable(plain["request_id"]))
+        await self.receive(self.dm("PING"))
+        self.assertIsNone(self.sub.grants.recovery)
 
     async def test_visitor_copy_stays_with_the_original_grant(self):
         await self.visitors("open")
@@ -1323,6 +1333,346 @@ class ReceiveTests(unittest.IsolatedAsyncioTestCase):
         await self.receive(self.dm("LEAVE"))
         self.assertIsNone(await self.receive(post(f"@[Alex] WYWO {next_trial['trial_token']}")))
 
+    # ------------------------------------------------------------------ a handset's own retries
+
+    def retry(self, person, text, attempt, *, flood=None):
+        """The handset's retry of the message dm_from built last: its words and timestamp, another attempt number."""
+        identity, origin = person
+        proxy = origin.contacts.get_proxy_by_key(self.station.get_public_key())
+        packet = PacketBuilder.create_text_message(
+            contact=proxy, local_identity=identity, message=text, timestamp=self.counter, attempt=attempt)[0]
+        if flood is not None:
+            packet.header = (packet.header & ~3) | 1
+            packet.set_path(flood)
+        return packet
+
+    async def test_a_visitors_retry_is_the_same_request_and_withdraws_nothing(self):
+        ingress = await self.visitors("open")
+        person = self.person(64)
+        first = self.dm_from(person, "help")
+        event = await self.receive(first)
+        self.assertEqual(event["request_id"], first.calculate_packet_hash().hex())
+        grants = ingress.grants_for(event["public_key"])
+        recovery = grants.recovery
+        for attempt in (1, 2, 5):
+            again = self.retry(person, "help", attempt)
+            self.assertNotEqual(again.calculate_packet_hash(), first.calculate_packet_hash())
+            self.assertIsNone(await self.receive(again))                     # nothing for the worker
+            self.assertIs(grants.recovery, recovery)                         # the reply keeps its recovery
+            self.assertIsNone(grants.available(again.calculate_packet_hash().hex()))   # no second opportunity
+            self.assertTrue(ingress.accepted(again.calculate_packet_hash().hex()))     # its copies are set aside
+        self.assertIsNotNone(grants.available(event["request_id"]))
+        self.assertEqual(ingress.take(), {"seen": 4, "passed": 1, "limited": 0, "repeats": 3})
+        self.assertEqual(len(ingress.people[event["public_key"]]["times"]), 1)   # one message against the limit
+        # Other words, or the same words with another timestamp, are another message.
+        other = await self.receive(self.dm_from(person, "help"))
+        self.assertEqual(other["request_id"], grants.recovery.source)
+        self.assertIsNot(grants.recovery, recovery)
+
+    async def test_a_late_retry_is_a_request_again_only_once_the_reply_has_run_its_course(self):
+        from repeater.web import pilot_requests, visitor_events
+        ingress = await self.visitors("open")
+        person = self.person(64)
+        clock = self.enterContext(patch.object(visitor_events, "time", wraps=time))
+        clock.monotonic.return_value = 1000
+        first = await self.receive(self.dm_from(person, "help"))
+        grants = ingress.grants_for(first["public_key"])
+        late = 1000 + pilot_requests.MESSAGE_SECONDS + 1
+        # Within the time a retry ladder takes: the same request, whatever became of the reply.
+        clock.monotonic.return_value = late - 2
+        self.assertIsNone(await self.receive(self.retry(person, "help", 1)))
+        # Later, with the reply still to be sent (a busy radio, a full minute): the same request.
+        clock.monotonic.return_value = late
+        self.assertTrue(grants.unsettled(first["request_id"]))
+        self.assertIsNone(await self.receive(self.retry(person, "help", 2)))
+        # Later, with the reply sent and its one flood still to come: the same request.
+        self.assertIsNotNone(grants.claim(first["request_id"]))
+        grants.recovery.ack = 7
+        grants.offer_flood_fallback(first["request_id"], timeout_ms=1000)
+        self.assertTrue(grants.unsettled(first["request_id"]))
+        recovery = grants.recovery
+        self.assertIsNone(await self.receive(self.retry(person, "help", 3)))
+        self.assertIs(grants.recovery, recovery)
+        # Later, with the reply and its flood both sent: whoever still sends it is answered again.
+        grants.recovery.ready = 0                        # the receipt's time is up
+        self.assertIsNotNone(grants.claim(grants.recovery.fallback))
+        self.assertFalse(grants.unsettled(first["request_id"]))
+        again = self.retry(person, "help", 5)
+        event = await self.receive(again)
+        self.assertEqual(event["request_id"], again.calculate_packet_hash().hex())
+        # And that attempt is now the one its own retries belong to.
+        self.assertIsNone(await self.receive(self.retry(person, "help", 6)))
+        self.assertEqual(ingress.take(), {"seen": 6, "passed": 2, "limited": 0, "repeats": 4})
+
+    async def test_nothing_of_a_message_is_remembered_past_its_opportunity(self):
+        from repeater.web import pilot_requests, visitor_events
+        await self.visitors("open")
+        person = self.person(64)
+        clock = self.enterContext(patch.object(visitor_events, "time", wraps=time))
+        clock.monotonic.return_value = 1000
+        first = await self.receive(self.dm_from(person, "help"))
+        clock.monotonic.return_value = 1000 + pilot_requests.GRANT_SECONDS + 1
+        late = self.retry(person, "help", 1)
+        event = await self.receive(late)                 # the reply was never quoted, and still
+        self.assertEqual(event["request_id"], late.calculate_packet_hash().hex())
+        self.assertNotEqual(event["request_id"], first["request_id"])
+
+    async def test_a_message_that_was_given_nothing_is_not_remembered(self):
+        from repeater.web import visitor_events
+        ingress = await self.visitors("open")
+        person = self.person(64)
+        self.enterContext(patch.object(visitor_events, "PER_KEY", 0))
+        self.assertIsNone(await self.receive(self.dm_from(person, "help")))      # over this side's limit
+        self.enterContext(patch.object(visitor_events, "PER_KEY", 24))
+        again = self.retry(person, "help", 1)
+        event = await self.receive(again)                                        # its retry is the first request
+        self.assertEqual(event["request_id"], again.calculate_packet_hash().hex())
+        self.assertNotIn("repeats", ingress.take())
+
+    async def test_the_approved_handsets_retry_is_the_same_request(self):
+        first = self.dm("help")
+        event = await self.receive(first)
+        self.assertEqual(event["request_id"], first.calculate_packet_hash().hex())
+        recovery = self.sub.grants.recovery
+        proxy = self.origin.contacts.get_proxy_by_key(self.station.get_public_key())
+        again = PacketBuilder.create_text_message(
+            contact=proxy, local_identity=self.peer, message="help", timestamp=self.counter, attempt=1)[0]
+        self.assertIsNone(await self.receive(again))
+        self.assertIs(self.sub.grants.recovery, recovery)
+        self.assertIsNone(self.sub.grants.available(again.calculate_packet_hash().hex()))
+        self.assertIsNotNone(await self.receive(self.dm("help")))                # a new message is a new request
+
+    async def test_a_flooded_retry_restarts_the_wait_and_gives_the_reply_its_own_way_back(self):
+        from repeater.web import pilot_events, pilot_requests, visitor_events
+        ingress = await self.visitors("open")
+        person = self.person(64)
+        clock = self.enterContext(patch.object(visitor_events, "time", wraps=time))
+        for module in (pilot_requests, pilot_events):
+            self.enterContext(patch.object(module, "time", clock))
+        clock.monotonic.return_value = 1000
+        event = await self.receive(self.dm_from(person, "help", flood=b"\x11\x22"))
+        source = event["request_id"]
+        grants = ingress.grants_for(event["public_key"])
+        route = grants.entries[source].route
+        self.assertEqual(grants.return_path(source), (b"\x22", b"\x11"))
+        clock.monotonic.return_value = 1000 + pilot_requests.SETTLE_MAX
+        self.assertEqual(grants.settle_wait(source), 0)
+        # Twelve seconds on the handset sends it again, and this time it comes through other relays.
+        clock.monotonic.return_value = 1012
+        again = self.retry(person, "help", 1, flood=b"\x33\x44")
+        self.assertIsNone(await self.receive(again))
+        self.assertIs(grants.entries[source].route, route)                      # the same request
+        self.assertEqual(grants.return_path(source), (b"\x44", b"\x33"))        # the newer way back
+        self.assertEqual(grants.settle_wait(source), pilot_requests.SETTLE_MIN) # its repeaters are busy now
+        # Later copies of the retry refine the path. Late copies of the first attempt no longer do.
+        better = dict(route="relayed", hops=2, path_hashes=["55", "66"], snr_db=30.0, rssi_dbm=-40)
+        grants.observe_copy(source, better)
+        self.assertEqual(grants.return_path(source), (b"\x44", b"\x33"))
+        grants.observe_copy(again.calculate_packet_hash().hex(), better)
+        self.assertEqual(grants.return_path(source), (b"\x66", b"\x55"))
+        clock.monotonic.return_value = 1012 + pilot_requests.SETTLE_MAX
+        self.assertEqual(grants.settle_wait(source), 0)
+
+    async def test_a_flooded_retry_holds_back_the_flood_that_follows_a_directed_reply(self):
+        from repeater.web import pilot_events, pilot_requests, visitor_events
+        ingress = await self.visitors("open")
+        person = self.person(64)
+        clock = self.enterContext(patch.object(visitor_events, "time", wraps=time))
+        for module in (pilot_requests, pilot_events):
+            self.enterContext(patch.object(module, "time", clock))
+        clock.monotonic.return_value = 1000
+        event = await self.receive(self.dm_from(person, "help", flood=b"\x11\x22"))
+        source = event["request_id"]
+        grants = ingress.grants_for(event["public_key"])
+        clock.monotonic.return_value = 1005
+        self.assertIsNotNone(grants.claim(source))                              # the directed reply is quoted
+        grants.recovery.ack = 7                                                 # and handed to the radio
+        grants.offer_flood_fallback(source, timeout_ms=1000)
+        self.assertEqual(grants.recovery.ready, 1005 + pilot_requests.ACK_FLOOR)
+        # A directed retry changes nothing.
+        clock.monotonic.return_value = 1008
+        self.assertIsNone(await self.receive(self.retry(person, "help", 1)))
+        self.assertEqual((grants.recovery.ready, grants.recovery.hold), (1015, None))
+        # A flooded retry just before the flood is due: the flood waits for its repeaters.
+        clock.monotonic.return_value = 1013
+        self.assertIsNone(await self.receive(self.retry(person, "help", 2, flood=b"\x33\x44")))
+        self.assertEqual((grants.recovery.ready, grants.recovery.hold), (1013 + pilot_requests.SETTLE_MIN, 1013))
+        clock.monotonic.return_value = 1016.5
+        grants.heard_exchange()
+        self.assertEqual(grants.recovery.ready, 1016.5 + pilot_requests.SETTLE_QUIET)
+        # Never longer than SETTLE_MAX after that attempt.
+        clock.monotonic.return_value = 1022.9
+        grants.heard_exchange()
+        self.assertEqual(grants.recovery.ready, 1013 + pilot_requests.SETTLE_MAX)
+        self.assertIsNone(grants.available(grants.recovery.fallback))
+        clock.monotonic.return_value = 1023
+        self.assertIsNotNone(grants.available(grants.recovery.fallback))
+
+
+    async def test_flooded_retries_hold_a_reply_back_only_within_a_retry_ladder_of_the_first(self):
+        from repeater.web import pilot_events, pilot_requests, visitor_events
+        ingress = await self.visitors("open")
+        person = self.person(64)
+        clock = self.enterContext(patch.object(visitor_events, "time", wraps=time))
+        for module in (pilot_requests, pilot_events):
+            self.enterContext(patch.object(module, "time", clock))
+        clock.monotonic.return_value = 1000
+        event = await self.receive(self.dm_from(person, "help", flood=b"\x11\x22"))
+        source = event["request_id"]
+        grants = ingress.grants_for(event["public_key"])
+        # A radio that keeps flooding the same words restarts the wait only within RETRY_SPAN
+        # of its first attempt. Past that, the reply waits for the attempt's copies to end.
+        late = 1000 + pilot_requests.RETRY_SPAN + 5
+        clock.monotonic.return_value = late
+        self.assertIsNone(await self.receive(self.retry(person, "help", 1, flood=b"\x33\x44")))
+        self.assertEqual(grants.entries[source].route.settle, 1000 + pilot_requests.RETRY_SPAN)
+        self.assertEqual(grants.settle_wait(source), pilot_requests.SETTLE_QUIET)
+        # With the reply handed over, a later flooded attempt cannot hold the flood that
+        # follows it past its time either.
+        self.assertIsNotNone(grants.claim(source))
+        grants.recovery.ack = 7
+        grants.offer_flood_fallback(source, timeout_ms=1000)
+        due = grants.recovery.ready
+        clock.monotonic.return_value = late + 2
+        self.assertIsNone(await self.receive(self.retry(person, "help", 2, flood=b"\x55\x66")))
+        self.assertEqual((grants.recovery.hold, grants.recovery.ready), (1000 + pilot_requests.RETRY_SPAN, due))
+        grants.heard_exchange()
+        self.assertEqual(grants.recovery.ready, due)
+
+    async def test_a_flooded_retry_is_the_way_back_kept_for_a_visitors_next_directed_dms(self):
+        ingress = await self.visitors("open")
+        person = self.person(64)
+        key = person[0].get_public_key().hex()
+        # The first attempt came directed: no relay path is kept for this radio.
+        event = await self.receive(self.dm_from(person, "help"))
+        grants = ingress.grants_for(event["public_key"])
+        self.assertEqual(ingress.recent_path(key), ())
+        # Its flooded retry is the newest evidence of the way back, as a new flood would be.
+        self.assertIsNone(await self.receive(self.retry(person, "help", 1, flood=b"\x33\x44")))
+        self.assertEqual(ingress.recent_path(key), (b"\x44", b"\x33"))
+        # With the reply handed over, a later flooded attempt still replaces it,
+        self.assertIsNotNone(grants.claim(event["request_id"]))
+        self.assertIsNone(await self.receive(self.retry(person, "help", 2, flood=b"\x55\x66")))
+        self.assertEqual(ingress.recent_path(key), (b"\x66", b"\x55"))
+        # and one heard with no repeater between leaves none.
+        self.assertIsNone(await self.receive(self.retry(person, "help", 3, flood=b"")))
+        self.assertEqual(ingress.recent_path(key), ())
+        self.assertEqual(ingress.take()["repeats"], 3)
+
+    async def test_a_flooded_retry_is_the_way_back_kept_for_the_handsets_next_directed_dms(self):
+        self.assertIsNotNone(await self.receive(self.dm("help")))
+        self.assertIsNone(self.sub.last_relayed_dm)
+        proxy = self.origin.contacts.get_proxy_by_key(self.station.get_public_key())
+
+        def attempt(number, flood):
+            packet = PacketBuilder.create_text_message(
+                contact=proxy, local_identity=self.peer, message="help", timestamp=self.counter, attempt=number)[0]
+            packet.header = (packet.header & ~3) | 1
+            packet.set_path(flood)
+            return packet
+
+        self.assertIsNone(await self.receive(attempt(1, b"\x33\x44")))
+        self.assertEqual(self.sub.last_relayed_dm[1].path, (b"\x44", b"\x33"))
+        # The next message comes directed: its receipt and its reply may go back that way.
+        later = await self.receive(self.dm("help"))
+        self.assertEqual(self.sub.grants.return_path(later["request_id"]), (b"\x44", b"\x33"))
+        # A flooded retry of it heard with no repeater between leaves no relay path.
+        self.assertIsNone(await self.receive(attempt(1, b"")))
+        self.assertIsNone(self.sub.last_relayed_dm)
+
+    async def test_a_handsets_message_given_no_opportunity_is_not_remembered(self):
+        await self.subscribe(self.policy | {"linktest_live": "dm", "name": "Sample Station"}, live="dm")
+        for _ in range(4):
+            self.sub.queue.put_nowait({"type": "filler"})
+        first = self.dm("PING")
+        await self.arrive(first)
+        # Dropped: the worker has four events to read. No opportunity was opened for it.
+        self.assertEqual(self.sub.queue.qsize(), 4)
+        self.assertNotIn(first.calculate_packet_hash().hex(), self.sub.bot_dm_grants.entries)
+        while not self.sub.queue.empty():
+            self.sub.queue.get_nowait()
+        # Its retry is the first request for that message.
+        proxy = self.origin.contacts.get_proxy_by_key(self.station.get_public_key())
+        again = PacketBuilder.create_text_message(
+            contact=proxy, local_identity=self.peer, message="PING", timestamp=self.counter, attempt=1)[0]
+        event = await self.receive(again)
+        self.assertEqual(event["request_id"], again.calculate_packet_hash().hex())
+
+    async def test_a_multi_given_no_opportunity_when_its_copies_are_in_is_not_remembered(self):
+        await self.subscribe(self.policy | {"linktest_live": "dm", "name": "Sample Station"}, live="dm")
+        proxy = self.origin.contacts.get_proxy_by_key(self.station.get_public_key())
+
+        def attempt(number):
+            return PacketBuilder.create_text_message(
+                contact=proxy, local_identity=self.peer, message="multi", timestamp=self.counter, attempt=number)[0]
+
+        first = self.dm("multi")
+        source = first.calculate_packet_hash().hex()
+        await self.arrive(first)
+        self.assertIn(source, self.sub.bot.pending)
+        # While its copies come in, a retry is the same request.
+        self.assertIsNone(await self.receive(attempt(1)))
+        self.assertEqual(list(self.sub.bot.pending), [source])
+        # Its six seconds end while the worker has four events to read: no opportunity.
+        for _ in range(4):
+            self.sub.queue.put_nowait({"type": "filler"})
+        self.sub.bot.pending[source][1].cancel()
+        self.sub.bot.finish(source)
+        self.assertNotIn(source, self.sub.bot_dm_grants.entries)
+        while not self.sub.queue.empty():
+            self.sub.queue.get_nowait()
+        # Its next retry is the first request for that message.
+        again = attempt(2)
+        await self.arrive(again)
+        self.assertIn(again.calculate_packet_hash().hex(), self.sub.bot.pending)
+        # One that was given its opportunity stays the request its retries belong to.
+        self.sub.bot.pending[again.calculate_packet_hash().hex()][1].cancel()
+        self.sub.bot.finish(again.calculate_packet_hash().hex())
+        self.assertEqual(self.sub.queue.get_nowait()["request_id"], again.calculate_packet_hash().hex())
+        self.assertIsNone(await self.receive(attempt(3)))
+        self.assertEqual(list(self.sub.bot.pending), [])
+
+    async def test_a_receipt_for_the_handsets_last_directed_reply_clears_a_miss_in_either_table(self):
+        event = await self.receive(self.dm("help"))
+        grants = self.sub.grants
+        self.assertIsNotNone(grants.claim(event["request_id"]))
+        grants.recovery.ack, grants.recovery.handed = 6, time.monotonic()
+        self.sub.bot_dm_grants.missed = (time.monotonic() - 5, 5)
+        self.sub.on_ack(6)
+        self.assertEqual((grants.missed, self.sub.bot_dm_grants.missed, grants.recovery), (None, None, None))
+
+    async def test_a_flooded_retry_of_leave_keeps_no_way_back(self):
+        # LEAVE clears the relay path kept for a radio (PRIVACY.md). Its retry is the same
+        # LEAVE, and brings none back for the next directed DM's receipt or reply.
+        ingress = await self.visitors("open")
+        for person in ((self.peer, self.origin), self.person(64)):
+            key = person[0].get_public_key().hex()
+            approved = key == self.sub.peer
+
+            def kept():
+                if approved:
+                    return self.sub.last_relayed_dm and self.sub.last_relayed_dm[1].path
+                return ingress.recent_path(key)
+
+            with self.subTest(approved=approved):
+                self.assertEqual((await self.receive(self.dm_from(person, "LEAVE", flood=b"\x11\x22")))["text"],
+                                 "LEAVE")
+                self.assertFalse(kept())
+                self.assertIsNone(await self.receive(self.retry(person, "LEAVE", 1, flood=b"\x33\x44")))
+                self.assertFalse(kept())
+                (ack,) = await self.planned_acks(self.dm_from(person, "HELP"))
+                self.assertEqual(ack[0].get_path_hashes(), [])
+                self.assertEqual(self.sub.queue.get_nowait()["text"], "HELP")
+
+    async def test_a_flooded_retry_of_repath_keeps_its_way_back_as_long_as_a_repath(self):
+        from repeater.web.pilot_requests import REPATH_SECONDS
+        await self.subscribe(self.policy | {"linktest_live": "dm", "name": "Sample Station"}, live="dm")
+        phone = (self.peer, self.origin)
+        await self.receive(self.dm_from(phone, "REPATH", flood=b"\x11\x22"))
+        self.assertEqual(self.sub.last_relayed_dm[2], REPATH_SECONDS)
+        self.assertIsNone(await self.receive(self.retry(phone, "REPATH", 1, flood=b"\x33\x44")))
+        self.assertEqual((self.sub.last_relayed_dm[1].path, self.sub.last_relayed_dm[2]),
+                         ((b"\x44", b"\x33"), REPATH_SECONDS))
 
 if __name__ == "__main__":
     unittest.main()

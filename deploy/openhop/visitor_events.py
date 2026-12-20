@@ -35,11 +35,11 @@ import time
 
 if __package__ == "repeater.web":
     from .bot_events import command as plain_command
-    from .pilot_requests import VISITOR_FOLLOW_UPS, RequestGrants
+    from .pilot_requests import VISITOR_FOLLOW_UPS, Messages, RequestGrants, ReturnPath, message_id, saved_route
     from .wywo_channels import channel_command, valid_alias
 else:
     from deploy.openhop.bot_events import command as plain_command
-    from deploy.live.pilot_requests import VISITOR_FOLLOW_UPS, RequestGrants
+    from deploy.live.pilot_requests import VISITOR_FOLLOW_UPS, Messages, RequestGrants, ReturnPath, message_id, saved_route
     from mesh_edge.wywo_channels import channel_command, valid_alias
 
 
@@ -99,6 +99,9 @@ class VisitorIngress:
         self.follow_ups = []
         self.lock = threading.Lock()
         self.tally = {"seen": 0, "passed": 0, "limited": 0}
+        # Later attempts of a message that already has its reply opportunity. Told to the
+        # worker with the other numbers, and only when there were any.
+        self.repeats = 0
 
     @property
     def replies(self):
@@ -153,9 +156,11 @@ class VisitorIngress:
     def take(self):
         """The counts since the last call, for the worker. None when there is nothing to tell."""
         with self.lock:
-            if not any(self.tally.values()):
+            if not any(self.tally.values()) and not self.repeats:
                 return None
             taken, self.tally = self.tally, dict.fromkeys(self.tally, 0)
+            if self.repeats:
+                taken["repeats"], self.repeats = self.repeats, 0
         return taken
 
     def accepted(self, digest):
@@ -174,16 +179,24 @@ class VisitorIngress:
         person = self.people.get(key)
         return person["grants"] if person else None
 
-    def acknowledge_ping(self, tag):
+    def acknowledge_recovery(self, tag):
         for person in self.people.values():
-            person["grants"].acknowledge_ping(tag)
+            person["grants"].acknowledge_recovery(tag)
+
+    def heard_exchange(self, prefix):
+        """A flooded copy of a DM exchange with a key that begins with this byte was heard."""
+        for key, person in self.people.items():
+            if key[:2] == prefix:
+                person["grants"].heard_exchange()
 
     def recent_path(self, key):
-        """Read only the matching visitor's original grant. Never refresh it."""
+        """The way back of the matching visitor's latest flooded DM, until it expires. Reading
+        it never refreshes it."""
         person = self.people.get(key) if self.listed(key) else None
         recent = person and person.get("last_flood")
-        if recent and 0 <= time.monotonic() - recent[0] < 60:
-            return person["grants"].return_path(recent[1])
+        now = time.monotonic()
+        if recent and 0 <= now - recent[0] < 60 and now < recent[1].expires:
+            return recent[1].path
         return ()
 
     def expire_paths(self, now):
@@ -229,12 +242,38 @@ class VisitorIngress:
             return
         text = event.text
         person = self.people.get(sender)
-        if person:
-            person["grants"].drop_ping()
         observation = None
         if capture and capture[0] is sub and capture[1] == digest and isinstance(capture[2], dict):
             observation = dict(capture[2])
         physical = observation is not None and len(capture) == 5
+        ident = message_id(sender, getattr(event, "timestamp", None), text)
+        first = person["messages"].repeat_of(ident, now, person["grants"]) if person else None
+        if first is not None:
+            # The same message again. The person's radio got no receipt for an earlier attempt
+            # and sent it with the next attempt number, which makes it another packet. The
+            # companion has acknowledged this attempt too. It is still the one request: nothing
+            # is opened for it, and the reply and the reply's recovery stay as they are.
+            self.recent[digest] = (now + 60, person["grants"])
+            if physical and not capture[3]:
+                grants = person["grants"]
+                grants.repeated(first, digest, observation, observed_at=capture[4])
+                # A flooded attempt supersedes an older path, as a new flood does (below), and
+                # its own way back is the one kept for the person's next directed DMs. Not a
+                # retry of LEAVE, which cleared it.
+                entry = grants.entries.get(first)
+                if entry is not None and getattr(entry.route, "packet", None) == digest:
+                    route = entry.route  # repeated() moved the first attempt's way back to this one.
+                else:
+                    route = ReturnPath(observation, capture[4], capture[4] + 60)
+                if route.path and not (entry is not None and getattr(entry.route, "leaving", False)):
+                    person["last_flood"] = (capture[4], route)
+                else:
+                    person.pop("last_flood", None)
+            with self.lock:
+                self.repeats += 1
+            return
+        if person:
+            person["grants"].drop_recovery()
         # Even an unanswered flood supersedes an older path. Directed packets
         # carry no relay history and cannot refresh the original timestamp.
         if person and physical and not capture[3]:
@@ -268,7 +307,8 @@ class VisitorIngress:
             self._count("limited")
             return
         if person is None:
-            person = self.people[sender] = {"times": [], "grants": RequestGrants(), "follow": None}
+            person = self.people[sender] = {"times": [], "grants": RequestGrants(), "follow": None,
+                                            "messages": Messages()}
         person["times"] = times + [now]
         self.passed.append(now)
         live = self.replies and self.listed(sender)
@@ -280,7 +320,8 @@ class VisitorIngress:
             grants.drop_follow_ups()
             if not grants.offer(digest, observation, recent_path=recent_path, path_until=path_until,
                                 leaving=command == "LEAVE", observed_at=capture[4] if physical else None,
-                                ping=physical and fields.get("text") == "LLM PING"):
+                                ping=physical and fields.get("text") == "LLM PING",
+                                saved=saved_route(sub.bridge, key)):
                 return
             # Warn on the last admitted request only. Both rolling windows
             # must have room before this radio's next request can pass.
@@ -290,7 +331,7 @@ class VisitorIngress:
                 dm["request_retry_after"] = min(WINDOW, max(1, math.ceil(WINDOW - (now - max(full)))))
             self.recent[digest] = (now + 60, grants)
             if physical and not capture[3] and command != "LEAVE" and grants.return_path(digest):
-                person["last_flood"] = (capture[4], digest)
+                person["last_flood"] = (capture[4], grants.entries[digest].route)
             if sub.visitor_wywo:
                 # Use only the contact found by the authenticated full key. Never
                 # take the name from the DM text, its prefix, or an unverified label.
@@ -320,6 +361,9 @@ class VisitorIngress:
             self._count("limited")
             return
         self._count("passed")
+        if live:
+            # Remembered only once it has its opportunity and is on its way to the worker.
+            person["messages"].remember(ident, digest, now)
 
     def close(self):
         self.people.clear()

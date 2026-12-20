@@ -406,6 +406,18 @@ class CommunityWYWO:
         if row and _eligible(config, row[0]):
             return owner, alias, row[0]
 
+    def partner(self):
+        """The one radio the approved handset paired with WYWO PAIR, or None.
+
+        Unlike paired(), this does not depend on whether that radio's mentions are paused:
+        it says whose radio it is, for the reply limits.
+        """
+        config = self.config
+        if len(config.users) != 1:
+            return None
+        row = self.db.execute("SELECT partner FROM wywo_pairs WHERE owner=?", (next(iter(config.users)),)).fetchone()
+        return row[0] if row and _eligible(config, row[0]) else None
+
     def collect_paired(self, event, now, pair):
         owner, alias, partner = pair
         if (event.get("type") != "channel" or event.get("shadow")

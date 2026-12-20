@@ -45,7 +45,7 @@ class ServiceTests(unittest.TestCase):
         self.live = LiveLinkTest(self.shadow, config(), {}, None, Headroom)
 
     def test_incoming_commands_and_scope(self):
-        for text, expected in (("LLM ALIVE","Online."), ("LLM PING","I heard the last one, 5b, at SNR -3.25 dB: its signal, not yours"),
+        for text, expected in (("LLM ALIVE","Online."), ("LLM PING","SNR -3.25 dB is 5b's signal, not yours"),
                                ("LLM PATH","2a")):
             line = self.live.answer(request(text))
             self.assertTrue(line.startswith("@[Radio] "))
@@ -56,9 +56,39 @@ class ServiceTests(unittest.TestCase):
         self.assertFalse(self.shadow.store.history(PEER, self.now))
         self.assertIsNone(self.live.answer(request("LLM PATH", "dm") | {"public_key":STATION}))
 
+    def test_a_reading_for_the_approved_handset_is_as_long_as_delivery_to_it_allows(self):
+        """LINKTEST.md: short until a reply is confirmed, shortest for ten minutes after one is not."""
+        def ping():
+            return self.live.answer(request("LLM PING", "dm")).removesuffix(prompt.DM_HINT)
+
+        def replied(state, ago, key=PEER):
+            self.sent = getattr(self, "sent", 0) + 1
+            with self.db:
+                self.db.execute("INSERT INTO delivery_transactions VALUES(?,?,?,?,?,NULL,NULL,300)",
+                                (f"t{self.sent}", f"r{self.sent}", key, self.now - ago, state))
+
+        middle = "Pong via 2 repeaters (2a>5b). SNR -3.25 dB is 5b's signal, not yours."
+        short = "Pong via 2a>5b. Last hop SNR -3.25 dB."
+        self.assertLessEqual(len(middle.encode()), 75)
+        self.assertEqual(ping(), middle)
+        # Someone else's replies, and a reply still waiting for its receipt, say nothing about this handset.
+        replied("UNKNOWN_DELIVERY", 30, STATION)
+        replied("IN_FLIGHT", 5)
+        self.assertEqual(ping(), middle)
+        # A confirmed reply makes room for the note that the short reading had none for.
+        replied("ACKNOWLEDGED", 120)
+        with patch("mesh_edge.linktest_model.safe_options", return_value=("Only the last hop was measured.",)):
+            self.assertEqual(ping(), middle + " | Only the last hop was measured.")
+        # An unconfirmed one outweighs it for ten minutes.
+        replied("UNKNOWN_DELIVERY", 599)
+        self.assertEqual(ping(), short)
+        self.now += 2
+        with patch("mesh_edge.linktest_model.safe_options", return_value=("Only the last hop was measured.",)):
+            self.assertEqual(ping(), middle + " | Only the last hop was measured.")
+
     def test_dm_history_and_multi(self):
         self.shadow.store.opt_in(PEER,self.now)
-        self.assertIn("I heard the last one, 5b, at SNR", self.live.answer(request("LLM PING", "dm")))
+        self.assertIn("SNR -3.25 dB is 5b's signal, not yours", self.live.answer(request("LLM PING", "dm")))
         self.assertEqual(self.shadow.store.history(PEER, self.now)[0]["path_hashes"],["2a","5b"])
         event=request("LLM MULTI")
         event.update(multi_complete=True, routes=[{"route":"direct","hops":0},
@@ -85,7 +115,7 @@ class ServiceTests(unittest.TestCase):
 
         # The table knows these. They are answered at once and the model is not asked.
         self.assertTrue(ask("can you hear me?").startswith(
-            "Signal: via 2 repeaters (2a>5b). I heard the last one, 5b, at SNR -3.25 dB: its signal, not yours."))
+            "Signal: via 2 repeaters (2a>5b). SNR -3.25 dB is 5b's signal, not yours."))
         self.assertTrue(ask("how busy is the mesh?").startswith(mesh))
         self.assertEqual(seen, [(PEER, "relayed")])
         self.assertEqual(ask("has my link been worse lately"), prompt.UNSURE)  # that service had nothing to say

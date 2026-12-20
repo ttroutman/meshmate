@@ -3,6 +3,7 @@
 import asyncio
 import hmac
 import time
+from contextlib import contextmanager
 from functools import partial
 from importlib.util import find_spec
 from types import SimpleNamespace
@@ -21,9 +22,17 @@ from openhop_core.protocol.constants import (
 )
 
 from repeater.companion.bridge import RepeaterCompanionBridge
-from repeater.directed_reply import DirectedReplies
+from repeater.directed_reply import BUSY, FOLLOW_UP_SHARE, VISITOR_REPLY_SHARE, DirectedReplies
 from repeater.web import pilot_events
-from repeater.web.pilot_requests import REPATH_REPLY, RequestGrants, ping_fallback_id
+from repeater.web.pilot_requests import (
+    ACK_FLOOR, ESCALATE_SECONDS, FLOOD_WINDOW, FLOODS_ALL, FLOODS_PER_PEER, GRANT_SECONDS, REPATH_REPLY, ROUTE_GRACE,
+    RequestGrants, SETTLE_MAX, SETTLE_MIN, SETTLE_QUIET, flood_fallback_id,
+)
+
+
+def settled(grants, request_id, observation=None, *, clock=time, **fields):
+    """Offer the reply to a flooded DM whose repeaters have finished with it (pilot_requests.SETTLE_MAX)."""
+    return grants.offer(request_id, observation, observed_at=clock.monotonic() - SETTLE_MAX, **fields)
 from repeater.engine import RepeaterHandler
 from repeater.identity_manager import IdentityManager
 from repeater.packet_router import PacketRouter
@@ -211,77 +220,583 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(grants.offer("a6"*32, repath=True))
         self.assertEqual(len(self.radio.wires), 1)
 
-    def ping_request(self, observation=None):
+    def ping_request(self, observation=None, *, waited=True, saved=None):
         request_id, grants = "e1" * 32, RequestGrants()
-        self.assertTrue(grants.offer(request_id, observation, ping=True))
+        if waited:
+            self.assertTrue(settled(grants, request_id, observation, saved=saved))
+        else:
+            self.assertTrue(grants.offer(request_id, observation, saved=saved))
         self.enterContext(patch("repeater.web.pilot_events.request_grants", return_value=grants))
         self.engine.tx_delay_factor = 0
         direct = dict(request_bound=True, linktest=True, request_id=request_id, text="Pong, relayed.")
-        fallback = dict(direct, request_id=ping_fallback_id(request_id), text="Pong.", timestamp=1900000030)
+        # The flood carries the reply's own words and timestamp under the derived request id.
+        fallback = dict(direct, request_id=flood_fallback_id(request_id))
         return grants, direct, fallback
 
-    async def test_ping_fallback_requires_real_unknown_route_and_yields_to_new_path(self):
+    def use_up_floods(self, *keys, age=0):
+        """Each key (the approved handset's when none is named) has drawn its floods for these ten minutes.
+
+        A DM that arrived by flood is answered by flood only while the limits have room. With
+        them used up, the station answers with a directed packet, along the saved route or
+        the DM's reversed relay path, which is what the tests that call this are about.
+        """
+        # By the station's own clock, which some tests move.
+        from repeater import directed_reply
+        at = directed_reply.time.monotonic() - age
+        self.worker.floods += [(at, key) for key in keys or (self.peer,) for _ in range(FLOODS_PER_PEER)]
+        for key in keys or (self.peer,):
+            self.assertFalse(self.worker.flood_room(key))
+
+    @contextmanager
+    def at(self, moment):
+        """The station's clocks stand at one moment, as after waiting for it."""
+        with patch("repeater.web.pilot_requests.time") as clock, patch("repeater.directed_reply.time", clock):
+            clock.monotonic.return_value = moment
+            clock.time.side_effect = time.time
+            yield
+
+    async def test_flood_fallback_requires_real_unknown_route_and_route_grace_and_yields_to_new_path(self):
         grants, direct, fallback = self.ping_request()
         self.set_route(255, b"")
         self.assertNotIn("quote_token", await self.request("quote", **fallback))
         self.assertEqual((await self.request("quote", **direct))["reason"], "unknown route")
-        self.assertEqual(grants.available(direct["request_id"]), grants.available(fallback["request_id"]))
-        self.assertNotIn("quote_token", await self.request("quote", **dict(fallback, text="Inbox")))
-        self.set_route(1, b"A")
-        self.assertEqual((await self.request("quote", **fallback))["reason"], "direct route available")
-        quote = await self.request("quote", **direct)
-        self.assertFalse(quote["is_flood"])
-        self.assertNotIn("quote_token", await self.request("quote", **fallback))
+        # The PATH exchange has its time first, counted from the message's arrival.
+        self.assertEqual((await self.request("quote", **fallback))["reason"], "receipt pending")
+        self.assertIsNone(grants.available(fallback["request_id"]))
+        arrived = grants.entries[direct["request_id"]].deadline - GRANT_SECONDS
+        self.assertEqual(grants.recovery.ready, arrived + ROUTE_GRACE)
+        with self.at(grants.recovery.ready - 0.01):
+            self.assertEqual((await self.request("quote", **fallback))["reason"], "receipt pending")
+        with self.at(grants.recovery.ready):
+            self.assertEqual(grants.available(direct["request_id"]), grants.available(fallback["request_id"]))
+            self.set_route(1, b"A")
+            self.assertEqual((await self.request("quote", **fallback))["reason"], "direct route available")
+            quote = await self.request("quote", **direct)
+            self.assertFalse(quote["is_flood"])
+            self.assertNotIn("quote_token", await self.request("quote", **fallback))
         self.assertFalse(self.radio.wires)
 
-    async def test_visitor_ping_fallback_spends_one_opportunity_and_shares_operator_cooldown(self):
+    async def test_visitor_flood_fallback_spends_one_opportunity_and_counts_in_both_rolling_limits(self):
         (a, b), table, _ = self.visitors(64, 128)
         grants, direct, fallback = self.ping_request()
         self.set_route(-1, b"")
         self.assertEqual((await self.request("quote", **direct))["reason"], "unknown route")
         rid = "cb" * 32
-        self.assertTrue(table[a.hex()].offer(rid, ping=True))
+        self.assertTrue(table[a.hex()].offer(rid))
         self.bridge.contacts.update(Contact(public_key=a, out_path_len=-1))
-        args = dict(request_id=ping_fallback_id(rid), text="Pong.")
+        args = dict(request_id=flood_fallback_id(rid))
         self.assertEqual((await self.visitor_request("quote", a, request_id=rid))["reason"], "unknown route")
-        self.assertNotIn("quote_token", await self.visitor_request("quote", b, **args))
-        q = await self.visitor_request("quote", a, **args)
-        self.assertTrue(q["is_flood"] and q["ping_fallback"])
-        self.assertNotIn("repath", q)
-        self.assertIsNone(table[a.hex()].available(rid))
-        result = await self.visitor_request("send", a, **args, quote_token=q["quote_token"])
-        self.assertTrue(result["sent"] and result["ping_fallback"], result)
-        self.assertNotIn("quote_token", await self.visitor_request("quote", a, **args))
-        self.assertEqual((await self.request("quote", **fallback))["reason"], "PING fallback unavailable")
-        self.assertGreater(self.worker.ping_flood_until - time.monotonic(), 590)
+        self.assertEqual((await self.visitor_request("quote", a, **args))["reason"], "receipt pending")
+        moment = max(grants.recovery.ready, table[a.hex()].recovery.ready)
+        with self.at(moment):
+            self.assertNotIn("quote_token", await self.visitor_request("quote", b, **args))
+            q = await self.visitor_request("quote", a, **args)
+            self.assertTrue(q["is_flood"] and q["flood_fallback"])
+            self.assertNotIn("repath", q)
+            self.assertIsNone(table[a.hex()].available(rid))
+            result = await self.visitor_request("send", a, **args, quote_token=q["quote_token"])
+            self.assertTrue(result["sent"] and result["flood_fallback"], result)
+            await self.settled()
+            self.assertNotIn("quote_token", await self.visitor_request("quote", a, **args))
+            self.assertEqual(self.worker.floods, [(moment, a)])
+            # FLOODS_PER_PEER floods to one key in ten minutes, FLOODS_ALL to everyone. An older one counts no more.
+            others = [a] * (FLOODS_ALL - FLOODS_PER_PEER)
+            for floods, room in (([a] * (FLOODS_ALL - 1), True), ([a] * FLOODS_ALL, False),
+                                 (others + [self.peer] * (FLOODS_PER_PEER - 1), True),
+                                 ([self.peer] * FLOODS_PER_PEER, False)):
+                self.worker.floods = [(moment, key) for key in floods]
+                self.assertEqual(self.worker.flood_room(self.peer), room, floods)
+            self.assertEqual((await self.request("quote", **fallback))["reason"], "flood fallback unavailable")
+            self.worker.floods = [(moment - FLOOD_WINDOW, self.peer)] * FLOODS_ALL
+            self.assertIn("quote_token", await self.request("quote", **fallback))
         self.assertEqual(len(self.radio.wires), 1)
+
+    # ------------------------------------------------------------------ the reply to a flooded DM
+
+    def packets(self):
+        packets = []
+        for wire in self.radio.wires:
+            packet = Packet()
+            packet.read_from(wire)
+            packets.append(packet)
+        return packets
+
+    async def waits_for_the_flood_to_settle(self, grants, direct, fallback):
+        """Until the repeaters are done with the DM, nothing is quoted or spent. Returns when it may be."""
+        source = direct["request_id"]
+        heard = grants.entries[source].route.first
+        with patch.object(PacketBuilder, "create_text_message", side_effect=AssertionError):
+            for moment in (heard, heard + SETTLE_MIN - 0.01):
+                with self.at(moment):
+                    self.assertEqual(await self.request("quote", **direct), {"sent": False, "reason": BUSY})
+                    self.assertNotIn("quote_token", await self.request("quote", **fallback))
+        self.assertFalse(grants.recovery.mirror)
+        self.assertNotIn(fallback["request_id"], grants.entries)
+        self.assertIsNotNone(grants.available(source))
+        self.assertFalse(self.radio.wires or self.worker.floods)
+        return heard + SETTLE_MIN
+
+    async def flooded_dm_is_answered_by_one_flood(self, observation, timestamp=1900000000, saved=None):
+        grants, direct, fallback = self.ping_request(observation, waited=False, saved=saved)
+        direct["timestamp"] = fallback["timestamp"] = timestamp
+        source = direct["request_id"]
+        self.assertTrue(grants.mirrors_flood(source))
+        ready = await self.waits_for_the_flood_to_settle(grants, direct, fallback)
+        with self.at(ready):
+            # No directed packet is built for it.
+            with patch.object(PacketBuilder, "create_text_message", side_effect=AssertionError):
+                self.assertEqual(await self.request("quote", **direct), {"sent": False, "reason": "unknown route"})
+            self.assertTrue(grants.recovery.mirror)
+            self.assertEqual(grants.recovery.ready, ready)
+            self.assertIsNotNone(grants.available(source))
+            # The flood may be taken at once: the wait is over.
+            quote = await self.request("quote", **fallback)
+            self.assertNotEqual(quote.get("reason"), "direct route available")
+            self.assertTrue(quote["is_flood"] and quote["flood_fallback"], quote)
+            self.assertEqual(quote["route_hops"], 0)
+            # The flood is this message's one reply: the directed one is taken with it.
+            self.assertTrue(grants.claimed(source))
+            self.assertNotIn("quote_token", await self.request("quote", **direct))
+            sent = await self.request("send", quote_token=quote["quote_token"], **fallback)
+            self.assertTrue(sent["sent"] and sent["is_flood"] and sent["flood_fallback"], sent)
+            await self.settled()
+            self.assertEqual(self.worker.floods, [(ready, self.peer)])
+            # Exactly one: neither id can be quoted or sent again.
+            self.assertFalse((await self.request("send", quote_token=quote["quote_token"], **fallback))["sent"])
+            for args in (direct, fallback):
+                self.assertNotIn("quote_token", await self.request("quote", **args))
+        (packet,) = self.packets()
+        self.assertEqual((packet.get_route_type(), packet.get_payload_type()), (ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_TXT_MSG))
+        self.assertEqual(packet.get_path_hash_count(), 0)
+        self.assertEqual(bytes(packet.payload[:2]), self.peer[:1] + self.sender[:1])
+        return grants
+
+    async def flooded_dm_is_answered_directed_and_then_by_one_flood(self, grants, direct, fallback, hashes):
+        """One directed packet along hashes once the flood has settled. One flood if no receipt comes."""
+        source = direct["request_id"]
+        ready = await self.waits_for_the_flood_to_settle(grants, direct, fallback)
+        with self.at(ready):
+            quote = await self.request("quote", **direct)
+            self.assertEqual((quote["is_flood"], quote["route_hops"]), (False, len(hashes)), quote)
+            self.assertFalse(grants.recovery.mirror)
+            self.assertNotIn(fallback["request_id"], grants.entries)
+            self.assertTrue((await self.request("send", quote_token=quote["quote_token"], **direct))["sent"])
+            await self.settled()
+            (packet,) = self.packets()
+            self.assertEqual((packet.get_route_type(), packet.get_path_hashes()), (ROUTE_TYPE_DIRECT, hashes))
+            self.assertFalse(self.worker.floods)
+            # The same words stand by as one flood, for the receipt wait that a directed reply gets.
+            self.assertEqual((await self.request("quote", **fallback))["reason"], "receipt pending")
+            self.assertEqual(grants.recovery.ready, ready + max(ACK_FLOOR, quote["timeout_ms"] / 1000))
+        with self.at(grants.recovery.ready):
+            resend = await self.request("quote", **fallback)
+            self.assertTrue(resend["is_flood"] and resend["flood_fallback"], resend)
+            self.assertTrue((await self.request("send", quote_token=resend["quote_token"], **fallback))["sent"])
+            await self.settled()
+            self.assertEqual(self.worker.floods, [(grants.recovery.ready, self.peer)])
+        direct_packet, flood = self.packets()
+        self.assertEqual((flood.get_route_type(), flood.get_path_hash_count()), (ROUTE_TYPE_FLOOD, 0))
+        return quote
+
+    async def test_flooded_dm_heard_weakly_with_no_relay_is_answered_by_one_flood(self):
+        # Saved as a neighbour, heard with no relay between, and not clearly: nothing says a
+        # directed packet would arrive.
+        self.assertEqual(self.bridge.contacts.get_by_key(self.peer).out_path_len, 0)
+        for number, observation in enumerate((dict(route="direct", hops=0),
+                                              dict(route="direct", hops=0, snr_db=0.0, rssi_dbm=-102))):
+            with self.subTest(observation=observation):
+                self.radio.wires.clear()
+                self.worker = DirectedReplies()
+                await self.flooded_dm_is_answered_by_one_flood(observation, 1900000000 + number, saved=(0, b""))
+                self.assertEqual(self.bridge.contacts.get_by_key(self.peer).out_path_len, 0)
+
+    async def test_flooded_dm_heard_clearly_with_no_relay_is_answered_with_no_relay_and_then_by_one_flood(self):
+        self.assertEqual(self.bridge.contacts.get_by_key(self.peer).out_path_len, 0)
+        grants, direct, fallback = self.ping_request(
+            dict(route="direct", hops=0, snr_db=12.5, rssi_dbm=-81), waited=False, saved=(0, b""))
+        await self.flooded_dm_is_answered_directed_and_then_by_one_flood(grants, direct, fallback, [])
+
+    async def test_flooded_dm_heard_through_relays_is_answered_along_its_reversed_path_and_then_by_one_flood(self):
+        # The copies the station heard on the evening of December 14: two-byte relay hashes.
+        relayed = dict(route="relayed", hops=2, path_hashes=["a57e", "06be"], snr_db=11.5, rssi_dbm=-82)
+        for number, saved in enumerate(((-1, b""), (0, b""))):
+            with self.subTest(saved_route=saved[0]):
+                self.radio.wires.clear()
+                self.worker = DirectedReplies()
+                self.set_route(*saved)
+                grants, direct, fallback = self.ping_request(relayed, waited=False, saved=saved)
+                direct["timestamp"] = fallback["timestamp"] = 1900000000 + number
+                await self.flooded_dm_is_answered_directed_and_then_by_one_flood(
+                    grants, direct, fallback, [bytes.fromhex("06be"), bytes.fromhex("a57e")])
+                packet = self.packets()[0]
+                self.assertEqual((packet.path_len, bytes(packet.path)), (0x42, bytes.fromhex("06bea57e")))
+                saved_now = self.bridge.contacts.get_by_key(self.peer)
+                self.assertEqual((saved_now.out_path_len, bytes(saved_now.out_path)), saved)
+
+    async def test_flooded_dm_first_heard_weakly_with_no_relay_is_answered_along_a_later_copys_relays(self):
+        # 17:48:18 on December 14: the first copy at SNR 0 with no relay, then copies through relays.
+        self.set_route(0, b"")
+        grants, direct, fallback = self.ping_request(
+            dict(route="direct", hops=0, snr_db=0.0, rssi_dbm=-102), waited=False, saved=(0, b""))
+        source = direct["request_id"]
+        heard = grants.entries[source].route.first
+        with self.at(heard + 2.7):
+            grants.observe_copy(source, dict(route="relayed", hops=1, path_hashes=["a57e"], snr_db=4.75, rssi_dbm=-89))
+        with self.at(heard + 3.3):
+            grants.observe_copy(source, dict(route="relayed", hops=2, path_hashes=["a57e", "06be"], snr_db=12.0,
+                                             rssi_dbm=-81))
+            grants.observe_copy(source, dict(route="relayed", hops=3, path_hashes=["a57e", "06be", "d0a0"],
+                                             snr_db=7.0, rssi_dbm=-90))
+        self.assertEqual(grants.return_path(source), (bytes.fromhex("06be"), bytes.fromhex("a57e")))
+        # The copies were heard until 3.3 s, so the reply waits SETTLE_QUIET more than that.
+        with self.at(heard + SETTLE_MIN):
+            self.assertEqual((await self.request("quote", **direct))["reason"], BUSY)
+        with self.at(heard + 3.3 + SETTLE_QUIET):
+            quote = await self.request("quote", **direct)
+        self.assertEqual((quote["is_flood"], quote["route_hops"]), (False, 2))
+        # A first copy that was heard clearly keeps the reply off the relays.
+        clear = RequestGrants()
+        self.assertTrue(clear.offer("e4" * 32, dict(route="direct", hops=0, snr_db=12.5)))
+        clear.observe_copy("e4" * 32, dict(route="relayed", hops=1, path_hashes=["a57e"], snr_db=12.0))
+        self.assertEqual(clear.return_path("e4" * 32), ())
+
+    async def test_flooded_dm_is_answered_along_a_route_its_radio_taught_after_it_arrived(self):
+        # The PATH exchange that follows a flooded DM got through before the reply was due.
+        relayed = dict(route="relayed", hops=2, path_hashes=["a57e", "37ec"], snr_db=8.5)
+        self.set_route(-1, b"")
+        grants, direct, fallback = self.ping_request(relayed, waited=False, saved=(-1, b""))
+        self.set_route(2, b"\x37\xa5")
+        await self.flooded_dm_is_answered_directed_and_then_by_one_flood(grants, direct, fallback, [b"\x37", b"\xa5"])
+
+    async def test_flooded_dm_is_answered_with_no_relay_when_its_radio_taught_a_zero_hop_route(self):
+        # The station's PATH return reached the radio with no repeater between, though the DM came
+        # through two: the radio's own PATH says so, and the reply borrows no relay.
+        relayed = dict(route="relayed", hops=2, path_hashes=["a57e", "37ec"], snr_db=8.5)
+        self.set_route(-1, b"")
+        grants, direct, fallback = self.ping_request(relayed, waited=False, saved=(-1, b""))
+        self.set_route(0, b"")
+        self.assertTrue(grants.taught(direct["request_id"], 0, b""))
+        await self.flooded_dm_is_answered_directed_and_then_by_one_flood(grants, direct, fallback, [])
+
+    def test_a_flooded_retry_keeps_the_route_saved_when_the_message_first_arrived(self):
+        # The radio's own PATH taught a route between its attempts. A later attempt does not hide it.
+        grants = RequestGrants()
+        rid = "e8" * 32
+        self.assertTrue(settled(grants, rid, dict(route="relayed", hops=2, path_hashes=["12", "34"], snr_db=11.0),
+                                saved=(-1, b"")))
+        grants.repeated(rid, "e9" * 32, dict(route="relayed", hops=2, path_hashes=["55", "66"], snr_db=9.0))
+        self.assertTrue(grants.taught(rid, 2, b"CD"))
+        self.assertTrue(grants.directed_first(rid, 2, b"CD"))
+        self.assertFalse(grants.taught(rid, -1, b""))
+
+    def test_the_pages_after_a_reply_along_the_way_a_flooded_dm_came_go_that_way_too(self):
+        grants = RequestGrants()
+        rid = "e8" * 32
+        self.assertTrue(settled(grants, rid, dict(route="relayed", hops=2, path_hashes=["12", "34"], snr_db=11.0),
+                                saved=(2, b"AB")))
+        self.assertTrue(grants.fresh_path(rid, 2, b"AB"))
+        self.assertEqual(grants.offer_follow_ups(rid, count=2), 2)
+        for page in grants.follow_ups:
+            self.assertTrue(grants.fresh_path(page, 2, b"AB"))
+            # Once the radio's own PATH has taught a route, they follow that one.
+            self.assertFalse(grants.fresh_path(page, 2, b"CD"))
+            self.assertTrue(grants.taught(page, 2, b"CD"))
+
+    def test_a_receipt_for_the_last_directed_reply_clears_an_older_miss(self):
+        grants = RequestGrants()
+        a, b = "e1" * 32, "e2" * 32
+        self.assertTrue(grants.offer(a))
+        self.assertIsNotNone(grants.claim(a))
+        grants.recovery.ack, grants.recovery.handed = 11, time.monotonic()
+        grants.drop_recovery()                                  # the next DM came: no receipt for that one
+        self.assertEqual(grants.missed[1], 11)
+        self.assertTrue(grants.offer(b))
+        self.assertIsNotNone(grants.claim(b))
+        grants.recovery.ack, grants.recovery.handed = 12, time.monotonic()
+        self.assertFalse(grants.acknowledge_recovery(99))
+        self.assertEqual(grants.missed[1], 11)
+        # The reply after it got its receipt over the same route: the miss says nothing now.
+        self.assertTrue(grants.acknowledge_recovery(12))
+        self.assertEqual((grants.missed, grants.recovery), (None, None))
+
+    async def test_flooded_dm_is_answered_the_way_it_came_and_not_along_a_relay_route_saved_before_it(self):
+        # A drive: the route saved minutes ago no longer works, which is why the radio flooded.
+        relayed = dict(route="relayed", hops=2, path_hashes=["12", "34"], snr_db=11.0)
+        self.set_route(2, b"AB")
+        grants, direct, fallback = self.ping_request(relayed, waited=False, saved=(2, b"AB"))
+        self.assertTrue(grants.fresh_path(direct["request_id"], 2, b"AB"))
+        await self.flooded_dm_is_answered_directed_and_then_by_one_flood(grants, direct, fallback, [b"\x34", b"\x12"])
+        packet = self.packets()[0]
+        self.assertEqual((packet.path_len, bytes(packet.path)), (2, b"\x34\x12"))
+        # The saved contact is as it was, and that reply is no trial of the saved route.
+        saved = self.bridge.contacts.get_by_key(self.peer)
+        self.assertEqual((saved.out_path_len, bytes(saved.out_path)), (2, b"AB"))
+        self.assertFalse(grants.routes.attempts)
+
+    async def test_tour_pages_after_a_flooded_dm_go_the_way_its_reply_went(self):
+        # TOUR came by flood through two repeaters, and the radio's own PATH never arrived: the
+        # route saved before the DM is unchanged. The reply went back the way the DM came and was
+        # acknowledged. The pages go that way too, and never along the route from before the DM.
+        from repeater.web.pilot_requests import follow_up_id
+        relayed = dict(route="relayed", hops=2, path_hashes=["12", "34"], snr_db=11.0)
+        self.set_route(2, b"AB")
+        grants, direct, _ = self.ping_request(relayed, saved=(2, b"AB"))
+        direct.pop("linktest")
+        self.assertEqual(grants.offer_follow_ups(direct["request_id"]), 4)
+        quote = await self.request("quote", **direct)
+        self.assertEqual((quote["is_flood"], quote["route_hops"]), (False, 2), quote)
+        self.assertTrue((await self.request("send", quote_token=quote["quote_token"], **direct))["sent"])
+        await self.settled()
+        grants.acknowledge_recovery(quote["expected_ack"])
+        page = dict(request_bound=True, request_id=follow_up_id(direct["request_id"], 1), text="Tour page 1",
+                    timestamp=1900000005)
+        quote = await self.request("quote", **page)
+        self.assertEqual((quote["is_flood"], quote["route_hops"]), (False, 2), quote)
+        self.assertTrue((await self.request("send", quote_token=quote["quote_token"], **page))["sent"])
+        await self.settled()
+        self.assertEqual([bytes(packet.path) for packet in self.packets()], [b"\x34\x12", b"\x34\x12"])
+        saved = self.bridge.contacts.get_by_key(self.peer)
+        self.assertEqual((saved.out_path_len, bytes(saved.out_path)), (2, b"AB"))
+
+    async def test_flooded_dm_is_answered_by_one_flood_when_only_a_relay_route_from_before_it_is_known(self):
+        # Heard with no relay between and not clearly, and the saved route is from before the
+        # flood: nothing from this DM says where a directed reply would arrive.
+        self.set_route(2, b"AB")
+        grants = await self.flooded_dm_is_answered_by_one_flood(
+            dict(route="direct", hops=0, snr_db=1.0, rssi_dbm=-101), saved=(2, b"AB"))
+        self.assertFalse(grants.fresh_path("e1" * 32, 2, b"AB"))
+        saved = self.bridge.contacts.get_by_key(self.peer)
+        self.assertEqual((saved.out_path_len, bytes(saved.out_path)), (2, b"AB"))
+
+    async def test_flooded_dm_with_no_flood_left_is_answered_the_way_it_came(self):
+        relayed = dict(route="relayed", hops=2, path_hashes=["12", "34"], snr_db=11.0)
+        self.set_route(2, b"AB")
+        grants, direct, fallback = self.ping_request(relayed, saved=(2, b"AB"))
+        self.use_up_floods()
+        quote = await self.request("quote", **direct)
+        self.assertEqual((quote["is_flood"], quote["route_hops"]), (False, 2), quote)
+        # The radio's own PATH arrives before the handoff: the quoted way is no longer the choice,
+        # and nothing is transmitted on it.
+        self.set_route(2, b"CD")
+        refused = await self.request("send", quote_token=quote["quote_token"], **direct)
+        self.assertEqual((refused["sent"], refused.get("untransmitted")), (False, True), refused)
+        self.assertFalse(self.radio.wires)
+        again = await self.request("quote", **direct)
+        self.assertTrue((await self.request("send", quote_token=again["quote_token"], **direct))["sent"])
+        await self.settled()
+        (packet,) = self.packets()
+        self.assertEqual((packet.get_route_type(), bytes(packet.path)), (ROUTE_TYPE_DIRECT, b"CD"))
+
+    async def test_the_way_a_flooded_dm_came_is_used_only_while_the_saved_route_is_the_one_from_before_it(self):
+        relayed = dict(route="relayed", hops=2, path_hashes=["12", "34"], snr_db=11.0)
+        grants = RequestGrants()
+        rid = "e8" * 32
+        self.assertTrue(settled(grants, rid, relayed, saved=(2, b"AB")))
+        self.assertTrue(grants.fresh_path(rid, 2, b"AB"))
+        self.assertTrue(grants.directed_first(rid, 2, b"AB"))
+        # The radio's own PATH replaced the saved route after the DM: that route is the newer evidence.
+        self.assertFalse(grants.fresh_path(rid, 2, b"CD"))
+        self.assertTrue(grants.directed_first(rid, 2, b"CD"))
+        # A saved route with no relay is handled by the reversed path as before, and an unknown snapshot decides nothing.
+        self.assertFalse(grants.fresh_path(rid, 0, b""))
+        unknown = RequestGrants()
+        self.assertTrue(settled(unknown, rid, relayed))
+        self.assertFalse(unknown.fresh_path(rid, 2, b"AB"))
+        self.assertFalse(unknown.directed_first(rid, 2, b"AB"))
+        # A path borrowed from an earlier message and a DM that was no flood never qualify. (The pages that
+        # follow a reply that does share its way back: test_the_pages_after_a_reply_along_the_way_...)
+        borrowed = RequestGrants()
+        self.assertTrue(settled(borrowed, rid, dict(route="direct", hops=0, snr_db=1.0), saved=(2, b"AB"),
+                                recent_path=(b"\x34", b"\x12")))
+        self.assertEqual(borrowed.return_path(rid), (b"\x34", b"\x12"))
+        self.assertFalse(borrowed.fresh_path(rid, 2, b"AB"))
+        self.assertFalse(borrowed.directed_first(rid, 2, b"AB"))
+        directed = RequestGrants()
+        self.assertTrue(settled(directed, rid, dict(route="unknown", hops=1), saved=(2, b"AB")))
+        self.assertFalse(directed.fresh_path(rid, 2, b"AB"))
+
+    async def test_flooded_dm_is_answered_by_flood_after_a_directed_reply_that_got_no_receipt(self):
+        relayed = dict(route="relayed", hops=2, path_hashes=["a57e", "06be"], snr_db=11.5)
+        self.set_route(-1, b"")
+        grants, direct, fallback = self.ping_request(relayed)
+        quote = await self.request("quote", **direct)
+        self.assertEqual((quote["is_flood"], quote["route_hops"]), (False, 2))
+        self.assertTrue((await self.request("send", quote_token=quote["quote_token"], **direct))["sent"])
+        await self.settled()
+        self.assertIsNone(grants.missed)
+        # The person sends again before any receipt: the older reply's flood is withdrawn, and
+        # this message is answered by flood, as a companion floods after a directed send it lost.
+        newer = dict(direct, request_id="e5" * 32, timestamp=1900000001)
+        self.assertTrue(settled(grants, newer["request_id"], dict(relayed, path_hashes=["a57e", "37ec"])))
+        self.assertEqual(grants.missed[1], quote["expected_ack"])
+        with patch.object(PacketBuilder, "create_text_message", side_effect=AssertionError):
+            self.assertEqual((await self.request("quote", **newer))["reason"], "unknown route")
+        self.assertTrue(grants.recovery.mirror)
+        flood = await self.request("quote", **dict(newer, request_id=flood_fallback_id(newer["request_id"])))
+        self.assertTrue(flood["is_flood"] and flood["flood_fallback"], flood)
+        self.worker.quote.abandon()
+        self.worker.quote = None
+        # A late receipt for the directed reply says that route works after all.
+        grants.acknowledge_recovery(quote["expected_ack"])
+        self.assertIsNone(grants.missed)
+        third = dict(direct, request_id="e6" * 32, timestamp=1900000002)
+        self.assertTrue(settled(grants, third["request_id"], relayed))
+        again = await self.request("quote", **third)
+        self.assertEqual((again["is_flood"], again["route_hops"]), (False, 2))
+        self.assertTrue((await self.request("send", quote_token=again["quote_token"], **third))["sent"])
+        await self.settled()
+        handed = grants.recovery.handed
+        # That one gets no receipt either. A message a while later is answered directed again:
+        # the miss counts from when the reply was handed to the radio, for ESCALATE_SECONDS.
+        for number, (later, directed) in enumerate(((ESCALATE_SECONDS - 1, False), (ESCALATE_SECONDS + 1, True))):
+            with self.subTest(seconds_after_the_miss=later), self.at(handed + later):
+                request = dict(direct, request_id="%02x" % (0xe7 + number) * 32, timestamp=1900000003 + number)
+                self.assertTrue(grants.offer(request["request_id"], relayed, observed_at=handed + later - SETTLE_MAX))
+                self.assertEqual(grants.missed, (handed, again["expected_ack"]))
+                self.assertEqual(grants.directed_first(request["request_id"], -1, b""), directed)
+
+    async def test_the_wait_follows_the_last_copy_heard_and_has_an_end(self):
+        grants, direct, fallback = self.ping_request(dict(route="relayed", hops=1, path_hashes=["a57e"], snr_db=9.0),
+                                                     waited=False)
+        source = direct["request_id"]
+        heard = grants.entries[source].route.first
+        with self.at(heard):
+            self.assertEqual(grants.settle_wait(source), SETTLE_MIN)
+        with self.at(heard + 3.5):
+            # A later copy of the DM, and a repeater's copy of the station's own PATH return.
+            grants.observe_copy(source, dict(route="relayed", hops=3, path_hashes=["a57e", "06be", "d0a0"]))
+            self.assertEqual(grants.settle_wait(source), SETTLE_QUIET)
+        with self.at(heard + 4.5):
+            grants.heard_exchange()
+            self.assertEqual(grants.settle_wait(source), SETTLE_QUIET)
+        with self.at(heard + SETTLE_MAX - 0.5):
+            grants.heard_exchange()
+            self.assertEqual(grants.settle_wait(source), 0.5)
+        with self.at(heard + SETTLE_MAX):
+            grants.heard_exchange()
+            self.assertEqual(grants.settle_wait(source), 0)
+        # A DM that was not a flood waits for nothing.
+        other = RequestGrants()
+        self.assertTrue(other.offer("e7" * 32, dict(route="unknown", hops=1)))
+        self.assertEqual(other.settle_wait("e7" * 32), 0)
+
+    async def test_dm_that_arrived_as_a_directed_packet_is_still_answered_by_a_directed_packet(self):
+        for number, observation in enumerate((None, dict(route="unknown", hops=1))):
+            with self.subTest(observation=observation):
+                self.radio.wires.clear()
+                self.set_route(1, b"R")
+                grants, direct, fallback = self.ping_request(observation)
+                direct["timestamp"] = fallback["timestamp"] = 1900000000 + number
+                self.assertTrue(self.worker.flood_room(self.peer))
+                self.assertFalse(grants.mirrors_flood(direct["request_id"]))
+                quote = await self.request("quote", **direct)
+                self.assertEqual((quote["is_flood"], quote["route_hops"]), (False, 1))
+                self.assertFalse(grants.recovery.mirror)
+                # No flood is on offer before the directed packet has gone out and missed its receipt.
+                self.assertNotIn(fallback["request_id"], grants.entries)
+                self.assertTrue((await self.request("send", quote_token=quote["quote_token"], **direct))["sent"])
+                await self.settled()
+                (packet,) = self.packets()
+                self.assertEqual((packet.get_route_type(), bytes(packet.path)), (ROUTE_TYPE_DIRECT, b"R"))
+                self.assertFalse(self.worker.floods)
+                self.assertEqual((await self.request("quote", **fallback))["reason"], "receipt pending")
+                self.assertFalse(grants.recovery.mirror)
+
+    async def test_flooded_dm_is_answered_directed_when_that_persons_flood_limit_is_used_up(self):
+        for number, (observation, route, hashes) in enumerate((
+                (dict(route="direct", hops=0), (0, b""), []),
+                (dict(route="direct", hops=0, snr_db=1.0), (2, b"AB"), [b"A", b"B"]))):
+            with self.subTest(observation=observation, route=route):
+                self.radio.wires.clear()
+                self.worker = DirectedReplies()
+                self.set_route(*route)
+                grants, direct, fallback = self.ping_request(observation, saved=route)
+                direct["timestamp"] = fallback["timestamp"] = 1900000000 + number
+                # One short of the limit, the flood is still the answer.
+                self.worker.floods = [(time.monotonic(), self.peer)] * (FLOODS_PER_PEER - 1)
+                self.assertEqual((await self.request("quote", **direct))["reason"], "unknown route")
+                self.assertTrue(grants.recovery.mirror)
+                # The limit is reached before that flood is asked for. It is not quoted, and
+                # the reply goes out as a directed packet as before.
+                self.worker.floods.append((time.monotonic(), self.peer))
+                self.assertEqual((await self.request("quote", **fallback))["reason"], "flood fallback unavailable")
+                quote = await self.request("quote", **direct)
+                self.assertEqual((quote["is_flood"], quote["route_hops"]), (False, len(hashes)))
+                self.assertNotIn("flood_fallback", quote)
+                self.assertTrue((await self.request("send", quote_token=quote["quote_token"], **direct))["sent"])
+                await self.settled()
+                (packet,) = self.packets()
+                self.assertEqual((packet.get_route_type(), packet.get_path_hashes()), (ROUTE_TYPE_DIRECT, hashes))
+                self.assertEqual(len(self.worker.floods), FLOODS_PER_PEER)
+
+    async def test_flooded_dm_is_answered_directed_when_the_limit_for_everyone_is_used_up(self):
+        (a, b), _, _ = self.visitors(64, 128)
+        self.worker.floods = [(time.monotonic(), key) for key in (a, b) for _ in range(FLOODS_ALL // 2)]
+        self.assertFalse(self.worker.flood_room(self.peer))
+        rid = "e2" * 32
+        grants = pilot_events.request_grants(self.bridge, self.peer.hex())
+        self.assertTrue(settled(grants, rid, dict(route="direct", hops=0)))
+        args = dict(request_id=rid, request_bound=True)
+        quote = await self.request("quote", **args)
+        self.assertEqual((quote["is_flood"], quote["route_hops"]), (False, 0))
+        self.assertFalse(grants.recovery.mirror)
+        self.assertTrue((await self.request("send", quote_token=quote["quote_token"], **args))["sent"])
+        await self.settled()
+        (packet,) = self.packets()
+        self.assertEqual(packet.get_route_type(), ROUTE_TYPE_DIRECT)
+
+    async def test_a_route_check_and_a_follow_up_to_a_flooded_dm_are_not_turned_into_the_mirrored_flood(self):
+        from repeater.web.pilot_requests import follow_up_id
+        flooded = dict(route="direct", hops=0)
+        grants, args = self.repath_request()
+        self.assertFalse(grants.mirrors_flood(args["request_id"]))
+        quote = await self.request("quote", **args)
+        self.assertTrue(quote["is_flood"] and quote["repath"], quote)
+        self.assertNotIn("flood_fallback", quote)
+        self.worker.quote.abandon()
+        self.worker.quote = None
+        origin = "e3" * 32
+        self.assertTrue(grants.offer(origin, flooded) and grants.offer_follow_ups(origin) == 4)
+        page = dict(request_id=follow_up_id(origin, 1), request_bound=True)
+        quote = await self.request("quote", **page)
+        self.assertEqual((quote["is_flood"], quote["route_hops"]), (False, 0))
+        self.assertFalse(grants.recovery.mirror)
+        self.assertNotIn(flood_fallback_id(origin), grants.entries)
+        self.assertFalse(self.radio.wires)
 
     async def test_approved_ping_uses_available_relays_and_late_ack_cancels_fallback_at_handoff(self):
         grants, direct, fallback = self.ping_request(dict(route="relayed", hops=2, path_hashes=["12", "34"]))
         self.set_route(-1, b"")
+        # With the flood limits used up, a relayed DM is answered along its reversed path.
+        # These floods are almost ten minutes old, so there is room again when the receipt is due.
+        self.use_up_floods(age=FLOOD_WINDOW - 5)
         q = await self.request("quote", **direct)
         self.assertEqual((q["is_flood"], q["route_hops"]), (False, 2))
         self.assertTrue((await self.request("send", **direct, quote_token=q["quote_token"]))["sent"])
         await self.settled()
-        self.assertEqual((await self.request("quote", **fallback))["reason"], "PING ACK pending")
+        self.assertEqual((await self.request("quote", **fallback))["reason"], "receipt pending")
         schedule = self.engine.schedule_retransmit
 
         async def late_ack(*pos, **kwargs):
-            grants.acknowledge_ping(q["expected_ack"])
+            grants.acknowledge_recovery(q["expected_ack"])
             return await schedule(*pos, **kwargs)
 
         with patch("repeater.web.pilot_requests.time") as clock, patch("repeater.directed_reply.time", clock):
-            clock.monotonic.return_value = grants.ping.ready
+            clock.monotonic.return_value = grants.recovery.ready
             clock.time.side_effect = time.time
+            # A resend says what the directed reply said, with its timestamp, or nothing.
+            for other in (dict(text="Other words"), dict(timestamp=1900000030)):
+                reason = (await self.request("quote", **(fallback | other)))["reason"]
+                self.assertEqual(reason, "flood fallback unavailable")
             quote = await self.request("quote", **fallback)
-            self.assertTrue(quote["is_flood"] and quote["ping_fallback"])
+            self.assertTrue(quote["is_flood"] and quote["flood_fallback"])
             with patch.object(self.engine, "schedule_retransmit", late_ack):
                 result = await self.request("send", **fallback, quote_token=quote["quote_token"])
         self.assertTrue(result.get("untransmitted"), result)
-        self.assertEqual(self.worker.ping_flood_until, 0)
+        self.assertFalse(self.worker.floods)
         self.assertEqual(len(self.radio.wires), 1)
 
-    async def test_uncertain_direct_handoff_never_authorizes_ping_fallback(self):
+    async def test_uncertain_direct_handoff_never_authorizes_flood_fallback(self):
         grants, direct, fallback = self.ping_request()
         self.radio.reply = None
         q = await self.request("quote", **direct)
@@ -290,14 +805,15 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(fallback["request_id"], grants.entries)
         self.assertEqual(len(self.radio.wires), 1)
 
-    async def test_new_dm_revokes_even_a_quoted_ping_fallback(self):
+    async def test_new_dm_revokes_even_a_quoted_flood_fallback(self):
         grants, direct, fallback = self.ping_request()
         self.set_route(-1, b"")
         self.assertEqual((await self.request("quote", **direct))["reason"], "unknown route")
-        q = await self.request("quote", **fallback)
-        self.assertTrue(grants.offer("ef" * 32))
-        self.assertFalse((await self.request("send", **fallback, quote_token=q["quote_token"]))["sent"])
-        self.assertFalse(self.radio.wires)
+        with self.at(grants.recovery.ready):
+            q = await self.request("quote", **fallback)
+            self.assertTrue(grants.offer("ef" * 32))
+            self.assertFalse((await self.request("send", **fallback, quote_token=q["quote_token"]))["sent"])
+        self.assertFalse(self.radio.wires or self.worker.floods)
 
     async def test_repath_router_rejects_channel_packets_even_with_permissive_guard(self):
         from repeater.web.bot_events import BOT_KEY
@@ -400,6 +916,118 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
         self.radio._initialized = False
         self.assertNotIn("quote_token", await worker.process(*args, "quote", signing_key=key))
         self.assertEqual(len(self.radio.wires), 1)
+
+    def advert_worker(self):
+        """An advert worker with its fixed arguments, a call that quotes a route and one that submits a quote."""
+        from repeater.web.manual_advert import ManualAdvert
+        self.daemon.advert_helper = None
+        self.engine.tx_delay_factor = 0
+        worker, key = ManualAdvert(), "a5" * 32
+        args = self.daemon, self.bridge, "console", self.sender
+
+        async def quote(flood):
+            quoted = await worker.process(*args, "quote", signing_key=key, flood=flood)
+            self.assertEqual((quoted["sent"], quoted["zero_hop"]), (False, not flood))
+            return quoted["quote_token"]
+
+        async def submit(token):
+            statement = f"mesh-edge/advert/v1|{self.sender.hex()}|{token}|{'25'*16}|{int(time.time() * 1000) + 4500}"
+            proof = {"statement": statement,
+                     "signature": hmac.digest(bytes.fromhex(key), statement.encode(), "sha256").hex()}
+            return await worker.process(*args, "send", token, signing_key=key, proof=proof)
+
+        return worker, args, key, quote, submit
+
+    async def test_manual_discovery_floods_one_signed_advert_only_when_asked(self):
+        from openhop_core.protocol.constants import ADVERT_FLAG_HAS_LOCATION, PAYLOAD_TYPE_ADVERT
+        worker, args, key, quote, submit = self.advert_worker()
+        # A repeater without the single flood attempt quotes no flood. Its zero-hop advert is unchanged.
+        with patch.object(self.engine, "flood_advert_single_attempt", False):
+            refused = await worker.process(*args, "quote", signing_key=key, flood=True)
+            self.assertEqual(refused, {"sent": False, "reason": "single flood attempt unavailable"})
+            self.assertTrue((await worker.process(*args, "quote", signing_key=key))["zero_hop"])
+        self.assertFalse(self.radio.wires)
+        token = await quote(True)
+        self.assertFalse(self.radio.wires)
+        sent = {"sent": True, "zero_hop": False, "sender_public_key": self.sender.hex()}
+        self.assertEqual(await submit(token), sent)
+        self.assertEqual(await submit(token), {"sent": False, "reason": "invalid quote"})
+        self.assertEqual(len(self.radio.wires), 1)
+        pkt = Packet()
+        pkt.read_from(self.radio.wires[0])
+        self.assertEqual(pkt.get_payload_type(), PAYLOAD_TYPE_ADVERT)
+        self.assertEqual(pkt.get_route_type(), ROUTE_TYPE_FLOOD)
+        self.assertEqual(pkt.get_path_hash_count(), 0)
+        payload = bytes(pkt.payload)
+        self.assertEqual(payload[:32], self.sender)
+        self.assertFalse(payload[100] & ADVERT_FLAG_HAS_LOCATION)
+        self.assertTrue(self.bridge._identity.verify(payload[:36] + payload[100:], payload[36:100]))
+        await self.settled()
+        self.assertEqual(await submit(await quote(False)), sent | {"zero_hop": True})
+        pkt.read_from(self.radio.wires[1])
+        self.assertEqual(pkt.get_route_type(), ROUTE_TYPE_DIRECT)
+
+    async def test_manual_discovery_says_untransmitted_only_when_the_radio_was_never_called(self):
+        from repeater import directed_reply
+        worker, args, key, quote, submit = self.advert_worker()
+        unsent = {"sent": False, "sender_public_key": self.sender.hex()}
+        real = directed_reply.radio_state
+
+        def busy_at_the_radio(daemon, wire_length, inside_inject=False, **kwargs):
+            if inside_inject:
+                raise directed_reply.Refused(BUSY)
+            return real(daemon, wire_length, inside_inject=inside_inject, **kwargs)
+
+        for flood in (False, True):
+            with self.subTest(flood=flood):
+                declined = unsent | {"zero_hop": not flood, "untransmitted": True}
+                # Busy before the handoff.
+                token = await quote(flood)
+                async with self.engine._tx_lock:
+                    self.assertEqual(await submit(token), declined)
+                # Busy when the repeater asks again, just before the radio write.
+                with patch.object(directed_reply, "radio_state", busy_at_the_radio):
+                    self.assertEqual(await submit(await quote(flood)), declined)
+                self.assertFalse(self.radio.wires)
+                await self.settled()
+        # Handed to the radio without confirmation: possibly on the air, so never called untransmitted.
+        self.radio.reply = None
+        for flood in (False, True):
+            self.assertEqual(await submit(await quote(flood)), unsent | {"zero_hop": not flood})
+            await self.settled()
+        self.assertEqual(len(self.radio.wires), 2)
+
+    async def test_advert_router_rejects_all_but_a_fresh_flood_advert_even_with_permissive_guard(self):
+        from repeater.web.bot_events import BOT_KEY
+        self.daemon.advert_helper = None
+        self.engine.tx_delay_factor = 0
+        inject = self.bridge._packet_injector
+        def advert(route):
+            return PacketBuilder.create_advert(local_identity=self.bridge._identity, name="console", route_type=route)
+        def allow(pkt):
+            return True
+        relayed = advert("flood")
+        relayed.set_path(b"\x09", 1)
+        channel = PacketBuilder.create_group_datagram(
+            "#bot", self.bridge._identity, REPATH_REPLY, "console", [{"name": "#bot", "secret": BOT_KEY}])
+        for packet in (advert("direct"), relayed, channel):
+            self.assertFalse(await inject(packet, wait_for_ack=False, advert_guard=allow))
+        fresh = advert("flood")
+        for extra in ({"repath_guard": allow}, {"bot_channel_guard": allow}, {"directed_guard": allow}):
+            self.assertFalse(await inject(fresh, wait_for_ack=False, advert_guard=allow, **extra))
+        self.assertFalse(await inject(fresh, wait_for_ack=True, advert_guard=allow))
+        self.assertFalse(await inject(fresh, wait_for_ack=False, advert_guard=True))
+        self.assertFalse(self.radio.wires)
+        # The other single-attempt guards do not carry an advert either.
+        self.assertFalse(await inject(fresh, wait_for_ack=False, repath_guard=allow))
+        self.assertFalse(await inject(fresh, wait_for_ack=False, bot_channel_guard=allow))
+        self.assertFalse(self.radio.wires)
+        self.assertTrue(await inject(fresh, wait_for_ack=False, advert_guard=allow))
+        self.assertEqual(len(self.radio.wires), 1)
+        pkt = Packet()
+        pkt.read_from(self.radio.wires[0])
+        self.assertEqual((pkt.get_payload_type(), pkt.get_route_type(), pkt.get_path_hash_count()),
+                         (4, ROUTE_TYPE_FLOOD, 0))
 
     async def test_precomputed_ack_already_registered_at_single_direct_send(self):
         quote = await self.request("quote")
@@ -571,20 +1199,21 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(grants.claimed(rid))
         self.assertFalse(self.radio.wires)
 
-    async def test_newly_learned_route_cancels_missing_route_ping_flood_before_send(self):
+    async def test_newly_learned_route_cancels_missing_route_reply_flood_before_send(self):
         grants, direct, fallback = self.ping_request()
         self.set_route(-1, b"")
         self.assertEqual((await self.request("quote", **direct))["reason"], "unknown route")
-        q = await self.request("quote", **fallback)
-        self.set_route(1, b"R")
-        self.assertIn("busy", (await self.request("quote", **direct))["reason"])
-        result = await self.request("send", quote_token=q["quote_token"], **fallback)
-        self.assertEqual(result, {"sent": False, "reason": "direct route available", "untransmitted": True})
-        self.assertFalse(self.radio.wires or self.worker.ping_flood_until)
-        self.assertIsNotNone(grants.available(direct["request_id"]))
-        fresh = await self.request("quote", **direct)
-        self.assertFalse(fresh["is_flood"])
-        self.assertTrue((await self.request("send", quote_token=fresh["quote_token"], **direct))["sent"])
+        with self.at(grants.recovery.ready):
+            q = await self.request("quote", **fallback)
+            self.set_route(1, b"R")
+            self.assertIn("busy", (await self.request("quote", **direct))["reason"])
+            result = await self.request("send", quote_token=q["quote_token"], **fallback)
+            self.assertEqual(result, {"sent": False, "reason": "direct route available", "untransmitted": True})
+            self.assertFalse(self.radio.wires or self.worker.floods)
+            self.assertIsNotNone(grants.available(direct["request_id"]))
+            fresh = await self.request("quote", **direct)
+            self.assertFalse(fresh["is_flood"])
+            self.assertTrue((await self.request("send", quote_token=fresh["quote_token"], **direct))["sent"])
         self.assertEqual(len(self.radio.wires), 1)
 
     async def test_route_lost_during_tx_jitter(self):
@@ -599,9 +1228,11 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stored_relay_route_wins_over_reversed_request_path(self):
         request_id, grants = "ab"*32, RequestGrants()
-        self.assertTrue(grants.offer(request_id, observation=dict(
+        self.assertTrue(settled(grants, request_id, observation=dict(
             route="relayed", hops=2, path_hashes=["12", "34"])))
         self.set_route(0x41, b"\x51\x62")
+        # With the flood limits used up, a relayed DM is answered by a directed packet.
+        self.use_up_floods()
         args = dict(request_id=request_id, request_bound=True)
         with patch("repeater.web.pilot_events.request_grants", return_value=grants):
             quote = await self.request("quote", **args)
@@ -619,11 +1250,13 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
         (a, b), table, approved = self.visitors(64, 128)
         for key in (a, b):
             self.bridge.contacts.update(Contact(public_key=key, out_path_len=2, out_path=b"AB"))
+        # With the flood limits used up, a relayed DM is answered by a directed packet.
+        self.use_up_floods(a, b)
         observed = dict(route="relayed", hops=2, path_hashes=["1122", "3344"])
 
         async def send(key, number, expected):
             rid = f"{number:064x}"
-            self.assertTrue(table[key.hex()].offer(rid, observed))
+            self.assertTrue(settled(table[key.hex()], rid, observed, clock=clock))
             fields = dict(request_id=rid, timestamp=1900000000 + number)
             quote = await self.visitor_request("quote", key, **fields)
             result = await self.visitor_request("send", key, quote_token=quote["quote_token"], **fields)
@@ -669,9 +1302,11 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_contact_change_during_jitter_invalidates_even_an_identical_return_path(self):
         request_id, grants = "ac"*32, RequestGrants()
-        self.assertTrue(grants.offer(request_id, observation=dict(
+        self.assertTrue(settled(grants, request_id, observation=dict(
             route="relayed", hops=2, path_hashes=["123456", "abcdef"])))
         self.set_route(0x40, b"")  # Two-byte hash mode, zero stored hops.
+        # With the flood limits used up, a relayed DM is answered along its reversed path.
+        self.use_up_floods()
         args = dict(request_id=request_id, request_bound=True)
         schedule = self.engine.schedule_retransmit
 
@@ -691,7 +1326,9 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
     async def test_unknown_route_can_use_the_approved_commands_relays_but_never_an_unbound_path(self):
         request_id, grants = "ad"*32, RequestGrants()
         observation = dict(route="relayed", hops=2, path_hashes=["12", "34"])
-        self.assertTrue(grants.offer(request_id, observation=observation))
+        self.assertTrue(settled(grants, request_id, observation=observation))
+        # With the flood limits used up, a relayed DM is answered along its reversed path.
+        self.use_up_floods()
         with patch("repeater.web.pilot_events.request_grants", return_value=grants):
             unbound = await self.request("quote", request_id=request_id, observation=observation)
             self.assertEqual(unbound["route_hops"], 0)
@@ -832,7 +1469,7 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
         for key in keys:
             self.bridge.contacts.add(Contact(public_key=key, out_path_len=0))
         table = {key.hex(): RequestGrants() for key in keys}
-        self.subscription().visitors = SimpleNamespace(grants_for=table.get, acknowledge_ping=lambda tag: None)
+        self.subscription().visitors = SimpleNamespace(grants_for=table.get, acknowledge_recovery=lambda tag: None)
         approved = RequestGrants()
         # As the plugin answers: a visitor's opportunities by the key a reply is addressed to,
         # and the approved handset's for the approved key alone.
@@ -930,11 +1567,13 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
     async def test_unknown_visitor_route_uses_only_relays_from_the_grant(self):
         keys, table, _ = self.visitors(64, 128)
         observation = dict(route="relayed", hops=2, path_hashes=["1234", "5678"])
+        # With the flood limits used up, a relayed DM is answered along its reversed path.
+        self.use_up_floods(*keys)
         for index, (key, unknown) in enumerate(zip(keys, (-1, 255)), 1):
             with self.subTest(unknown=unknown):
                 self.bridge.contacts.update(Contact(public_key=key, out_path_len=unknown, out_path=b""))
                 args = dict(request_id="d4"*32, timestamp=1900000000 + index)
-                self.assertTrue(table[key.hex()].offer(args["request_id"], observation))
+                self.assertTrue(settled(table[key.hex()], args["request_id"], observation))
                 quote = await self.visitor_request("quote", key, **args)
                 self.assertIn("quote_token", quote)
                 self.assertEqual((quote["is_flood"], quote["route_hops"]), (False, 2))
@@ -956,9 +1595,11 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
         self.bridge.contacts.update(Contact(public_key=key, out_path_len=-1, out_path=b""))
         relayed = dict(route="relayed", hops=2, path_hashes=["13", "37"])
         grants = table[key.hex()]
+        # With the flood limits used up, a flooded DM is answered by a directed packet or not at all.
+        self.use_up_floods(key, self.peer)
         for number, observed in enumerate((None, dict(route="direct", hops=0), dict(relayed, hops=3))):
             request_id = f"{number:064x}"
-            self.assertTrue(grants.offer(request_id, observed))
+            self.assertTrue(settled(grants, request_id, observed))
             refused = await self.visitor_request("quote", key, request_id=request_id, observation=relayed,
                                                  path_hashes=["13", "37"], out_path="3713")
             self.assertNotIn("quote_token", refused)
@@ -972,7 +1613,7 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(grants.offer(rid, relayed, repath=True))
         self.assertNotIn("quote_token", await self.visitor_request("quote", key, request_id=rid,
                                                                    linktest=True, text=REPATH_REPLY))
-        self.assertTrue(approved.offer(rid, relayed))
+        self.assertTrue(settled(approved, rid, relayed))
         self.set_route(255, b"")
         refused = await self.request("quote", request_bound=False, request_id=rid, observation=relayed)
         self.assertEqual(refused["reason"], "unknown route")
@@ -985,11 +1626,13 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
     async def test_unknown_visitor_route_is_revalidated_before_send(self):
         (key,), table, _ = self.visitors(64)
         grants = table[key.hex()]
+        # With the flood limits used up, a relayed DM is answered along its reversed path.
+        self.use_up_floods(key)
         for number, replacement in enumerate(((), (b"Z",), None)):
             with self.subTest(replacement=replacement):
                 self.bridge.contacts.update(Contact(public_key=key, out_path_len=-1, out_path=b""))
                 rid = f"{number:064x}"
-                self.assertTrue(grants.offer(rid, dict(route="relayed", hops=1, path_hashes=["41"])))
+                self.assertTrue(settled(grants, rid, dict(route="relayed", hops=1, path_hashes=["41"])))
                 quote = await self.visitor_request("quote", key, request_id=rid)
                 self.assertIn("quote_token", quote)
                 if replacement is None:
@@ -1010,14 +1653,17 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["sent"], result)
         self.assertEqual(len(self.radio.wires), 1)
 
-    async def test_a_visitors_initial_reply_leaves_a_quarter_of_the_transmit_budget_free(self):
-        from repeater import directed_reply
+    async def test_a_visitors_initial_reply_may_use_the_repeaters_whole_transmit_budget_and_no_more(self):
         (a,), table, approved = self.visitors(64)
         grants = table[a.hex()]
         first, second, mine = "d4"*32, "d5"*32, "d6"*32
         manager = self.engine.airtime_mgr
         limit = manager.get_stats()["max_airtime_ms"]
-        self.assertEqual(directed_reply.VISITOR_REPLY_SHARE, 0.75)
+        # The share was three quarters. A visitor's own message is now answered on the
+        # same terms as the approved handset's, and only the automatic follow-ups hold back.
+        share = VISITOR_REPLY_SHARE
+        self.assertEqual(share, 1.0)
+        self.assertLess(FOLLOW_UP_SHARE, share)
         self.assertTrue(grants.offer(first) and grants.offer(second) and approved.offer(mine))
         # Neither is a follow-up: each is the one reply to a visitor's own message.
         self.assertFalse(grants.is_follow_up(first) or grants.is_follow_up(second))
@@ -1028,28 +1674,38 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
         cost = quote["estimated_ms"]
         self.assertTrue((await self.visitor_request("send", a, quote_token=quote["quote_token"], **first))["sent"])
         await self.settled()
-        # The proposed reply would take us 1 ms over three quarters of the minute.
+        # The proposed reply would take us 1 ms over the visitor's share of the minute.
         used = manager.get_stats()["current_airtime_ms"]
-        manager.record_tx(limit * 0.75 - used - cost + 1)
+        manager.record_tx(limit * share - used - cost + 1)
         refused = await self.visitor_request("quote", a, **second)
         self.assertEqual((refused.get("reason"), "quote_token" in refused), ("airtime budget", False))
         # Refused before it was taken, so it can be asked for again when the minute has moved on.
         self.assertIsNotNone(grants.available(second["request_id"]))
         self.assertEqual(len(self.radio.wires), 1)
-        # The approved handset's reply may still use the rest of the minute.
-        quote = await self.request("quote", request_bound=True, **mine)
-        self.assertIn("quote_token", quote)
-        self.assertEqual(quote["estimated_ms"], cost)
-        self.assertTrue((await self.request("send", request_bound=True, quote_token=quote["quote_token"], **mine))["sent"])
-        await self.settled()
-        self.assertEqual((await self.visitor_request("quote", a, **second))["reason"], "airtime budget")
-        # At exactly three quarters, the visitor's reply goes out.
+        # That share is the whole minute, so the approved handset's reply has no room either.
+        refused = await self.request("quote", request_bound=True, **mine)
+        self.assertEqual((refused.get("reason"), "quote_token" in refused), ("airtime budget", False))
+        self.assertIsNotNone(approved.available(mine["request_id"]))
+        # One message's worth below the share, the visitor's reply goes out, to the last millisecond.
         manager.tx_history.clear()
-        manager.record_tx(limit * 0.75 - cost)
+        manager.record_tx(limit * share - cost)
         quote = await self.visitor_request("quote", a, **second)
         self.assertIn("quote_token", quote)
+        self.assertEqual(quote["estimated_ms"], cost)
         self.assertTrue((await self.visitor_request("send", a, quote_token=quote["quote_token"], **second))["sent"])
-        self.assertEqual(len(self.radio.wires), 3)
+        await self.settled()
+        self.assertEqual(manager.get_stats()["current_airtime_ms"], limit * share)
+        self.assertEqual(len(self.radio.wires), 2)
+        # A follow-up to the same visitor is still held to its smaller share.
+        third = "d7"*32
+        self.assertTrue(grants.offer(third))
+        self.assertEqual(grants.offer_follow_ups(third, count=1), 1)
+        from repeater.web.pilot_requests import follow_up_id
+        manager.tx_history.clear()
+        manager.record_tx(limit * FOLLOW_UP_SHARE - cost + 1)
+        page = dict(request_id=follow_up_id(third, 1), text="visitor reply 3")
+        self.assertEqual((await self.visitor_request("quote", a, **page))["reason"], "airtime budget")
+        self.assertIn("quote_token", await self.visitor_request("quote", a, request_id=third, text="visitor reply 4"))
 
     async def test_visitor_airtime_share_is_rechecked_on_send_and_at_dispatch(self):
         from repeater.web.pilot_requests import follow_up_id
@@ -1061,7 +1717,7 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
         manager = self.engine.airtime_mgr
         limit = manager.get_stats()["max_airtime_ms"]
 
-        for request_id, share in ((origin, 0.75), (follow_up_id(origin, 1), 0.50)):
+        for request_id, share in ((origin, VISITOR_REPLY_SHARE), (follow_up_id(origin, 1), FOLLOW_UP_SHARE)):
             with self.subTest(share=share):
                 kwargs = dict(request_id=request_id)
                 manager.tx_history.clear()

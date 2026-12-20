@@ -57,7 +57,7 @@ def prepare(package, work):
     copy = work / "repeater"
     shutil.copytree(package, copy, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     for patch in (ASSETS / "openhop-directed.patch", ASSETS.parent / "openhop/pilot-events.patch",
-                  ASSETS / "openhop-bot.patch"):
+                  ASSETS / "openhop-bot.patch", ASSETS / "openhop-advert.patch"):
         subprocess.run(
             ["patch", "--batch", "--forward", "--fuzz=0", "-p1", "-i", str(patch)],
             cwd=work,

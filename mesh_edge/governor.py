@@ -14,18 +14,17 @@ from .live_help import (
     ACK_WINDOW,
     BUSY,
     HELP_TEXT,
-    PING_FALLBACK_REPLY,
     STRAINED,
     ack_wait,
     authorized_command,
     binding,
     fresh,
     load_reason,
-    mark_ping_flood,
-    ping_fallback_id,
-    ping_flood_allowed,
+    mark_reply_flood,
+    flood_fallback_id,
+    reply_flood_allowed,
     quote_reason,
-    release_ping_flood,
+    release_reply_flood,
     send_reason,
     valid_tag,
 )
@@ -72,6 +71,9 @@ class Governor:
         # At most one reply waits for a clear radio or its spacing slot. It holds
         # no ledger row and lives in memory only.
         self.deferred = None
+        # The reply just handed to the radio, kept to be flooded once if no receipt comes.
+        # It is no reply in waiting: a newer request, a receipt or a disconnect simply ends it.
+        self.standby = None
         self.retries = {"deferred": 0, "sent_after_wait": 0, "gave_up": 0}
         # Seconds to wait for the ACK of the reply in flight, by token. In memory only:
         # a restart settles every reply in flight as unconfirmed.
@@ -133,6 +135,8 @@ class Governor:
         the caller's work early. The savepoint joins that transaction, and when no
         transaction is open it commits on its own and leaves none open.
         """
+        if self.standby is not None and self.standby["event"].get("public_key") == key:
+            self.standby = None
         if self.deferred is None or self.deferred["event"].get("public_key") != key:
             return False
         self.deferred = None
@@ -386,6 +390,8 @@ class Governor:
         The command was dispatched when it arrived. Only the handoff is repeated.
         """
         job = self.deferred
+        if job is None and self.standby is not None and self.clock() >= self.standby["due"]:
+            job, self.standby = self.standby, None
         if job is None or self.clock() < job["due"]:
             return None
         self.deferred = None
@@ -399,37 +405,46 @@ class Governor:
         return job, self._attempt(job)
 
     def drop_deferred(self, reason):
-        job, self.deferred = self.deferred, None
+        job, self.deferred, self.standby = self.deferred, None, None
         if job is not None:
             self.suppress(reason)
         return job
 
-    def cancel_ping_fallback(self, *, tag=None):
-        """A newer DM or even a late matching ACK ends the one pending route check."""
-        job = self.deferred
-        if job and job.get("ping_fallback") and (tag is None or tag == job["direct_tag"]):
-            self.deferred = None
+    def cancel_flood_fallback(self, *, tag=None):
+        """A newer DM or even a late matching ACK ends the one pending flood."""
+        for slot in ("deferred", "standby"):
+            job = getattr(self, slot)
+            if job and job.get("flood_fallback") and (tag is None or tag == job["direct_tag"]):
+                setattr(self, slot, None)
 
-    def _queue_ping_fallback(self, job, due, tag=None):
-        """Use the normal deferred slot, carrying no measurements or original reply text."""
+    def _queue_flood_fallback(self, job, due, tag=None, stamp=None):
+        """Keep the same reply in the deferred slot, to be flooded as a companion floods a DM.
+
+        With no tag nothing was handed to the radio: the station holds no route, and the
+        reply is flooded once the PATH exchange has had its time. With a tag the directed
+        reply went out, and it is sent again, same words and timestamp, if no receipt comes.
+        """
         event = job["event"]
         if (due > event["received_at"] + DEFER_SECONDS or job["generation"] != self.tx_generation
-                or not ping_flood_allowed(self.db, self.clock())):
+                or not reply_flood_allowed(self.db, self.clock())):
             return False
-        ident = ping_fallback_id(event["request_id"])
-        retry = {k: event[k] for k in ("type", "via", "verified", "text", "public_key",
-                                     "recipient_key", "received_at", "_linktest_session") if k in event}
+        ident = flood_fallback_id(event["request_id"])
+        # The flood is one more transmission, never the start of another tour.
+        retry = {k: v for k, v in event.items() if k != "follow_ups"}
         retry["request_id"] = ident
-        self.deferred = dict(job, event=retry, request=request_digest(event["public_key"], ident),
-                             reply=Reply(PING_FALLBACK_REPLY), ping_fallback=True, direct_tag=tag,
-                             due=due, cause="PING fallback expired", tries=0)
+        flood = dict(job, event=retry, request=request_digest(event["public_key"], ident),
+                     flood_fallback=True, direct_tag=tag, stamp=stamp,
+                     due=due, cause="flood fallback expired", tries=0)
         if tag is None:
             # No radio handoff yet. A PATH can still arrive before the fallback quote.
-            self.deferred["initial_ping"] = job
+            flood["initial_ping"] = job
+            self.deferred = flood
+        else:
+            self.standby = flood
         return True
 
-    def manual_advert(self, companion_key, transport, request_id):
-        """Debit one operator-requested zero-hop advert before handing off. No ACK or retry."""
+    def manual_advert(self, companion_key, transport, request_id, flood=False):
+        """Debit one operator-requested advert before handing off: zero-hop, or flooded. No ACK or retry."""
         if (not self.config.allow_manual_advert or not self.help_armed(companion_key)
                 or not isinstance(request_id, str) or not re.fullmatch(r"[a-f0-9]{32}", request_id)):
             return "manual discovery disabled or disarmed"
@@ -441,10 +456,10 @@ class Governor:
         if reason:
             return self.suppress(reason)
         try:
-            quote = transport.manual_discovery("quote")
+            quote = transport.manual_discovery("quote", flood=flood)
         except (http.client.HTTPException, OSError, ValueError, RuntimeError):
             return self.suppress("discovery quote unavailable")
-        if (not isinstance(quote, dict) or quote.get("zero_hop") is not True
+        if (not isinstance(quote, dict) or quote.get("zero_hop") is not (not flood)
                 or quote.get("sender_public_key") != companion_key
                 or not isinstance(quote.get("quote_token"), str)
                 or not re.fullmatch(r"[a-f0-9]{32}", quote["quote_token"])):
@@ -476,15 +491,23 @@ class Governor:
         signature = hmac.digest(bytes.fromhex(self.config.manual_advert_key), statement.encode("ascii"),
                                 "sha256").hex()
         try:
-            result = transport.manual_discovery("send", quote, proof={"statement": statement, "signature": signature})
+            result = transport.manual_discovery("send", quote, proof={"statement": statement, "signature": signature},
+                                                flood=flood)
         except (http.client.HTTPException, OSError, ValueError, RuntimeError):
             result = None
+        if isinstance(result, dict) and result.get("sent") is False and result.get("untransmitted") is True:
+            # Only positive proof that nothing reached the radio permits a refund.
+            with immediate(self.db):
+                self.db.execute("DELETE FROM delivery_transactions WHERE token=? AND state='IN_FLIGHT'", (token,))
+            return self.suppress("declined before transmit")
         sent = (isinstance(result, dict) and result.get("sent") is True
-                and result.get("zero_hop") is True and result.get("sender_public_key") == companion_key)
+                and result.get("zero_hop") is (not flood) and result.get("sender_public_key") == companion_key)
         with self.db:
             self.db.execute("UPDATE delivery_transactions SET state=? WHERE token=?",
                             ("SUBMITTED" if sent else "UNKNOWN_DELIVERY", token))
-        return "submitted single local advert" if sent else "handoff uncertain"
+        if not sent:
+            return "handoff uncertain"
+        return "submitted single flood advert" if flood else "submitted single local advert"
 
     def send_live_help(self, event, companion_key, transport, mesh_summary=None, *, local_only=False):
         if not authorized_command(self.config, companion_key, event):
@@ -620,12 +643,15 @@ class Governor:
             job[k] for k in ("event", "companion_key", "transport", "reply", "request", "command",
                              "forget_sender", "linktest", "ration"))
         now, key, full = self.clock(), event["public_key"], self.config.live_commands
-        fallback = job.get("ping_fallback", False)
-        ping = (linktest and not fallback and event.get("via") == "dm" and event.get("text") == "LLM PING"
-                and not any(k in event for k in ("visitor", "shadow", "channel", "public_channel", "question")))
+        fallback = job.get("flood_fallback", False)
+        # Any private reply may be flooded once. A tour message, a route check and a public
+        # reply may not: the first follows a reply that arrived, and the others are floods.
+        ping = (full and not fallback and ration != "repath" and not job.get("follow_up")
+                and event.get("via", "dm") == "dm"
+                and not any(k in event for k in ("visitor", "shadow", "channel", "public_channel")))
         if linktest and not transport.accepts_linktest(event):
             return self.suppress("disconnected before reply")
-        if fallback and not ping_flood_allowed(self.db, now):
+        if fallback and not reply_flood_allowed(self.db, now):
             return self.suppress("command cooldown")
         job["tries"] += 1
         # The first try keeps the 30 s rule. Only a reply that was held may be older.
@@ -659,7 +685,8 @@ class Governor:
             return self._defer(job, reason, now, self._spacing_ends(key, now))
         if reason:
             return self.suppress(reason)
-        timestamp = int(now)
+        # A resend carries the directed reply's own timestamp, as the phone app's retry does.
+        timestamp = job["stamp"] if fallback and job.get("stamp") else int(now)
         scope = {"request_id": event["request_id"]} if full else {}
         if linktest:
             scope["linktest"] = True
@@ -667,7 +694,7 @@ class Governor:
         if repath:
             scope["repath"] = True
         if fallback:
-            scope["ping_fallback"] = True
+            scope["flood_fallback"] = True
         try:
             quote = transport.quote(key, reply.text, timestamp, **scope)
         except (http.client.HTTPException, OSError, ValueError, RuntimeError):
@@ -675,17 +702,20 @@ class Governor:
         now = self.clock()
         if not fresh(event["received_at"], now, max_age):
             return self.suppress("stale request")
-        reason = quote_reason(quote, self.config, now, repath=repath, ping_fallback=fallback)
+        reason = quote_reason(quote, self.config, now, repath=repath, flood_fallback=fallback)
         if reason == "unknown route" and full and not (fallback or repath or job.get("follow_up")):
-            # Wait for this contact's route on the original authenticated grant.
-            # Only PING may try a short encrypted flood.
+            # Wait for this contact's route on the original authenticated grant, and
+            # stand by to flood the reply if the PATH exchange brings none.
             job["requote"] = True
-            if ping and self._queue_ping_fallback(job, now):
+            if ping and self._queue_flood_fallback(job, now):
                 return DEFERRED
             return self._defer(job, reason, now)
-        if fallback and reason == "direct route available" and "initial_ping" in job:
-            return self._defer(job, reason, now)
-        if reason in (BUSY, AIRTIME, STRAINED) or (fallback and reason == "PING ACK pending"):
+        if (fallback and "initial_ping" in job
+                and reason in ("direct route available", "flood fallback unavailable")):
+            # A route arrived, or this radio has had its floods for now. The reply goes back
+            # to waiting for a route, as it did before a flood was possible.
+            return self._defer(job, "unknown route" if reason == "flood fallback unavailable" else reason, now)
+        if reason in (BUSY, AIRTIME, STRAINED) or (fallback and reason == "receipt pending"):
             # The station issued no quote and left the request open. A busy radio clears
             # in a moment. The repeater's own transmit limit clears as its rolling minute
             # moves on, so the reply waits for that too. A board that is short of memory,
@@ -702,7 +732,7 @@ class Governor:
                 reason = "kill switch"
             elif linktest and not transport.accepts_linktest(event):
                 reason = "disconnected before reply"
-            elif fallback and not ping_flood_allowed(self.db, now):
+            elif fallback and not reply_flood_allowed(self.db, now):
                 reason = "command cooldown"
             elif self._ack_tag_taken(tag):
                 reason = "ambiguous ACK tag"
@@ -729,7 +759,7 @@ class Governor:
                     )
                 self.db.execute("INSERT INTO live_help_receipts VALUES(?,?)", (token, tag))
                 if fallback:
-                    mark_ping_flood(self.db, now, token)
+                    mark_reply_flood(self.db, now, token)
                 if ration:
                     self.db.execute("INSERT INTO linktest_rations VALUES(?,?)", (token, ration))
                 if full and reply.consent:
@@ -763,7 +793,7 @@ class Governor:
             and result.get("sent") is True
             and result.get("is_flood") is (repath or fallback)
             and result.get("repath", False) is repath
-            and result.get("ping_fallback", False) is fallback
+            and result.get("flood_fallback", False) is fallback
             and valid_tag(result.get("expected_ack"))
             and result["expected_ack"] == tag
         ):
@@ -773,7 +803,7 @@ class Governor:
                 due = self.clock() + self.ack_waits[token]
                 self.ack_waits[token] = due - now
                 if ping:
-                    self._queue_ping_fallback(job, due, tag)
+                    self._queue_flood_fallback(job, due, tag, timestamp)
             with self.db:
                 self.db.execute("INSERT INTO live_verified_handoffs VALUES(?)", (token,))
                 if reply.opens_channel_trial:
@@ -789,7 +819,7 @@ class Governor:
                     "DELETE FROM delivery_transactions WHERE token=? AND state='IN_FLIGHT'", (token,)
                 ).rowcount
                 if refunded and fallback:
-                    release_ping_flood(self.db, token)
+                    release_reply_flood(self.db, token)
                 if refunded and held_state is not None:
                     self.db.execute(
                         "UPDATE held_messages SET state=? WHERE id=? AND public_key=? AND state='IN_FLIGHT'",

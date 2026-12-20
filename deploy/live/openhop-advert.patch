@@ -1,0 +1,48 @@
+--- a/repeater/engine.py
++++ b/repeater/engine.py
+@@ -303,6 +303,7 @@
+     directed_single_attempt = True
+     bot_channel_single_attempt = True
+     repath_single_attempt = True
++    flood_advert_single_attempt = True
+ 
+     async def __call__(
+         self, packet: Packet, metadata: Optional[dict] = None, local_transmission: bool = False
+@@ -498,7 +499,12 @@
+                                  or not fwd_pkt.is_route_flood() or fwd_pkt.get_path_hash_count() != 0
+                                  or getattr(result, "extras", ())):
+                 return False
+-            single_guard = directed_guard or bot_guard or repath_guard
++            advert_guard = metadata.get("_advert_guard") if local_transmission else None
++            if advert_guard and (directed_guard or bot_guard or repath_guard or fanout
++                                 or fwd_pkt.get_payload_type() != 4 or not fwd_pkt.is_route_flood()
++                                 or fwd_pkt.get_path_hash_count() != 0 or getattr(result, "extras", ())):
++                return False
++            single_guard = directed_guard or bot_guard or repath_guard or advert_guard
+             extra_tx_tasks = []
+             for extra_pkt, extra_delay in getattr(result, "extras", ()):
+                 if fanout:
+--- a/repeater/packet_router.py
++++ b/repeater/packet_router.py
+@@ -441,6 +441,7 @@
+         directed_guard=None,
+         bot_channel_guard=None,
+         repath_guard=None,
++        advert_guard=None,
+     ):
+         dispatcher = getattr(self.daemon, "dispatcher", None)
+         wait_crc = None
+@@ -472,6 +473,13 @@
+                         or packet.get_path_hash_count() != 0):
+                     return False
+                 metadata["_repath_guard"] = repath_guard
++            if advert_guard is not None:
++                if (directed_guard is not None or bot_channel_guard is not None or repath_guard is not None
++                        or not callable(advert_guard) or self._inject_lock.locked() or wait_for_ack
++                        or packet.get_payload_type() != 4 or not packet.is_route_flood()
++                        or packet.get_path_hash_count() != 0):
++                    return False
++                metadata["_advert_guard"] = advert_guard
+ 
+             # Tag the originating companion before anything reaches the air: enqueue()
+             # is a bare queue.put, so the packet itself is the only carrier that

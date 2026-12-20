@@ -112,6 +112,21 @@ On a command station also check `systemctl is-active openhop-repeater mesh-edge-
 
 Use `python3 -m mesh_edge mode PASSIVE` as the service user for diagnostics only, `OFF` to stop sampling or `SHADOW` for evaluation without live replies. Changes persist. Returning to the commissioned `PILOT` or `ENABLED` mode starts disarmed. The [optional GUI](GUI.md) exposes mode controls.
 
+## Advertise the companion
+
+Handsets learn the companion's name and key from its advert. The operator's advert stays off until the station policy allows it. From staged source, `sudo bash deploy/live/update_commands.sh --manual-discovery on` enables it and restarts the repeater. Use `off` to remove it.
+
+While replies are armed, run one of these from the active release as the service user.
+
+```sh
+python3 -m mesh_edge advert             # flood routed: repeaters pass it across the mesh
+python3 -m mesh_edge advert --zero-hop  # direct neighbors only
+```
+
+Each advert is a single transmission with no retry. It carries the companion's name and never a location. It counts against the same daily budget, 10-minute limits and airtime checks as a reply, and two adverts must be `cooldown_seconds` apart. A busy station spends nothing: the command asks again for up to 30 seconds, or for the time given with `--wait SECONDS`.
+
+`submitted single flood advert` means the radio took the packet. `handoff uncertain` means the advert may or may not have gone out. The debit stands and the command does not repeat it. The command exits nonzero unless an advert was submitted. The [optional GUI](GUI.md) offers the zero-hop advert as **Review discovery advert**.
+
 ## Restore on boot
 
 Command installations use temporary systemd mounts. After a clean reboot, `sudo /opt/mesh-edge/resume-commands` restores a previously installed command release disarmed. For automatic recovery with a commissioned live link-test feed, first verify `linktest_stage` and the visitor permissions. From the active release, the following commands arm replies now and remember approval for that policy.
@@ -131,6 +146,6 @@ Commissioning changes require fresh approval. Use `pilot kill` to revoke it and 
 
 **Restore the previous visitor limits before rolling back the software.** If you changed the [reply limits](#visitor-reply-limits), run the four commands again with the values you recorded and verify them with `visitors status`. Older releases can reject the higher ten-minute or daily settings on startup.
 
-For a command upgrade, keep the release and any directory referenced by the repeater's systemd mounts. Use the exact `previous/rollback.sh` printed by the updater or found under the active release, after reviewing it. Run it with sudo during a maintenance window. It restores the predecessor disarmed and retains the database and airtime ledger. Verify status again. A rollback cannot recover previously deleted data.
+For a command upgrade, keep the release and any directory referenced by the repeater's systemd mounts. Use the exact `previous/rollback.sh` printed by the updater or found under the active release, after reviewing it. Run it with sudo during a maintenance window. It restores the predecessor disarmed and retains the database and airtime ledger. Verify status again. A rollback cannot recover previously deleted data. A predecessor from before the paired second radio had its own limits counts that radio's replies in the visitors' shared limits, so after a busy day with it, a rollback can refuse visitors until those replies are a day old.
 
 For the standalone passive observer, `sudo systemctl disable --now mesh-edge mesh-edge-archive` stops both units. Preserve private state only as appropriate for your retention policy. Expiration needs a running worker. See [security](SECURITY.md) for handling credentials and [GUI rollback](GUI.md) for the independently installed panels.

@@ -128,6 +128,10 @@ class BotIngress:
         item = self.pending.pop(digest, None)
         if item and self.sub.active():
             self.publish(item[0])
+        if item and item[0].get("via") == "dm" and digest not in self.sub.bot_dm_grants.entries:
+            # Remembered while its copies came in (pilot_events.on_dm), and given nothing after
+            # all: a retry of it is a request of its own.
+            self.sub.messages.forget(digest)
 
     def publish(self, event):
         # Give the existing pilot's control and privacy commands priority. A

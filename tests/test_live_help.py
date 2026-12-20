@@ -8,7 +8,7 @@ from unittest.mock import patch
 from mesh_edge.commands import Commands
 from mesh_edge.config import Config
 from mesh_edge.governor import Governor
-from mesh_edge.live_help import HELP_TEXT, LiveHelp
+from mesh_edge.live_help import ACK_WINDOW, HELP_TEXT, LiveHelp
 from mesh_edge.pilot import PilotSession
 from mesh_edge.storage import connect
 
@@ -76,7 +76,7 @@ class LiveHelpTests(unittest.TestCase):
         self.restart()
         self.help.arm()
         calls = []
-        def discovery(op, quote=None, *, proof=None):
+        def discovery(op, quote=None, *, proof=None, flood=False):
             calls.append(op)
             if op == "send":
                 row = self.db.execute("SELECT token FROM manual_advert_receipts").fetchone()
@@ -103,7 +103,7 @@ class LiveHelpTests(unittest.TestCase):
         self.restart()
         self.help.arm()
         operations = []
-        def discovery(op, quote=None, *, proof=None):
+        def discovery(op, quote=None, *, proof=None, flood=False):
             operations.append(op)
             return {"zero_hop": True, "quote_token": "5f"*16, "sender_public_key": CONSOLE,
                     "resources_ok": True, "queue_clear": True, "estimated_ms": 300,
@@ -117,6 +117,57 @@ class LiveHelpTests(unittest.TestCase):
         with patch.object(self.governor, "help_armed", side_effect=armed):
             self.assertEqual(self.governor.manual_advert(CONSOLE, self.stub, "b" * 32), "kill switch")
         self.assertEqual(operations, ["quote"])
+
+    def advert_station(self, send=None):
+        """A station that quotes the route it is asked for and answers each send from `send`."""
+        self.config = self.config.updated({"live_commands": True, "allow_manual_advert": True,
+                                           "manual_advert_key": "81"*32})
+        self.restart()
+        self.help.arm()
+        calls = []
+        def discovery(op, quote=None, *, proof=None, flood=False):
+            calls.append((op, flood))
+            answer = {"zero_hop": not flood, "sender_public_key": CONSOLE}
+            if op == "send":
+                return answer | (send.pop(0) if send else {"sent": True})
+            return answer | {"quote_token": "5f"*16, "resources_ok": True, "queue_clear": True,
+                             "estimated_ms": 300, "local_tx_pct": 0, "observed_at": self.now}
+        self.stub.manual_discovery = discovery
+        return calls
+
+    def test_operator_advert_floods_only_when_asked_and_the_station_names_that_route(self):
+        calls = self.advert_station()
+        self.assertEqual(self.governor.manual_advert(CONSOLE, self.stub, "a" * 32, flood=True),
+                         "submitted single flood advert")
+        self.assertEqual(calls, [("quote", True), ("send", True)])
+        self.assertEqual(self.db.execute("SELECT state FROM delivery_transactions").fetchone()[0], "SUBMITTED")
+        self.now += 61
+        self.assertEqual(self.governor.manual_advert(CONSOLE, self.stub, "b" * 32), "submitted single local advert")
+        self.assertEqual(calls[2:], [("quote", False), ("send", False)])
+        # A station that quotes or reports the other route is not believed, in either direction.
+        for flood in (True, False):
+            self.now += 61
+            real = self.stub.manual_discovery
+            self.stub.manual_discovery = lambda op, quote=None, *, proof=None, flood=False: real(
+                op, quote, proof=proof, flood=not flood)
+            self.assertEqual(self.governor.manual_advert(CONSOLE, self.stub, f"c{int(flood)}" * 16, flood=flood),
+                             "unverified discovery quote")
+            self.stub.manual_discovery = real
+        self.assertEqual(self.db.execute("SELECT count(*) FROM manual_advert_receipts").fetchone()[0], 2)
+
+    def test_operator_advert_the_station_never_transmitted_is_refunded_and_can_be_offered_again(self):
+        calls = self.advert_station(send=[{"sent": False, "untransmitted": True}, {"sent": False}])
+        request = "d" * 32
+        self.assertEqual(self.governor.manual_advert(CONSOLE, self.stub, request, flood=True),
+                         "declined before transmit")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM delivery_transactions").fetchone()[0], 0)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM manual_advert_receipts").fetchone()[0], 0)
+        # No debit and no cooldown: the same request is taken again at once. Without the station's
+        # word that nothing was sent, the debit stands and the request is spent.
+        self.assertEqual(self.governor.manual_advert(CONSOLE, self.stub, request, flood=True), "handoff uncertain")
+        self.assertEqual(self.governor.manual_advert(CONSOLE, self.stub, request, flood=True), "duplicate request")
+        self.assertEqual(calls, [("quote", True), ("send", True)] * 2)
+        self.assertEqual(self.db.execute("SELECT state FROM delivery_transactions").fetchone()[0], "UNKNOWN_DELIVERY")
 
     def dm(self, **fields):
         self.sequence += 1
@@ -208,7 +259,7 @@ class LiveHelpTests(unittest.TestCase):
         self.stub.on_send = delayed_handoff
         self.assertEqual(self.help.handle(self.dm()), "IN_FLIGHT")
         self.assertEqual(self.db.execute("SELECT created FROM delivery_transactions").fetchone()[0], tag)
-        self.now += 19
+        self.now += ACK_WINDOW - 1
         self.governor.prune()
         self.assertEqual(self.help.status()["last_delivery_state"], "IN_FLIGHT")
         arrived = self.now

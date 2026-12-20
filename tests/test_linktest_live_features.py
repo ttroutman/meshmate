@@ -51,14 +51,81 @@ class LiveLinkFeatures(unittest.TestCase):
             self.assertEqual(reply.note_room, 0)
         self.assertIn("0000>0001", self.bot.preview("LLM PATH", **dm).text)
         channel = self.bot.preview("LLM PING", observation=obs, **self.chan)
-        self.assertIn("@[Tester] Pong via 10 repeaters. I heard the last one", channel.text)
+        self.assertIn("@[Tester] Pong via 10 repeaters (0000>0001>", channel.text)
+        self.assertIn("SNR +3.25 dB is 0009's, not yours.", channel.text)
+
+    def test_a_measured_dm_reply_is_as_long_as_delivery_to_that_radio_allows(self):
+        names = {"a57e" + "00" * 30: {"name": "Ridge"}, "06be" + "00" * 30: {"name": "Barn"}}
+        relayed = Observation("relayed", 2, 11.75, -80.0, "site", ("a57e", "06be"))
+        saved = Observation("unknown", None, 11.75, -80.0, "site")
+
+        def said(text, obs, delivery, **more):
+            self.now += 700
+            reply = self.bot.preview(text, observation=obs, context={"repeaters": names}, commit=False,
+                                     delivery=delivery, **(self.dm | {"limit_bytes": 150} | more))
+            self.assertEqual(reply.action, "preview", (text, delivery))
+            # The pointer to HELP that a first reply carries when there is room is not the reading.
+            return reply.text.removesuffix(prompt.DM_HINT)
+
+        # A confirmed reply and none unconfirmed: the full reading, with the repeaters' names.
+        self.assertEqual(said("ping", relayed, "confirmed"),
+                         "Pong via 2 repeaters (a57e Ridge>06be Barn). SNR +11.75 dB is 06be's signal, not yours.")
+        # Over a saved path no tier says to reset it: PATH does, when the route is asked for.
+        self.assertEqual(said("ping", saved, "confirmed"),
+                         "Pong. SNR +11.75 dB, but this DM used a saved path, so I can't tell if I heard you or a "
+                         "repeater.")
+        # Nothing known: five cipher blocks. Each still says whose the reading is, or may be.
+        for text, obs, want in (
+                ("ping", relayed, "Pong via 2 repeaters (a57e>06be). SNR +11.75 dB is 06be's, not yours."),
+                ("how do i sound", relayed, "Signal: via 2 repeaters (a57e>06be). SNR +11.75 dB is 06be's, not yours."),
+                ("ping", saved, "Pong. SNR +11.75 dB, yours or a repeater's: a saved path hides which."),
+                ("radio check", saved, "Signal: SNR +11.75 dB, yours or a repeater's: a saved path hides which."),
+                # Four repeaters: the count goes before the IDs and the repeater the reading is of.
+                ("ping", Observation("relayed", 4, -10.25, -110.0, "site", ("a57e", "06be", "1234", "5678")),
+                 "Pong via a57e>06be>1234>5678. SNR -10.25 dB is 5678's, not yours.")):
+            reply = said(text, obs, None)
+            self.assertEqual(reply, want)
+            self.assertLessEqual(len(reply.encode()), 75)
+        # A route that was read is what was asked for, and is given in full. One that was not
+        # is said in five blocks.
+        self.assertEqual(said("path", relayed, None), "you>a57e Ridge>06be Barn>me: 2 repeaters")
+        self.assertEqual(said("path", saved, None), "Route not visible over a saved path. Reset Path, then send path.")
+        self.assertEqual(said("path", saved, "confirmed"), "I can't see the route: a DM over a saved path arrives "
+                                                           "without it. Reset Path on my contact, then send path.")
+        # A reply went unconfirmed: three cipher blocks for a reading, whatever the route.
+        for text, obs, want in (
+                ("ping", relayed, "Pong via a57e>06be. Last hop SNR +11.75 dB."),
+                ("how do i sound", relayed, "Signal: 2 hops. Last hop SNR +11.75 dB."),
+                ("ping", saved, "Pong. SNR +11.75 dB, yours or a repeater's."),
+                ("radio check", saved, "Signal: SNR +11.75 dB, maybe a repeater's."),
+                ("ping", Observation("unknown", None, None, None, "site"), "Pong. No reading. Reset Path, then ping."),
+                ("ping", Observation("relayed", 3, -3.0, -110.0, "site"), "Pong, 3 repeaters. Last hop SNR -3.0 dB."),
+                ("ping", Observation("direct", 0, 11.75, -80.0, "site"), "Pong, direct. I hear you at SNR +11.75 dB.")):
+            reply = said(text, obs, "missed")
+            self.assertEqual(reply, want)
+            self.assertLessEqual(len(reply.encode()), 43)
+        # A route is cut to five blocks, not three.
+        self.assertEqual(said("path", relayed, "missed"), "you>a57e Ridge>06be Barn>me: 2 repeaters")
+        self.assertEqual(said("path", saved, "missed"), "Saved path hides route. Reset Path, resend.")
+        self.assertEqual(said("how many hops was that", Observation("relayed", 10, 3.25, -95.0, "site",
+                                                                    tuple(f"{i:06x}" for i in range(10))), "missed"),
+                         "Route: you>000000>000001>000002>000003>...>me: 10 repeaters, 6 not shown")
+        # A message heard with no repeater between is answered in full whatever is known, and a
+        # reply on the channel is not a DM to anyone.
+        direct = Observation("direct", 0, -6.0, -110.0, "site")
+        self.assertEqual(said("ping", direct, None), said("ping", direct, "confirmed"))
+        self.assertEqual(said("ping", direct, None), "Pong, direct. I hear you at SNR -6.0 dB. | How you hear me may differ.")
+        self.now += 700
+        channel = self.bot.preview("LLM PING", observation=relayed, context={"repeaters": names}, delivery="missed",
+                                   **(self.chan | {"limit_bytes": 150}))
+        self.assertIn("(a57e Ridge>06be Barn). SNR +11.75 dB is 06be's signal, not yours.", channel.text)
 
     def test_short_ping_threshold_and_missing_signal(self):
         def ping(hops, snr, limit=150):
             obs = Observation("relayed", hops, snr, None, None)
             return self.bot.preview("PING", observation=obs, **(self.dm | {"limit_bytes": limit}))
 
-        self.assertIn("I heard the last one", ping(5, -3).text)
+        self.assertEqual(ping(5, -3).text, "Pong via 5 repeaters. SNR -3.0 dB is the last one's signal, not yours.")
         self.assertEqual(ping(6, -3).text, "Pong, 6 repeaters. Last hop SNR -3.0 dB.")
         self.assertEqual(ping(6, None).text, "Pong, 6 repeaters.")
         self.assertEqual(ping(6, -3, 25).text, "Pong, 6 repeaters.")
@@ -204,9 +271,10 @@ class LiveLinkFeatures(unittest.TestCase):
             self.assertEqual(safe_options(p.facts,p.note_room),())
 
     def test_note_is_the_first_that_applies_in_a_fixed_order_and_is_the_same_every_time(self):
-        def notes(context=None, obs=self.obs, cmd="ping"):
+        def notes(context=None, obs=self.obs, cmd="ping", delivery="confirmed"):
             self.now += 700
-            p=self.bot.preview(cmd,observation=obs,context=context,commit=False,**(self.dm|{"limit_bytes":150}))
+            p=self.bot.preview(cmd,observation=obs,context=context,commit=False,delivery=delivery,
+                               **(self.dm|{"limit_bytes":150}))
             return p, safe_options(p.facts,p.note_room)
 
         p,options=notes()
@@ -226,6 +294,9 @@ class LiveLinkFeatures(unittest.TestCase):
         noisy={"noise_dbm":-100,"noise_median_7d_dbm":-110}
         self.assertEqual(notes(noisy)[1][0],"Noise is raised here, so weak signals are harder to hear.")
         self.assertEqual(notes(noisy,relayed)[1],("Noise is raised here, so weak signals are harder to hear.",))
+        # A relayed reading has room for a note only once a reply to that radio was confirmed.
+        self.assertEqual(notes(noisy,relayed,delivery=None)[1],())
+        self.assertEqual(notes(noisy,delivery=None)[1][0],"Noise is raised here, so weak signals are harder to hear.")
         # The health line states the raised noise itself, so no note repeats it.
         p,options=notes(noisy,cmd="health")
         self.assertIn("10 dB above its 7-day median",p.text)

@@ -7,7 +7,7 @@ from unittest.mock import patch
 from mesh_edge.commands import Commands
 from mesh_edge.config import Config
 from mesh_edge.governor import Governor
-from mesh_edge.live_help import BUSY, LiveHelp
+from mesh_edge.live_help import ACK_WINDOW, BUSY, LiveHelp
 from mesh_edge.pilot import PilotSession
 from mesh_edge.storage import connect
 from tests.test_live_commands import RequestTransport
@@ -167,21 +167,21 @@ class ConsentDeliveryTests(unittest.TestCase):
             session.connected, session.generation = True, 1
             self.assertEqual(self.dm("REG", ack=False)[0], "IN_FLIGHT")
             handed, tag = self.now, self.transport.handoffs[-1][2]
-            self.now += 18
+            self.now += ACK_WINDOW - 2
 
             def sync():
-                if self.now != handed + 18:
+                if self.now != handed + ACK_WINDOW - 2:
                     return
                 # Both queues receive events while the worker waits on HTTP.
-                # Processing resumes after the 20-second ACK deadline.
-                receipt = dict(type="ack", tag=tag, received_at=handed + 19)
+                # Processing resumes after the ACK deadline.
+                receipt = dict(type="ack", tag=tag, received_at=handed + ACK_WINDOW - 1)
                 if yes_after_ack:
                     session.queue_receipt(receipt)
                     self.now += 2
                 session.events.put_nowait((1, time.monotonic(), self.event("YES")))
                 if not yes_after_ack:
                     session.queue_receipt(receipt)
-                self.now = handed + 21
+                self.now = handed + ACK_WINDOW + 1
 
             with patch.object(session, "_sync_wywo", side_effect=sync):
                 session.drain()

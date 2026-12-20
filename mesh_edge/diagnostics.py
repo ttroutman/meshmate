@@ -34,6 +34,7 @@ METRICS = {
     "direct_rssi_dbm": ("dBm", "measured", 1),
     "observed_hop_count": ("hops", "decoded", 1),
     "observed_repeaters": ("identities / 24 h", "observed", 0),
+    "direct_companions": ("companion identities heard directly / 24 h", "observed", 0),
     "uptime_seconds": ("s", "measured", 0),
     "queue_depth": ("packets", "measured", 0),
     "router_queue_depth": ("packets in local RX router queue", "measured", 0),

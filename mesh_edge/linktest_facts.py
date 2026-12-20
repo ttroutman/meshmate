@@ -299,6 +299,44 @@ def _repeaters(route, usual, index, now, ambiguous):
 
 # What a DM over a saved path leaves open. The reading may be the sender's or a repeater's.
 SAVED = "this DM used a saved path, so I can't tell if I heard you or a repeater."
+# The longer a packet is on the air, the less often it survives a weak hop: on December 14
+# short packets reached a handset in a car when the 86 to 134-byte replies did not. So the
+# length of a measured reply follows what is known about delivery to that radio in the last
+# ten minutes (delivery(), below):
+#   a reply was confirmed and none went unconfirmed   the full reply, as for a radio heard
+#                                                     with no repeater between
+#   nothing is known, and the message was relayed     a reading in five cipher blocks (84 bytes
+#   or came over a saved path                         of payload); a route in full when it was
+#                                                     read, and in five when it was not
+#   a reply went unconfirmed                          a reading in three cipher blocks (52 bytes):
+#                                                     the route and the figure, in the fewest
+#                                                     words; a route in five
+FAR_LIMIT = 75
+COMPACT_LIMIT = 43
+DELIVERY_SECONDS = 600
+
+
+def delivery(db, table, column, who, now):
+    """How replies to one radio fared in the last ten minutes: "missed", "confirmed" or None.
+
+    table and column name the ledger and its radio column. They come from this code, never
+    from a message.
+    """
+    missed, confirmed = db.execute(
+        f"""SELECT count(CASE WHEN state='UNKNOWN_DELIVERY' THEN 1 END),
+                   count(CASE WHEN state='ACKNOWLEDGED' THEN 1 END)
+            FROM {table} WHERE {column}=? AND created>?""", (who, now - DELIVERY_SECONDS)).fetchone()
+    return "missed" if missed else "confirmed" if confirmed else None
+
+
+def far(obs):
+    """True unless this message was heard as a flood with no repeater between."""
+    return obs is None or _route(obs.route, obs.hops, obs.path_hashes)[0] != "direct"
+
+
+def unread(obs):
+    """True when this message's route could not be read: a saved path, or no usable record."""
+    return obs is None or _route(obs.route, obs.hops, obs.path_hashes)[0] == "unknown"
 
 
 def _signed(snr):
@@ -351,35 +389,59 @@ def _shown(cmd, route, snr, labels, total, limit, *, saved=False, grade=""):
                 candidates = [f"{head} No signal reading came with your message.", head]
             else:
                 heard = f"{head} I hear you at SNR {_signed(snr)}"
-                candidates = [f"{heard}{grade}.", f"{heard}.", head]
+                candidates = [f"{heard}{grade}.", f"{heard}.", f"{head} SNR {_signed(snr)}.", head]
         elif label == "relayed":
             via = (("Pong, relayed" if pong else "Signal: relayed") if n is None
                    else ("Pong" if pong else "Signal:") + f" via {_via(n)}")
 
-            def metric(last=""):
+            def metric(last="", word=" signal"):
+                # The reading is of the last repeater's transmission, and says whose it is.
                 if snr is None:
                     return ""
-                who = "it" if n == 1 else "the last repeater" if n is None else "the last one"
-                named = f", {last}," if last and n != 1 else ""
-                return f" I heard {who}{named} at SNR {_signed(snr)}: its signal, not yours."
+                if n == 1:
+                    whose, word = "its", " signal"
+                else:
+                    whose = f"{last}'s" if last else "the last repeater's" if n is None else "the last one's"
+                return f" SNR {_signed(snr)} is {whose}{word}, not yours."
 
+            short = "Pong" if pong else "Signal:"
             candidates = []
             if path:
-                candidates.extend(f"{via} ({'>'.join(parts)}).{metric(parts[-1])}" for parts in (labels, path))
-                candidates.append(f"{via} ({'>'.join(path)}).{metric()}")
-            candidates.extend((f"{via}.{metric()}", f"{via}."))
+                candidates.extend(f"{via} ({'>'.join(parts)}).{metric(path[-1])}" for parts in (labels, path))
+                candidates.append(f"{via} ({'>'.join(path)}).{metric(path[-1], '')}")
+                if snr is not None:
+                    # The route and whose the reading is, without the count.
+                    candidates.append(f"{short} via {'>'.join(path)}.{metric(path[-1], '')}")
+            candidates.extend((f"{via}.{metric()}", f"{via}.{metric(word='')}"))
+            if snr is not None:
+                # The shortest that still give the reading and say whose it is, in the words
+                # of compact_ping.
+                if path:
+                    candidates.append(f"{short} via {'>'.join(path)}. Last hop SNR {_signed(snr)}.")
+                candidates.extend((f"{short}, " if pong else f"{short} ") + f"{count}. Last hop SNR {_signed(snr)}."
+                                  for count in dict.fromkeys((_via(n), _hop_count(n), "relayed")))
+            candidates.append(f"{via}.")
         else:
             start = "Pong." if pong else "Signal:"
             bare = "Pong." if pong else "Signal: no reading."
             if saved and snr is not None:
+                # Each says the reading may be a repeater's. None says to reset the path: a
+                # reset makes the radio flood its next DM, and the PATH return then leaves the
+                # radio on the path of whichever copy arrived first, so a radio told so on every
+                # PING would never keep a route for long. PATH says how to see the route.
                 reading = f"{start} SNR {_signed(snr)}"
-                candidates = [f"{reading}, but {SAVED} {RESET}, then ping.",
-                              f"{reading}, yours or a repeater's: a saved path hides which. {RESET}, then ping.",
-                              f"{reading}. Saved path: {RESET}, then ping.", f"{reading}."]
+                candidates = [f"{reading}, but {SAVED}",
+                              f"{reading}, yours or a repeater's: a saved path hides which.",
+                              f"{reading}, yours or a repeater's (saved path).",
+                              f"{reading}, yours or a repeater's.", f"{reading}, maybe a repeater's.",
+                              f"{reading}."]
             elif saved:
+                # No reading at all. A flooded PING brings one, and the route with it.
                 none = "No signal reading came with your message" if pong else "no reading came with your message"
+                little = "No reading" if pong else "no reading"
                 candidates = [f"{start} {none}, and this DM used a saved path. {RESET}, then ping.",
-                              f"{bare} {RESET}, then ping.", bare]
+                              f"{start} {little}. Saved path: Reset Path, then ping.",
+                              f"{start} {little}. Reset Path, then ping.", bare]
             elif snr is not None:
                 reading = f"{start} SNR {_signed(snr)}"
                 candidates = [f"{reading}, but I could not read the route, so I can't tell whose signal that is.",
@@ -415,6 +477,7 @@ def _shown(cmd, route, snr, labels, total, limit, *, saved=False, grade=""):
         elif saved:
             candidates = [f"I can't see the route: a DM over a saved path arrives without it. {RESET}, then send path.",
                           "Route not visible over a saved path. Reset Path, then send path.",
+                          "Saved path hides route. Reset Path, resend.",
                           (lead or "Path: ") + "route unknown"]
         else:
             candidates = ["I could not read the route of this message.", (lead or "Path: ") + "route unknown"]

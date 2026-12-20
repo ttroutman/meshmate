@@ -1,6 +1,7 @@
 """One-contact pilot responder. The governor owns each transport handoff."""
 
 import hashlib
+import json
 import math
 import re
 
@@ -11,57 +12,68 @@ from .tour import FollowUps
 HELP_TEXT = "G3-Console pilot. HELP is the only live command. Link reports, mesh health and held replies are offline."
 HEX_KEY = re.compile(r"[0-9a-f]{64}")
 # How long one reply may wait for its ACK. Until then no other reply is sent, so a
-# lost ACK must not hold the station for long. 20 s covers routes of up to four or five
-# hops. A longer route gets the firmware's own timeout for it (ack_wait), up to the maximum.
-ACK_WINDOW = 20
+# lost ACK must not hold the station for long, and a reply that got no receipt is flooded
+# when this time is up. 10 s covers routes of up to two hops. A longer route gets the
+# firmware's own timeout for it (ack_wait), up to the maximum.
+ACK_WINDOW = 10
 ACK_WINDOW_MAX = 120
 BUSY = "queue busy or unsupported radio mode"
 # The worker's own guard found the board short of memory, warm or loaded before it asked the
 # station for a quote (OpenHopPilot.quote in mesh_edge/live_openhop.py). Such a moment passes,
 # so the reply waits for it like it waits for a busy radio.
 STRAINED = "board under load"
-PING_FALLBACK_REPLY = "Pong."
-PING_FLOOD_SECONDS = 600
+# A reply is flooded the way a companion radio floods a DM: when the station holds no route to
+# the person, and once more when a directed reply got no receipt. deploy/live/pilot_requests.py
+# holds the same numbers and the same id function, and the station enforces them. The worker
+# checks first so that it debits nothing for a flood the station would refuse.
+FLOOD_WINDOW = 600
+FLOODS_ALL = 12
 
 
-def ping_fallback_id(request_id):
+def flood_fallback_id(request_id):
     """The same single-use opportunity as on the radio, separate from the directed send."""
-    return hashlib.sha256(f"{request_id}:ping-fallback".encode("ascii")).hexdigest()
+    return hashlib.sha256(f"{request_id}:flood-fallback".encode("ascii")).hexdigest()
 
 
-def ping_flood_allowed(db, now):
-    """One shared cooldown, including after a worker restart. A backwards clock keeps it closed."""
-    row = db.execute("SELECT value FROM settings WHERE key='last_ping_flood'").fetchone()
+def _floods(db, now):
+    """[(time, token)] of the flooded replies in the last ten minutes. A damaged record closes the limit."""
+    row = db.execute("SELECT value FROM settings WHERE key='reply_floods'").fetchone()
     if row is None:
-        return True
+        return []
     try:
-        last = float(row[0])
+        kept = [(float(at), str(token)) for at, token in json.loads(row[0])]
     except (ValueError, TypeError):
+        return None
+    if not all(math.isfinite(at) for at, _ in kept):
+        return None
+    # A clock that went backwards keeps an entry until its own window has passed.
+    return [(at, token) for at, token in kept if now - at < FLOOD_WINDOW]
+
+
+def reply_flood_allowed(db, now):
+    """The station-wide limit, kept across a worker restart."""
+    kept = _floods(db, now)
+    return kept is not None and len(kept) < FLOODS_ALL
+
+
+def mark_reply_flood(db, now, token):
+    """Count one flood in the same transaction as its transmission debit."""
+    kept = (_floods(db, now) or [])[-FLOODS_ALL:] + [(now, token)]
+    db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('reply_floods',?)", (json.dumps(kept),))
+
+
+def release_reply_flood(db, token):
+    """Take back only the matching unsent attempt, in the transaction that removes its debit."""
+    row = db.execute("SELECT value FROM settings WHERE key='reply_floods'").fetchone()
+    try:
+        kept = json.loads(row[0]) if row else []
+        left = [entry for entry in kept if entry[1] != token]
+    except (ValueError, TypeError, IndexError):
         return False
-    return math.isfinite(last) and now - last >= PING_FLOOD_SECONDS
-
-
-def _ping_slot(db):
-    # Only the timestamp survives a restart. A new connection has no authority
-    # to refund the previous worker's unresolved attempt.
-    db.execute("""CREATE TEMP TABLE IF NOT EXISTS ping_flood_reservation(
-                  slot INTEGER PRIMARY KEY, token TEXT NOT NULL, stamp TEXT NOT NULL)""")
-
-
-def mark_ping_flood(db, now, token):
-    """Reserve the shared cooldown in the same transaction as the transmission debit."""
-    _ping_slot(db)
-    db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('last_ping_flood',?)", (str(now),))
-    db.execute("INSERT OR REPLACE INTO ping_flood_reservation VALUES(1,?,?)", (token, str(now)))
-
-
-def release_ping_flood(db, token):
-    """Refund only the matching unsent attempt, in the transaction that removes its debit."""
-    _ping_slot(db)
-    removed = db.execute("""DELETE FROM settings WHERE key='last_ping_flood'
-                            AND value=(SELECT stamp FROM ping_flood_reservation WHERE token=?)""", (token,))
-    db.execute("DELETE FROM ping_flood_reservation WHERE token=?", (token,))
-    return bool(removed.rowcount)
+    if len(left) == len(kept):
+        return False
+    db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('reply_floods',?)", (json.dumps(left),))
+    return True
 
 
 def binding(config, companion_key):
@@ -114,7 +126,7 @@ def ack_wait(quote):
 
     The station's quote carries the firmware's own direct-send timeout for the
     route, which grows by about three seconds a hop for a full reply. A fixed
-    20 s would call an ACK over six or more hops lost while it was still on
+    10 s would call an ACK over three or more hops lost while it was still on
     its way: a consent question would then never count as delivered. Never
     less than ACK_WINDOW, never more than ACK_WINDOW_MAX.
     """
@@ -138,16 +150,16 @@ def ack_received_in_time(received_at, now, created, deadline):
     return type(arrived) in (int, float) and created <= arrived <= now and arrived < deadline
 
 
-def quote_reason(quote, config, now, *, repath=False, ping_fallback=False):
+def quote_reason(quote, config, now, *, repath=False, flood_fallback=False):
     if isinstance(quote, dict) and "refusal" in quote:
         # Keep aggregate suppression reasons bounded and free of untrusted text.
         refusal = quote["refusal"]
         known = (
             "unknown contact",
             "unknown route",
-            "PING ACK pending",
+            "receipt pending",
             "direct route available",
-            "PING fallback unavailable",
+            "flood fallback unavailable",
             "inconsistent contact route",
             "single radio required",
             "radio unavailable",
@@ -163,11 +175,11 @@ def quote_reason(quote, config, now, *, repath=False, ping_fallback=False):
             "packet or ACK ambiguity",
         )
         return refusal if refusal in known else "transport declined quote"
-    flood = repath or ping_fallback
-    if (not isinstance(quote, dict) or (repath and ping_fallback)
+    flood = repath or flood_fallback
+    if (not isinstance(quote, dict) or (repath and flood_fallback)
             or quote.get("learned_directed") is not (not flood)
             or quote.get("is_flood", False) is not flood or quote.get("repath", False) is not repath
-            or quote.get("ping_fallback", False) is not ping_fallback):
+            or quote.get("flood_fallback", False) is not flood_fallback):
         return "unknown outbound route"
     reason = load_reason(quote, config, now)
     if reason:
@@ -269,7 +281,7 @@ class LiveHelp:
             if row is None or not ack_received_in_time(received_at, now, row["created"], math.inf):
                 return False
             # A matching late ACK still stops a waiting recovery Pong, even after expiry.
-            self.governor.cancel_ping_fallback(tag=tag)
+            self.governor.cancel_flood_fallback(tag=tag)
             if row["state"] != "IN_FLIGHT":
                 return False
             wait = self.governor.ack_waits.get(row["token"], ACK_WINDOW)

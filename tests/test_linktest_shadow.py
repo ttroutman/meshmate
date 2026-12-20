@@ -50,7 +50,7 @@ class WorkerShadowTests(unittest.TestCase):
             self.s.native(self.event("PATH"))
             self.assertEqual(len(self.s.store.history(self.key, self.now)), 1)
             row = self.p.admin("linktest_status", {})["recent"][0]
-            self.assertIn("I heard the last one, 9a, at SNR 0.0 dB: its signal, not yours", row["would_send"])
+            self.assertIn("SNR 0.0 dB is 9a's signal, not yours", row["would_send"])
             self.assertEqual(row["rf_transmissions"], 0)
             self.assertNotIn(self.key, json.dumps(row))
             self.p.admin("linktest_history", {"operation": "delete", "public_key": self.key})

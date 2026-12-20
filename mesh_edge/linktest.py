@@ -7,7 +7,7 @@ import time
 import meshdiag_prompt as prompt
 
 from .commands import parse_command
-from .linktest_facts import build_facts, compact_ping
+from .linktest_facts import COMPACT_LIMIT, FAR_LIMIT, build_facts, compact_ping, far, unread
 from .wywo import printable
 
 
@@ -84,7 +84,9 @@ class LinkTest:
     def preview(self, text, *, via, sender, public_key=None, channel=None,
                 public_channel=False, observation=None, context=None, candidate_note=None,
                 live=False, commit=True, limit_bytes=150, dm_question=None, topic=None, answers=None,
-                guess=None, table=True):
+                guess=None, table=True, delivery=None):
+        # delivery: how replies to this radio fared lately, "missed", "confirmed" or None. It
+        # sets how long a measured DM reply may be (linktest_facts.py, FAR_LIMIT).
         # table=False: the keyword table is not asked about a plain question. A person who is
         # chatting with the on-board model uses its words about anything (linktest_live.py).
         if type(limit_bytes) is not int or not 1 <= limit_bytes <= 150:
@@ -154,6 +156,8 @@ class LinkTest:
         short_ping = None
         if via == "dm" and action == "run" and value == "ping":
             short_ping = compact_ping(observation, limit)
+        # How long the measured reply and what follows it may be (FAR_LIMIT).
+        room = limit
         if short_ping:
             cmd, body = "ping", short_ping
         elif action == "say":
@@ -215,12 +219,22 @@ class LinkTest:
                 if commit:
                     route(count_reply=False)
                 return Preview("deferred", cmd, reason="measurement reserved for Phase 3")
-            shown, lines = build_facts(cmd, observation, context, limit=limit, dm=via == "dm", topic=chosen)
+            if via == "dm" and (cmd in ("ping", "path") or (cmd == "ask" and chosen in ("signal", "route"))):
+                reading = cmd == "ping" or chosen == "signal"
+                if delivery == "missed":
+                    # A route that was read keeps five blocks: its repeaters are what was asked for.
+                    room = min(limit, COMPACT_LIMIT if reading or unread(observation) else FAR_LIMIT)
+                elif delivery != "confirmed" and (far(observation) if reading else unread(observation)):
+                    # The reply has a repeater to cross, or its way back is not known, and
+                    # nothing shows that a long one arrives. A route that was read keeps its
+                    # length: its repeaters are what was asked for.
+                    room = min(limit, FAR_LIMIT)
+            shown, lines = build_facts(cmd, observation, context, limit=room, dm=via == "dm", topic=chosen)
             if action == "ask":
                 lines = [value, *lines]
             if not shown:
                 return Preview("ignore", cmd, reason="measurement exceeds byte budget")
-            available = prompt.room(shown, limit)
+            available = prompt.room(shown, room)
             facts = prompt.facts_block(cmd, available, lines, shown)
             if live:
                 # One note at most, the first that applies in a fixed order of
@@ -244,6 +258,6 @@ class LinkTest:
                 # Skip the hint on compact pings and replies that already supply help.
                 self.router.with_hint(identity, self.router.help, limit, commit=commit)
             else:
-                body = self.router.with_hint(identity, body, limit, commit=commit,
+                body = self.router.with_hint(identity, body, room, commit=commit,
                                              hint=prompt.DM_HINT if via == "dm" else prompt.HINT)
         return Preview("preview", cmd, text=prefix + body, facts=facts, note_room=available)

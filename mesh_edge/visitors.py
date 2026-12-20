@@ -19,7 +19,8 @@ What bounds it, all in code:
 
 - The approved handset comes first. A visitor's reply is offered to the radio only while
   the approved handset is waiting for nothing (mesh_edge/pilot.py). Each has its own
-  reply limits. Automatic PING floods share a single ten-minute cooldown.
+  reply limits. A reply with no route, or with no receipt, is flooded once, as a companion
+  radio floods a DM. Flooded replies share a rolling limit across everyone.
 - The limits (VISITOR_LIMITS in mesh_edge/config.py): per visitor in ten minutes and a day,
   all visitors together in ten minutes and a day, people answered for the first time in an
   hour and a day, welcomes started in an hour and a day. The last directed reply can give
@@ -49,6 +50,8 @@ that this hash left and when it was last replied to, so that LEAVE does not rese
 ten-minute limit. Their daily limit and their welcome do start again: what those are counted
 from is what LEAVE deletes. The limits for all visitors hold whatever one person does.
 visitor_marks holds bare times, and visitor_counts holds daily numbers for the operator.
+visitor_owner_rows holds the random tokens of the replies sent to the approved handset's paired
+second radio, which keep them outside the limits for all visitors after LEAVE or unpairing too.
 """
 
 import hmac
@@ -59,6 +62,7 @@ import sqlite3
 import time
 from collections import OrderedDict
 from hashlib import sha256
+from typing import NamedTuple
 
 import meshdiag_prompt as prompt
 
@@ -67,9 +71,10 @@ from .chat import GuestChat, UNAVAILABLE, control_action
 from .commands import is_privacy_command
 from .community_wywo import PROMPT_SECONDS, CommunityWYWO, pairing_text
 from .linkiq import correlate
+from .linktest_facts import COMPACT_LIMIT, delivery
 from .live_help import (
-    ACK_WINDOW, BUSY, PING_FALLBACK_REPLY, STRAINED, ack_received_in_time, ack_wait, fresh, mark_ping_flood,
-    ping_fallback_id, ping_flood_allowed, quote_reason, release_ping_flood, send_reason, valid_tag,
+    ACK_WINDOW, BUSY, STRAINED, ack_received_in_time, ack_wait, fresh, mark_reply_flood,
+    flood_fallback_id, reply_flood_allowed, quote_reason, release_reply_flood, send_reason, valid_tag,
 )
 from .storage import immediate
 from .tour import GAP_SECONDS, TOUR_SECONDS, follow_up_id
@@ -123,6 +128,10 @@ SCHEMA = (
     "CREATE TABLE IF NOT EXISTS visitor_marks(at REAL NOT NULL, name TEXT NOT NULL)",
     """CREATE TABLE IF NOT EXISTS visitor_counts(
         day TEXT NOT NULL, name TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(day, name))""",
+    # The transmissions sent under the limits of the approved handset's second radio
+    # (Caps.owner), by token alone. They stay outside the limits for all visitors for as long
+    # as they are kept, whatever happens to the pairing later.
+    "CREATE TABLE IF NOT EXISTS visitor_owner_rows(token TEXT PRIMARY KEY)",
 )
 
 
@@ -135,7 +144,7 @@ def purge(db, now):
     tables = {row[0] for row in db.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'visitor!_%' ESCAPE '!'")}
     with db:
-        for table in ("visitor_replies", "visitor_known", "visitor_welcomes", "visitor_marks"):
+        for table in ("visitor_replies", "visitor_owner_rows", "visitor_known", "visitor_welcomes", "visitor_marks"):
             if table in tables:
                 db.execute(f"DELETE FROM {table}")
         if "visitor_counts" in tables:
@@ -181,6 +190,32 @@ def _chat_control(event):
         return event["question"]
 
 
+class Caps(NamedTuple):
+    """The limits one radio's replies are held to.
+
+    A guest: its own messages answered in ten minutes and in a day, and every transmission
+    inside the limits for all visitors. The radio the approved handset paired is that person's
+    own second radio (owner): the approved handset's numbers, counted on its own, so that a
+    drive test with it can neither be stopped by the guests' limits nor use them up. What is
+    sent under these numbers is marked so (visitor_owner_rows) and stays out of the guests'
+    count after the pairing ends.
+    """
+    per_10m: int
+    per_day: int | None
+    all_per_10m: int
+    all_per_day: int
+    owner: bool = False
+
+
+def guest_caps(config):
+    return Caps(config.visitor_limit("per_10m"), config.visitor_limit("per_day"),
+                config.visitor_limit("all_per_10m"), config.visitor_limit("all_per_day"))
+
+
+def owner_caps(config):
+    return Caps(config.user_per_10m, None, config.global_per_10m, config.global_per_day, True)
+
+
 class Ledger:
     """The records the limits are read from.
 
@@ -215,16 +250,38 @@ class Ledger:
         self.db.execute("INSERT OR REPLACE INTO visitor_welcomes VALUES(?,?)", (ref, now))
 
     def pool(self, now):
-        """Replies to all visitors: in ten minutes, in a day, their airtime in a day, the latest."""
-        return tuple(self.db.execute(
-            """SELECT count(CASE WHEN created>? THEN 1 END), count(*), coalesce(sum(estimated_ms),0), max(created)
-               FROM visitor_replies WHERE created>?""", (now - 600, now - 86400)).fetchone())
+        """Replies to all visitors: in ten minutes, in a day, their airtime in a day, the latest.
 
-    def own(self, ref, now):
-        """Replies to one visitor in ten minutes and in a day. The welcome's messages are not counted here."""
+        What was sent under the owner's limits (visitor_owner_rows) is outside the two counts
+        and inside the airtime.
+        """
+        return tuple(self.db.execute(
+            """SELECT count(CASE WHEN r.created>? AND o.token IS NULL THEN 1 END),
+                      count(CASE WHEN o.token IS NULL THEN 1 END),
+                      coalesce(sum(r.estimated_ms),0), max(r.created)
+               FROM visitor_replies r LEFT JOIN visitor_owner_rows o ON o.token=r.token
+               WHERE r.created>?""", (now - 600, now - 86400)).fetchone())
+
+    def sent(self, ref, now):
+        """Every transmission to one radio, in ten minutes and in a day: replies, resends and the rest."""
         return tuple(self.db.execute(
             """SELECT count(CASE WHEN created>? THEN 1 END), count(*) FROM visitor_replies
-               WHERE ref=? AND kind='reply' AND created>?""", (now - 600, ref, now - 86400)).fetchone())
+               WHERE ref=? AND created>?""", (now - 600, ref, now - 86400)).fetchone())
+
+    def own(self, ref, now):
+        """Replies to one visitor: in ten minutes every answer and every time one was sent again
+        (kinds 'reply' and 'resend'), in a day the answers alone. The welcome's messages are not
+        counted here."""
+        return tuple(self.db.execute(
+            """SELECT count(CASE WHEN created>? THEN 1 END), count(CASE WHEN kind='reply' THEN 1 END)
+               FROM visitor_replies WHERE ref=? AND kind IN ('reply','resend') AND created>?""",
+            (now - 600, ref, now - 86400)).fetchone())
+
+    def resent(self, ref, now):
+        """Answers sent a second time to one visitor (kind 'resend') in ten minutes and in a day."""
+        return tuple(self.db.execute(
+            """SELECT count(CASE WHEN created>? THEN 1 END), count(*) FROM visitor_replies
+               WHERE ref=? AND kind='resend' AND created>?""", (now - 600, ref, now - 86400)).fetchone())
 
     def in_flight(self, ref):
         return self.db.execute("SELECT 1 FROM visitor_replies WHERE ref=? AND state='IN_FLIGHT'",
@@ -234,61 +291,90 @@ class Ledger:
         row = self.db.execute("SELECT state FROM visitor_replies WHERE token=?", (token,)).fetchone()
         return row[0] if row else None
 
-    def record(self, token, ref, request, now, state, cost, tag, kind):
+    def record(self, token, ref, request, now, state, cost, tag, kind, owner=False):
+        """owner: sent under the limits of the owner's second radio (Caps.owner)."""
         self.db.execute("INSERT INTO visitor_replies VALUES(?,?,?,?,?,?,?,?)",
                         (token, ref, request, now, state, cost, tag, kind))
+        if owner:
+            self.db.execute("INSERT OR IGNORE INTO visitor_owner_rows VALUES(?)", (token,))
 
     def recent(self, ref, now):
-        """When this visitor was replied to in the last ten minutes."""
+        """When this visitor was replied to in the last ten minutes, answers sent again included."""
         return [row[0] for row in self.db.execute(
-            "SELECT created FROM visitor_replies WHERE ref=? AND kind='reply' AND created>?", (ref, now - 600))]
+            "SELECT created FROM visitor_replies WHERE ref=? AND kind IN ('reply','resend') AND created>?",
+            (ref, now - 600))]
 
-    def limit_wait(self, ref, kind, now, config, carried, request_until):
+    def limit_wait(self, ref, kind, now, config, carried, request_until, caps=None):
         """Which window will reopen last if this directed packet goes out now?
 
         Count actual transmissions including this one, never queue reservations.
         In a rolling window the Nth newest transmission must expire for slot N
         to be free, even if the operator has just lowered a cap.
+        caps: as in refusal.
         """
+        caps = caps or guest_caps(config)
         rows = self.db.execute(
-            "SELECT created,ref,kind FROM visitor_replies WHERE created>? ORDER BY created DESC", (now - 86400,))
-        shared, own = [now], [now]
-        for stamp, who, sent in rows:
-            shared.append(stamp)
-            if who == ref and sent == "reply":
-                own.append(stamp)
-        windows = [(shared, "all_per_10m", 600, "Shared reply"), (shared, "all_per_day", 86400, "Shared daily")]
+            """SELECT r.created, r.ref, r.kind, o.token IS NOT NULL
+               FROM visitor_replies r LEFT JOIN visitor_owner_rows o ON o.token=r.token
+               WHERE r.created>? ORDER BY r.created DESC""", (now - 86400,))
+        shared, own, answered, sent = [now], [now], [now], [now]
+        for stamp, who, row_kind, owners in rows:
+            if not owners:
+                shared.append(stamp)
+            if who == ref:
+                sent.append(stamp)
+                if row_kind in ("reply", "resend"):
+                    own.append(stamp)
+                    if row_kind == "reply":
+                        answered.append(stamp)
+        # The owner's radio is counted on its own: every transmission to it, and no one else's.
+        every = sent if caps.owner else shared
+        windows = [(every, caps.all_per_10m, 600, "Reply" if caps.owner else "Shared reply"),
+                   (every, caps.all_per_day, 86400, "Daily reply" if caps.owner else "Shared daily")]
         if kind == "reply":
             # LEAVE erases the daily history but carries ten-minute usage in memory.
             short = sorted(own + list(carried), reverse=True) if carried else own
-            windows.extend(((short, "per_10m", 600, "Reply"), (own, "per_day", 86400, "Daily reply")))
+            windows.extend(((short, caps.per_10m, 600, "Reply"), (answered, caps.per_day, 86400, "Daily reply")))
         until, reason = request_until, "Request"
-        for times, limit, duration, name in windows:
-            cap = config.visitor_limit(limit)
-            if len(times) >= cap and times[cap - 1] + duration >= until:
+        for times, cap, duration, name in windows:
+            if cap is not None and len(times) >= cap and times[cap - 1] + duration >= until:
                 until, reason = times[cap - 1] + duration, name
         if until > now:
             return reason, features.visitor_wait_seconds(until - now)
 
-    def refusal(self, ref, kind, now, config, *, request=None, cost=0, approved_ms=0, planned=1, carried=0):
+    def refusal(self, ref, kind, now, config, *, request=None, cost=0, approved_ms=0, planned=1, carried=0,
+                caps=None):
         """Why one more reply may not be sent, or None.
 
         planned: how many transmissions it stands for, with those already promised to others.
         carried: replies to this visitor in the last ten minutes that a LEAVE took off the disk.
+        caps: this radio's limits (Caps). A guest's when none are given.
+        A radio's ten-minute limit counts every answer and every time one is sent again (kind
+        'resend'), so a radio whose receipts never come back takes no more of what all
+        visitors share than before. Its daily limit counts the answers alone, so that a weak
+        way back does not halve a day's answers. A guest gets at most half as many resends
+        in a day as its daily limit allows.
         """
+        caps = caps or guest_caps(config)
         if request is not None and self.db.execute(
                 "SELECT 1 FROM visitor_replies WHERE request=?", (request,)).fetchone():
             return "duplicate request"
         short, day, spent, last = self.pool(now)
         if last is not None and now < last:
             return "clock rollback"
-        if kind == "reply" and ref is not None:
+        if kind in ("reply", "resend") and ref is not None:
             own_short, own_day = self.own(ref, now)
-            if (own_short + carried >= config.visitor_limit("per_10m")
-                    or own_day >= config.visitor_limit("per_day")):
+            if own_short + carried >= caps.per_10m or (
+                    kind == "reply" and caps.per_day is not None and own_day >= caps.per_day):
                 return "visitor limit"
-        if (short + planned > config.visitor_limit("all_per_10m")
-                or day + planned > config.visitor_limit("all_per_day")):
+        if kind == "resend" and ref is not None and not caps.owner and caps.per_day is not None:
+            if self.resent(ref, now)[1] >= max(1, caps.per_day // 2):
+                return "visitor limit"
+        if caps.owner and ref is not None:
+            short, day = self.sent(ref, now)
+            if short + 1 > caps.all_per_10m or day + 1 > caps.all_per_day:
+                return "owner limit"
+        elif short + planned > caps.all_per_10m or day + planned > caps.all_per_day:
             return "all visitors limit"
         if approved_ms + spent + cost > config.airtime_budget_ms:
             return AIRTIME
@@ -301,6 +387,7 @@ class Ledger:
 
     def prune(self, now):
         self.db.execute("DELETE FROM visitor_replies WHERE created<=? AND state!='IN_FLIGHT'", (now - 86400,))
+        self.db.execute("DELETE FROM visitor_owner_rows WHERE token NOT IN (SELECT token FROM visitor_replies)")
         self.db.execute("DELETE FROM visitor_known WHERE seen<=?", (now - 86400,))
         self.db.execute("DELETE FROM visitor_welcomes WHERE given<=?", (now - WELCOME_DAYS * 86400,))
         self.db.execute("DELETE FROM visitor_marks WHERE at<=?", (now - 86400,))
@@ -320,7 +407,7 @@ class VisitorDesk:
         self.linktest, self.context, self.mesh_summary, self.reference = linktest, context, mesh_summary, reference
         self.chat = GuestChat(chat) if chat is not None else None
         self.jobs = OrderedDict()       # visitor key -> the one reply waiting for them
-        self.pings = {}                # confirmed directed handoffs eligible for one fallback
+        self.fallbacks = {}                # confirmed directed handoffs eligible for one fallback
         self.runs = OrderedDict()       # visitor key -> their welcome under way
         if visitor_wywo is None:
             visitor_wywo = self.config.visitor_wywo
@@ -388,6 +475,20 @@ class VisitorDesk:
         if pair and self.transport.answers_visitor(pair[2]):
             return pair
 
+    def _owner_radio(self):
+        """The approved handset's paired second radio, or None. It is still answered as a visitor."""
+        key = self.community.partner() if self.community is not None else None
+        return key if key and self.transport.answers_visitor(key) else None
+
+    def _caps(self, key):
+        """The limits this radio's replies are held to (Caps)."""
+        return owner_caps(self.config) if key is not None and key == self._owner_radio() else guest_caps(self.config)
+
+    def _apart(self):
+        """The owner's second radio as the tables name it, or None."""
+        key = self._owner_radio()
+        return self._ref(key) if key else None
+
     def paired_channels(self):
         pair = self._paired()
         return self.community.wywo.active_watches(pair[2]) if pair else ()
@@ -453,7 +554,8 @@ class VisitorDesk:
 
     def count(self, frame):
         """The station's own numbers: messages from other people seen, passed on and held back."""
-        for name, label in (("seen", "seen"), ("passed", "passed"), ("limited", "station_limited")):
+        for name, label in (("seen", "seen"), ("passed", "passed"), ("limited", "station_limited"),
+                            ("repeats", "repeats")):
             if frame.get(name):
                 self._count(label, frame[name])
         self.flush()
@@ -551,7 +653,7 @@ class VisitorDesk:
         if not shadow:
             # Anything new from a person takes the place of what waited for them and ends
             # their welcome. The station has withdrawn the welcome's opportunities already.
-            self.pings.pop(key, None)
+            self.fallbacks.pop(key, None)
             if self._drop_job(key):
                 self._count("refused:superseded by a newer message")
             self._end_run(key)
@@ -589,8 +691,9 @@ class VisitorDesk:
             return self._refused("payload limit", shadow)
         request = request_digest(ref, event["request_id"])
         reason = ledger.refusal(ref, "reply", now, config, request=request, approved_ms=self._approved_ms(now),
-                                planned=1 + (0 if shadow else self._promised()),
-                                carried=0 if shadow else self._carried(ref, now))
+                                planned=1 + (0 if shadow else self._promised(self._owner_radio())),
+                                carried=0 if shadow else self._carried(ref, now),
+                                caps=None if shadow else self._caps(key))
         if reason:
             return self._refused(reason, shadow)
         new = not ledger.known(ref, now)
@@ -635,7 +738,7 @@ class VisitorDesk:
         self.jobs[key] = dict(key=key, ref=ref, request_id=event["request_id"], received_at=event["received_at"],
                               text=text, kind="reply", pages=pages, anonymous=False, wywo=reply,
                               request_until=request_until,
-                              ping=command == "LLM PING" and not personal and event.get("verified") is True,
+                              recover=True,
                               due=max(now, event["received_at"] + GRACE_SECONDS),
                               generation=self.governor.tx_generation)
         if text is _ASK_MODEL:
@@ -681,7 +784,7 @@ class VisitorDesk:
             self.revoke_wywo(key)
         with self.shadow.db:
             self.shadow.forget(ref)
-        self.pings.pop(key, None)
+        self.fallbacks.pop(key, None)
         if self.chat:
             self.chat.forget(ref)
         if self._drop_job(key):
@@ -709,12 +812,14 @@ class VisitorDesk:
         entry = self.left.get(ref)
         return sum(1 for at in entry["replies"] if at > now - 600) if entry else 0
 
-    def _promised(self):
+    def _promised(self, owner=None):
         """Transmissions the limit for all visitors must still carry: replies that wait and
         the messages of welcomes not yet finished. A new reply is planned with these, so
-        that a welcome once begun is not cut short by that limit."""
-        return (sum(1 + len(job["pages"]) for job in self.jobs.values())
-                + sum(len(run["pages"]) - run["sent"] for run in self.runs.values()))
+        that a welcome once begun is not cut short by that limit. owner: the owner's second
+        radio, whose transmissions that limit does not carry."""
+        return (sum(1 + len(job["pages"]) for key, job in self.jobs.items() if owner is None or key != owner)
+                + sum(len(run["pages"]) - run["sent"] for key, run in self.runs.items()
+                      if owner is None or key != owner))
 
     def _leave(self, event, key, ref, shadow, now):
         """The line that confirms a LEAVE. The deletion itself is done (_forget) and depends on none of this."""
@@ -727,7 +832,7 @@ class VisitorDesk:
             # Confirmed a moment ago. A repeated LEAVE deletes again and is not confirmed again.
             return self._note("no_reply")
         reason = self.ledger.refusal(None, "leave", now, self.config, approved_ms=self._approved_ms(now),
-                                     planned=1 + self._promised())
+                                     planned=1 + self._promised(self._owner_radio()))
         if reason:
             return self._refused(reason)
         if not self.governor.help_armed(self.companion_key):
@@ -737,7 +842,7 @@ class VisitorDesk:
         entry["confirmed"] = now
         # The confirmation is recorded without the person: a time and its airtime.
         self.jobs[key] = dict(key=key, ref=ref, request_id=event["request_id"], received_at=event["received_at"],
-                              text=features.VISITOR_LEFT, kind="leave", pages=[], anonymous=True,
+                              text=features.VISITOR_LEFT, kind="leave", pages=[], anonymous=True, recover=True,
                               request_until=event["received_at"] + event.get("request_retry_after", 0),
                               due=max(now, event["received_at"] + GRACE_SECONDS),
                               generation=self.governor.tx_generation)
@@ -767,7 +872,8 @@ class VisitorDesk:
         # Room for the answer and the welcome together, beside what is already promised to
         # others, so that a welcome is never cut short by the limit for all visitors.
         return ledger.refusal(None, "welcome", now, config, approved_ms=self._approved_ms(now),
-                              planned=1 + features.VISITOR_PAGES + (0 if shadow else self._promised())) is None
+                              planned=1 + features.VISITOR_PAGES + (
+                                  0 if shadow else self._promised(self._owner_radio()))) is None
 
     def _approved_ms(self, now):
         """Airtime of the replies to the approved handset in the last day. Visitors come after it."""
@@ -846,8 +952,11 @@ class VisitorDesk:
         context = dict(self.context(event["received_at"])) if self.context else {}
         if self.reference:
             context["snr_reference"] = self.reference()
+        # How long the reading may be follows how replies to this radio fared (linktest_facts.py).
         result = self.linktest.preview(text, via="dm", sender="visitor", public_key=ref, observation=obs,
-                                       context=context, live=True, commit=False, limit_bytes=150, **more)
+                                       context=context, live=True, commit=False, limit_bytes=150,
+                                       delivery=delivery(self.db, "visitor_replies", "ref", ref, self.clock()),
+                                       **more)
         return result.text if result.action == "preview" and result.text else None
 
     def _admitted(self, ref, text):
@@ -860,7 +969,7 @@ class VisitorDesk:
     # ------------------------------------------------------------------ handing over
 
     def busy(self):
-        return bool(self.jobs or self.runs or self.pings)
+        return bool(self.jobs or self.runs or self.fallbacks)
 
     def step(self):
         """Hand over at most one reply that is due. Called while the approved handset waits for nothing."""
@@ -890,18 +999,18 @@ class VisitorDesk:
             return decision
         # Give fresh requests priority. Receipts and newer requests have
         # already cancelled their own pending fallbacks.
-        for key, ping in list(self.pings.items()):
+        for key, ping in list(self.fallbacks.items()):
             if now < ping["due"]:
                 continue
             if self.ledger.state(ping["token"]) != "UNKNOWN_DELIVERY":
-                self.pings.pop(key)
+                self.fallbacks.pop(key)
                 continue
             self._end_run(key)
             decision = self._attempt(ping, now)
             if decision == WAIT:
                 ping["due"] = now + RETRY_SECONDS
             else:
-                self.pings.pop(key)
+                self.fallbacks.pop(key)
             self.last = decision
             return decision
         for key in list(self.runs):
@@ -948,13 +1057,23 @@ class VisitorDesk:
             return self._refused("WYWO reply expired")
         decision, token = self._send(job["key"], None if job["anonymous"] else job["ref"], job["request_id"],
                                      job["text"], job["kind"], now, job)
-        if (decision == WAIT and job.get("ping") and job.get("cause") == NO_ROUTE
-                and ping_flood_allowed(self.db, now)):
-            # Keep the original job if the radio is busy. A PATH may arrive
-            # while it waits, in which case the next quote can go direct.
-            now = self.clock()
-            return self._attempt(self._ping_job(job, now), now)
-        if decision == "IN_FLIGHT":
+        if (decision == WAIT and job.get("recover") and job.get("cause") == NO_ROUTE
+                and reply_flood_allowed(self.db, now)):
+            # The station holds no route to this person. Offer the same reply as a flood, as a
+            # companion sends a DM it has no route for. The station refuses it until the PATH
+            # exchange has had its time, and from then on only while there is still no route.
+            job["flood_fallback"] = True
+            try:
+                decision, token = self._send(job["key"], None if job["anonymous"] else job["ref"],
+                                             flood_fallback_id(job["request_id"]), job["text"], job["kind"],
+                                             self.clock(), job)
+            finally:
+                job["flood_fallback"] = False
+        if decision == "IN_FLIGHT" and "token" in job:
+            # The same reply again. Only its receipt is new.
+            if reply and (reply.consent or reply.held_id is not None):
+                self.receipts[token] = (job["key"], reply)
+        elif decision == "IN_FLIGHT":
             if job.get("deferred_consent"):
                 self.community.pending.pop(job["key"], None)
             elif reply and (reply.consent or reply.held_id is not None):
@@ -970,16 +1089,17 @@ class VisitorDesk:
         return decision
 
     @staticmethod
-    def _ping_job(job, due):
-        return dict(key=job["key"], ref=job["ref"], request_id=ping_fallback_id(job["request_id"]),
-                    received_at=job["received_at"], generation=job["generation"], due=due,
-                    text=PING_FALLBACK_REPLY, kind="reply", pages=[], anonymous=False, ping=False,
-                    ping_fallback=True, cause=None)
+    def _resend_job(job, due, text, stamp):
+        """The reply just handed off, to be flooded with the same words and timestamp if no receipt comes."""
+        resend = {k: v for k, v in job.items() if k not in ("inference", "question", "deferred_consent")}
+        resend.update(request_id=flood_fallback_id(job["request_id"]), due=due, text=text, stamp=stamp, pages=[],
+                      recover=False, flood_fallback=True, cause=None)
+        return resend
 
-    def _with_limit_notice(self, ref, kind, now, holder, text):
+    def _with_limit_notice(self, ref, kind, now, holder, text, caps=None):
         """Recompute before each quote. Never clip mail or a consent question."""
         carried = self.left.get(ref, {}).get("replies", ())
-        wait = self.ledger.limit_wait(ref, kind, now, self.config, carried, holder.get("request_until", 0))
+        wait = self.ledger.limit_wait(ref, kind, now, self.config, carried, holder.get("request_until", 0), caps)
         holder["deferred_consent"] = False
         if not wait:
             return text
@@ -995,6 +1115,15 @@ class VisitorDesk:
                 holder["deferred_consent"] = True
                 resume = "Ask for a new pairing code." if question.owner else "Then send REG again."
                 return f"{features.visitor_limit_notice(*wait)} {resume}"
+        if not (reply and (reply.consent or reply.held_id is not None)) and delivery(
+                self.db, "visitor_replies", "ref", ref, now) == "missed":
+            # A reply to this radio went unconfirmed in the last ten minutes, and its link-test
+            # replies are kept short (LINKTEST.md). The warning goes only within that length: a
+            # reply it makes long again is lost on the same hop, reading and warning together.
+            # A signup question or an inbox page keeps its wait: without it, a YES or M sent
+            # at once would meet the limit with no word back.
+            short = features.visitor_limit_notice(*wait, room=COMPACT_LIMIT - 1 - len(text.encode()))
+            return f"{text} {short}" if short else text
         if not notice:
             # Inbox pages fit 120 bytes. Long link reports can lose optional detail.
             notice = features.visitor_limit_notice(*wait, room=29)
@@ -1015,7 +1144,15 @@ class VisitorDesk:
         request = request_digest(ref, request_id) if ref is not None else None
         approved = self._approved_ms(now)
         carried = self._carried(ref, now) if ref is not None else 0
-        reason = self.ledger.refusal(ref, kind, now, config, request=request, approved_ms=approved, carried=carried)
+        caps = self._caps(key) if ref is not None else None
+        fallback = holder.get("flood_fallback") is True
+        resend = fallback and "token" in holder
+        # The same answer sent again. It is one more transmission for the limits for all
+        # visitors, the airtime, the flood limits and the person's ten minutes, and no second
+        # answer for the person's day.
+        counted = "resend" if resend and kind == "reply" else kind
+        reason = self.ledger.refusal(ref, counted, now, config, request=request, approved_ms=approved,
+                                     carried=carried, caps=caps)
         if reason:
             return self._refused(reason), None
         if "question" in holder:
@@ -1028,17 +1165,17 @@ class VisitorDesk:
                 holder["text"] = text
             elif not self.chat.on(ref):
                 return self._refused("chat ended"), None
-        fallback = holder.get("ping_fallback") is True
         scope = dict(request_id=request_id, visitor=True)
         if fallback:
-            if not ping_flood_allowed(db, now):
-                return self._refused("PING flood limit"), None
-            scope["ping_fallback"] = True
-        else:
-            text = self._with_limit_notice(ref, kind, now, holder, text)
+            if not reply_flood_allowed(db, now):
+                return (self._refused("flood limit"), None) if resend else (WAIT, None)
+            scope["flood_fallback"] = True
+        if not resend:
+            text = self._with_limit_notice(ref, kind, now, holder, text, caps)
             if not text:
                 return self._note("no_reply"), None
-        timestamp = int(now)
+        # A resend keeps the directed reply's timestamp, as the phone app's retry does.
+        timestamp = holder["stamp"] if resend else int(now)
         try:
             quote = transport.quote(key, text, timestamp, **scope)
         except (http.client.HTTPException, OSError, ValueError, RuntimeError):
@@ -1053,10 +1190,11 @@ class VisitorDesk:
             start, deadline = holder["received_at"], holder["received_at"] + WAIT_SECONDS
         if not start <= now <= deadline:
             return self._refused("expired before reply"), None
-        reason = quote_reason(quote, config, now, ping_fallback=fallback)
-        if fallback and reason == "direct route available" and "token" not in holder:
+        reason = quote_reason(quote, config, now, flood_fallback=fallback)
+        if fallback and not resend and reason in ("direct route available", "flood fallback unavailable"):
+            # A route arrived, or the station's flood limit is full. The directed reply is tried again.
             return WAIT, None
-        if reason in (BUSY, AIRTIME, STRAINED, NO_ROUTE, AMBIGUOUS) or (fallback and reason == "PING ACK pending"):
+        if reason in (BUSY, AIRTIME, STRAINED, NO_ROUTE, AMBIGUOUS) or (fallback and reason == "receipt pending"):
             # The station issued no quote and left the request open. Each of these passes:
             # a busy radio, a full transmit minute, a board under load, a route not learned yet,
             # and the same line due to two people in the same second.
@@ -1067,8 +1205,8 @@ class VisitorDesk:
         cost, tag = quote["estimated_ms"], quote["expected_ack"]
         token = secrets.token_hex(16)
         with immediate(db):
-            reason = self.ledger.refusal(ref, kind, now, config, request=request, cost=cost, approved_ms=approved,
-                                         carried=carried)
+            reason = self.ledger.refusal(ref, counted, now, config, request=request, cost=cost, approved_ms=approved,
+                                         carried=carried, caps=caps)
             if not reason and not governor.help_armed(self.companion_key):
                 reason = "kill switch"
             reply = holder.get("wywo")
@@ -1080,12 +1218,13 @@ class VisitorDesk:
                        WHERE r.ack_tag=? AND t.state='IN_FLIGHT'""", (tag, tag)).fetchone():
                 reason = "ambiguous ACK tag"
             if not reason and fallback:
-                if not ping_flood_allowed(db, now):
-                    reason = "PING flood limit"
+                if not reply_flood_allowed(db, now):
+                    reason = "flood limit"
                 else:
-                    mark_ping_flood(db, now, token)
+                    mark_reply_flood(db, now, token)
             if not reason:
-                self.ledger.record(token, ref, request, now, "IN_FLIGHT", cost, tag, kind)
+                self.ledger.record(token, ref, request, now, "IN_FLIGHT", cost, tag, counted,
+                                   owner=caps is not None and caps.owner)
         if reason:
             return self._refused(reason), None
         self.waits[token] = ack_wait(quote)
@@ -1097,7 +1236,7 @@ class VisitorDesk:
             result = None
         if (isinstance(result, dict) and result.get("sent") is True and result.get("is_flood") is fallback
                 and result.get("repath", False) is False
-                and result.get("ping_fallback", False) is fallback
+                and result.get("flood_fallback", False) is fallback
                 and valid_tag(result.get("expected_ack")) and result["expected_ack"] == tag):
             if token in self.waits:
                 # Keep the original ledger time for accounting. Allow a full
@@ -1105,10 +1244,11 @@ class VisitorDesk:
                 handed = self.clock()
                 due = handed + self.waits[token]
                 self.waits[token] = due - now
-                if holder.get("ping") and due <= deadline and ping_flood_allowed(db, handed):
-                    self.pings[key] = dict(self._ping_job(holder, due), token=token, tag=tag, reserved_at=now)
+                if holder.get("recover") and not fallback and due <= deadline and reply_flood_allowed(db, handed):
+                    self.fallbacks[key] = dict(self._resend_job(holder, due, text, timestamp),
+                                               token=token, tag=tag, reserved_at=now)
             if fallback:
-                self._count("ping_floods")
+                self._count("reply_floods")
             self._count("welcome_messages" if kind == "welcome" else "answered")
             return "IN_FLIGHT", token
         self.waits.pop(token, None)
@@ -1118,8 +1258,9 @@ class VisitorDesk:
             with immediate(db):
                 released = db.execute("DELETE FROM visitor_replies WHERE token=? AND state='IN_FLIGHT'",
                                       (token,)).rowcount
+                db.execute("DELETE FROM visitor_owner_rows WHERE token=?", (token,))
                 if released and fallback:
-                    release_ping_flood(db, token)
+                    release_reply_flood(db, token)
             if released:
                 holder["cause"] = send_reason(result)
                 return WAIT, None
@@ -1142,9 +1283,9 @@ class VisitorDesk:
 
     def _sweep(self, now):
         """End the welcomes that can send nothing more: out of time, or stopped or re-armed since they began."""
-        for key, ping in list(self.pings.items()):
+        for key, ping in list(self.fallbacks.items()):
             if ping["generation"] != self.governor.tx_generation or not fresh(ping["received_at"], now, WAIT_SECONDS):
-                self.pings.pop(key)
+                self.fallbacks.pop(key)
         for key in list(self.runs):
             run = self.runs[key]
             if run["generation"] != self.governor.tx_generation or not run["started"] <= now <= run["deadline"]:
@@ -1198,9 +1339,9 @@ class VisitorDesk:
         arrived = now if received_at is None else received_at
         # A late ACK can cancel a pending recovery. An old copy of the
         # same tag received before this reservation cannot.
-        for key, ping in list(self.pings.items()):
+        for key, ping in list(self.fallbacks.items()):
             if ping["tag"] == tag and ack_received_in_time(arrived, now, ping["reserved_at"], float("inf")):
-                self.pings.pop(key)
+                self.fallbacks.pop(key)
         with immediate(self.db):
             row = self.db.execute("SELECT token,created FROM visitor_replies WHERE ack_tag=? AND state='IN_FLIGHT'",
                                   (tag,)).fetchone()
@@ -1262,7 +1403,7 @@ class VisitorDesk:
         with immediate(self.db):
             self.db.execute("UPDATE visitor_replies SET state='UNKNOWN_DELIVERY' WHERE state='IN_FLIGHT'")
         self.waits.clear()
-        self.pings.clear()
+        self.fallbacks.clear()
         self.receipts.clear()
         if self.community is not None:
             self.community.pending.clear()
@@ -1278,7 +1419,7 @@ class VisitorDesk:
                 self.db.execute("DELETE FROM settings WHERE key='visitors_paused'")
         self.paused = bool(paused)
         if self.paused:
-            self.pings.clear()
+            self.fallbacks.clear()
             if self.chat:
                 self.chat.clear()
             if self.community is not None:
@@ -1302,6 +1443,9 @@ class VisitorDesk:
         today = time.strftime("%Y-%m-%d", time.gmtime(now))
         week = time.strftime("%Y-%m-%d", time.gmtime(now - 6 * 86400))
         short, day, spent, _ = self.ledger.pool(now)
+        apart = self._apart()
+        # The second radio's transmissions, which the two counts above leave out.
+        second = self.ledger.sent(apart, now) if apart else (None, None)
         return {
             "stage": config.visitors,
             "negotiated": getattr(self.transport, "visitors_negotiated", None),
@@ -1313,6 +1457,8 @@ class VisitorDesk:
             "welcomes_under_way": len(self.runs),
             "replies_10m": short,
             "replies_24h": day,
+            "second_radio_10m": second[0],
+            "second_radio_24h": second[1],
             "estimated_ms_24h": spent,
             "people_24h": self.db.execute("SELECT count(*) FROM visitor_known WHERE seen>?",
                                           (now - 86400,)).fetchone()[0],

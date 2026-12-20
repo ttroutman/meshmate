@@ -131,6 +131,52 @@ class PilotClientTests(unittest.TestCase):
                 self.client.manual_discovery("send", quote, proof=proof)
             self.assertEqual(post.call_count, 3)
 
+    def test_manual_advert_asks_for_a_flood_only_on_the_quote_and_checks_the_route_it_gets(self):
+        self.client._session = object()
+        self.client._last_event = time.monotonic()
+        quoted = {"sent": False, "zero_hop": False, "sender_public_key": STATION,
+                  "quote_token": "ab" * 16, "estimated_ms": 300}
+        declined = {"sent": False, "zero_hop": False, "sender_public_key": STATION, "untransmitted": True}
+        proof = {"statement": "synthetic transport fixture", "signature": "c" * 64}
+        with patch.object(client, "_resources_ok", return_value=True), patch.object(
+            self.client, "_post", side_effect=[quoted, declined, quoted | {"zero_hop": True}, quoted, quoted]
+        ) as post:
+            quote = self.client.manual_discovery("quote", flood=True)
+            self.assertEqual(post.call_args.args, ({"operation": "quote", "flood": True},
+                                                   "/api/companion/manual_advert"))
+            # The station's word that nothing was sent reaches the governor unchanged.
+            self.assertEqual(self.client.manual_discovery("send", quote, proof=proof, flood=True), declined)
+            self.assertEqual(post.call_args.args, ({"operation": "send", "quote_token": "ab" * 16, "proof": proof},
+                                                   "/api/companion/manual_advert"))
+            # A zero-hop answer to a flood request, and a flood answer to a zero-hop one.
+            for flood in (True, False):
+                with self.assertRaises(ValueError):
+                    self.client.manual_discovery("quote", flood=flood)
+            self.assertEqual(post.call_args.args[0], {"operation": "quote"})
+            with self.assertRaises(ValueError):
+                self.client.manual_discovery("send", quote, proof=proof)
+            self.assertEqual(post.call_count, 5)
+
+    def test_only_a_send_waits_on_the_radio_write(self):
+        waits = []
+        class Connection:
+            def __init__(self, host, port, timeout):
+                waits.append(timeout)
+            def request(self, *args, **kwargs):
+                raise OSError("no station in this test")
+            connect = request
+            def close(self):
+                pass
+        with patch.object(client.http.client, "HTTPConnection", Connection), patch.object(
+                client, "_auth", return_value={}):
+            for endpoint, operation in ((client.ADVERT, "quote"), (client.ADVERT, "send"),
+                                        (client.DIRECTED, "quote"), (client.BOT_REPLY, "send")):
+                with self.assertRaises(OSError):
+                    self.client._post({"operation": operation}, endpoint)
+            # A directed send that never connected is known not to have reached the radio.
+            self.assertTrue(self.client._post({"operation": "send"}, client.DIRECTED)["untransmitted"])
+        self.assertEqual(waits, [4, 12, 4, 4, 12])
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -715,25 +761,27 @@ class PilotClientTests(unittest.TestCase):
             self.assertEqual([call.args[0] for call in post.call_args_list],
                              [common | dict(operation="quote"), common | dict(operation="send", quote_token="abc")])
 
-    def test_ping_fallback_is_fixed_private_and_has_no_http_routing_flag(self):
+    def test_flood_fallback_is_private_carries_any_reply_and_has_no_http_routing_flag(self):
         self.connect_repath()
-        for key, role in ((PEER, "linktest"), ("ab" * 32, "visitor")):
-            scope = dict(request_id=PACKET, ping_fallback=True, **{role: True})
-            args = (key, "Pong.", 12)
-            native = self.quote_fields() | dict(recipient_public_key=key, is_flood=True, ping_fallback=True)
+        # The same words as the directed reply: a link test's, a visitor's, or a command's.
+        for key, role, text in ((PEER, dict(linktest=True), "Pong. SNR -4 dB."),
+                                ("ab" * 32, dict(visitor=True), "Pong."), (PEER, {}, "HELP: PING, MESH.")):
+            scope = dict(request_id=PACKET, flood_fallback=True, **role)
+            args = (key, text, 12)
+            native = self.quote_fields() | dict(recipient_public_key=key, is_flood=True, flood_fallback=True)
             with patch.object(self.client, "_post", side_effect=[native, native | dict(sent=True)]) as post:
-                for bad in (dict(repath=True), dict(ping_fallback=1), {role: False}):
+                for bad in (dict(repath=True), dict(flood_fallback=1), dict(visitor="visitor" not in role)):
                     with self.assertRaises(ValueError):
                         self.client.quote(*args, **(scope | bad))
-                with self.assertRaises(ValueError):
-                    self.client.quote(key, "Pong. More text", 12, **scope)
+                with patch.object(self.client, "full", False), self.assertRaises(ValueError):
+                    self.client.quote(*args, **scope)
                 post.assert_not_called()
                 quote = self.client.quote(*args, **scope)
                 result = self.client.send_directed(*args, quote, **scope)
-                self.assertEqual(result, dict(sent=True, expected_ack=123, is_flood=True, ping_fallback=True))
+                self.assertEqual(result, dict(sent=True, expected_ack=123, is_flood=True, flood_fallback=True))
                 for call in post.call_args_list:
-                    self.assertFalse({"is_flood", "repath", "ping_fallback"} & call.args[0].keys())
-            for flags in (dict(is_flood=False), dict(repath=True), dict(ping_fallback=False)):
+                    self.assertFalse({"is_flood", "repath", "flood_fallback"} & call.args[0].keys())
+            for flags in (dict(is_flood=False), dict(repath=True), dict(flood_fallback=False)):
                 with patch.object(self.client, "_post", side_effect=[native | flags, native, native | flags | dict(sent=True)]):
                     with self.assertRaises(ValueError):
                         self.client.quote(*args, **scope)

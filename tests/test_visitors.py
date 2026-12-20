@@ -22,7 +22,7 @@ from mesh_edge.config import VISITOR_LIMITS, VISITOR_STAGES, Config
 from mesh_edge.governor import Governor
 from mesh_edge.linktest import LinkTest
 from mesh_edge.linktest_shadow import Shadow
-from mesh_edge.live_help import BUSY, STRAINED, LiveHelp
+from mesh_edge.live_help import ACK_WINDOW, BUSY, FLOODS_ALL, STRAINED, LiveHelp
 from mesh_edge.pilot import REQUEST_GRACE_SECONDS, PilotSession
 from mesh_edge.storage import connect
 from mesh_edge.tour import GAP_SECONDS, follow_up_id
@@ -56,29 +56,31 @@ class VisitorTransport(RequestTransport):
         self.refusals = []
         self.asked = []
         self.sent = []
+        self.stamps = []
         self.tag = 5000
 
     def answers_visitor(self, key):
         return self.visitors_negotiated == "open" or (
             self.visitors_negotiated == "named" and key in self.visitor_keys)
 
-    def quote(self, key, text, timestamp, *, request_id, visitor=False, ping_fallback=False):
+    def quote(self, key, text, timestamp, *, request_id, visitor=False, flood_fallback=False):
         if not visitor:
             return super().quote(key, text, timestamp, request_id=request_id)
         self.asked.append((key, text, request_id))
         if self.refusals:
             return {"learned_directed": False, "refusal": self.refusals.pop(0)}
         self.tag += 1
-        return {"estimated_ms": 460, "local_tx_pct": 3.0, "learned_directed": not ping_fallback, "resources_ok": True,
-                "is_flood": ping_fallback, "ping_fallback": ping_fallback,
+        return {"estimated_ms": 460, "local_tx_pct": 3.0, "learned_directed": not flood_fallback, "resources_ok": True,
+                "is_flood": flood_fallback, "flood_fallback": flood_fallback,
                 "queue_clear": True, "expected_ack": self.tag, "observed_at": self.clock(), **self.overrides}
 
-    def send_directed(self, key, text, timestamp, quote, *, request_id, visitor=False, ping_fallback=False):
+    def send_directed(self, key, text, timestamp, quote, *, request_id, visitor=False, flood_fallback=False):
         if not visitor:
             return super().send_directed(key, text, timestamp, quote, request_id=request_id)
         self.sent.append((key, text, request_id, quote["expected_ack"]))
-        return {"sent": True, "expected_ack": quote["expected_ack"], "is_flood": ping_fallback,
-                "ping_fallback": ping_fallback, **self.result}
+        self.stamps.append(timestamp)
+        return {"sent": True, "expected_ack": quote["expected_ack"], "is_flood": flood_fallback,
+                "flood_fallback": flood_fallback, **self.result}
 
 
 class Settings(unittest.TestCase):
@@ -394,6 +396,14 @@ class DeskCase(unittest.TestCase):
     def counts(self):
         return self.desk.status()["today"]
 
+    def floods(self, more=0):
+        """How many flooded replies the shared limit holds, after adding some of other people's."""
+        with self.db:
+            for n in range(more):
+                visitors.mark_reply_flood(self.db, self.now, f"other{n}")
+        row = self.db.execute("SELECT value FROM settings WHERE key='reply_floods'").fetchone()
+        return len(json.loads(row[0])) if row else 0
+
     def stored(self):
         """Everything in the database, as text."""
         tables = [row[0] for row in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
@@ -629,34 +639,73 @@ class Desk(DeskCase):
         self.assertEqual(self.answered("MESH", SECOND), MESH + " Shared daily limit reached. Wait 23h48m.")
         self.assertEqual(self.say("MESH"), ("all visitors limit", None))
 
-    def test_ping_fallback_uses_both_budgets_and_one_shared_cooldown(self):
-        self.assertEqual(self.say("LLM PING", follow_ups=2)[0], "IN_FLIGHT")
-        original = self.transport.sent[-1][2]
-        self.now += 19
-        self.assertIsNone(self.desk.step())
-        self.now += 1
-        self.assertEqual(self.desk.step(), "IN_FLIGHT")
-        self.assertEqual(self.transport.sent[-1][:3], (VISITOR, "Pong.", pilot_requests.ping_fallback_id(original)))
-        self.assertFalse(self.desk.runs)
-        self.assertEqual(self.desk.ledger.own(self.desk._ref(VISITOR), self.now), (2, 2))
-        self.assertEqual(self.desk.ledger.pool(self.now)[:3], (2, 2, 920))
-        self.now += 25
-        self.assertIsNone(self.desk.step())
-        self.assertFalse(self.desk.busy())
+    def test_flood_fallback_repeats_the_reply_and_counts_as_one_answer_and_two_transmissions(self):
+        for command, key in (("LLM PING", VISITOR), ("MESH", SECOND)):
+            start = len(self.transport.sent)
+            self.assertEqual(self.say(command, key, follow_ups=2)[0], "IN_FLIGHT")
+            text, original = self.transport.sent[-1][1:3]
+            self.now += ACK_WINDOW - 1
+            self.assertIsNone(self.desk.step())
+            self.now += 1
+            self.assertEqual(self.desk.step(), "IN_FLIGHT")
+            # The same words and the same timestamp, under the flood's own request id.
+            self.assertEqual(self.transport.sent[-1][:3], (key, text, pilot_requests.flood_fallback_id(original)))
+            self.assertEqual(self.transport.stamps[-1], self.transport.stamps[-2])
+            self.assertFalse(self.desk.runs)
+            # Two transmissions, for the person's ten minutes, the limits for all visitors and
+            # the airtime. One message answered, for the person's day.
+            self.assertEqual(self.desk.ledger.own(self.desk._ref(key), self.now), (2, 1))
+            self.assertEqual(self.desk.ledger.sent(self.desk._ref(key), self.now), (2, 2))
+            self.assertEqual(self.desk.ledger.pool(self.now)[:3], (start + 2, start + 2, 460 * (start + 2)))
+            self.assertEqual([row[0] for row in self.db.execute(
+                "SELECT kind FROM visitor_replies WHERE ref=? ORDER BY created", (self.desk._ref(key),))],
+                ["reply", "resend"])
+            # A flood is sent once.
+            self.now += 25
+            self.assertIsNone(self.desk.step())
+            self.assertFalse(self.desk.busy())
+        # With the shared limit full nobody's reply is flooded, with or without a route.
+        self.assertEqual(self.floods(FLOODS_ALL - 2), FLOODS_ALL)
         self.transport.refusals = [visitors.NO_ROUTE]
-        self.assertEqual(self.say("LLM PING", SECOND), (WAIT, None))
-        self.assertEqual(len(self.transport.sent), 2)
-        self.assertEqual(self.counts()["ping_floods"], 1)
+        self.assertEqual(self.say("LLM PING", OTHER), (WAIT, None))
+        self.assertEqual(self.say("HELP", "d7" * 32)[0], "IN_FLIGHT")
+        self.assertFalse(self.desk.fallbacks)
+        self.assertEqual(len(self.transport.sent), 5)
+        self.assertEqual(self.counts()["reply_floods"], 2)
         self.assertNotIn(VISITOR, self.stored())
 
-    def test_missing_route_ping_has_only_the_fixed_reply_and_no_welcome(self):
+    def test_missing_route_reply_is_flooded_with_the_same_words_and_its_welcome_follows(self):
         self.transport.refusals = [visitors.NO_ROUTE]
-        self.assertEqual(self.say("LLM PING", follow_ups=2), ("IN_FLIGHT", "Pong."))
-        self.assertEqual(len(self.transport.sent), 1)
+        decision, text = self.say("LLM PING", follow_ups=2)
+        self.assertEqual(decision, "IN_FLIGHT")
+        original = self.transport.asked[0][2]
+        fallback = pilot_requests.flood_fallback_id(original)
+        self.assertEqual(self.transport.asked, [(VISITOR, text, original), (VISITOR, text, fallback)])
+        self.assertEqual(self.transport.sent[0][:3], (VISITOR, text, fallback))
+        # A flooded reply has no second flood behind it.
+        self.assertFalse(self.desk.fallbacks)
+        # It is the first reply to the message, and the welcome follows its receipt directed.
+        decision, sent = self.follow()
+        self.assertEqual((decision, sent[0][2]), ("IN_FLIGHT", follow_up_id(original, 1)))
+        self.assertTrue(self.ack())
+        self.assertEqual(self.counts()["reply_floods"], 1)
+        self.assertEqual(self.desk.ledger.pool(self.now)[:3], (2, 2, 920))
+
+    def test_missing_route_flood_of_any_command_waits_out_the_stations_route_grace(self):
+        self.transport.refusals = [visitors.NO_ROUTE, "receipt pending", visitors.NO_ROUTE]
+        self.assertEqual(self.say("MESH"), (WAIT, None))
+        self.assertEqual(self.floods(), 0)
+        self.now += visitors.RETRY_SECONDS
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        original = self.transport.asked[0][2]
+        fallback = pilot_requests.flood_fallback_id(original)
+        self.assertEqual([call[2] for call in self.transport.asked], [original, fallback, original, fallback])
+        self.assertEqual(self.transport.sent, [(VISITOR, MESH, fallback, self.transport.sent[0][3])])
         self.assertTrue(self.ack())
         self.now += 30
         self.assertIsNone(self.desk.step())
         self.assertFalse(self.desk.busy())
+        self.assertEqual((self.floods(), self.counts()["reply_floods"]), (1, 1))
         self.assertEqual(self.desk.ledger.pool(self.now)[:3], (1, 1, 460))
 
     def test_route_learned_during_missing_route_quote_still_goes_direct(self):
@@ -667,25 +716,25 @@ class Desk(DeskCase):
         self.assertTrue(self.ack())
         self.assertEqual(len(self.transport.sent), 1)
         self.assertEqual(self.transport.sent[0][2], self.transport.asked[0][2])
-        self.assertNotIn("ping_floods", self.counts())
+        self.assertNotIn("reply_floods", self.counts())
 
     def test_unsent_recovery_releases_its_cooldown_and_tries_the_original_route_again(self):
         self.transport.refusals = [visitors.NO_ROUTE]
         self.transport.result = {"sent": False, "untransmitted": True, "reason": "quote changed"}
         self.assertEqual(self.say("LLM PING")[0], WAIT)
-        self.assertTrue(visitors.ping_flood_allowed(self.db, self.now))
+        self.assertTrue(visitors.reply_flood_allowed(self.db, self.now))
         self.assertEqual(self.desk.ledger.pool(self.now)[:3], (0, 0, 0))
         original = self.transport.asked[0][2]
-        self.assertEqual(self.transport.sent[0][2], pilot_requests.ping_fallback_id(original))
+        self.assertEqual(self.transport.sent[0][2], pilot_requests.flood_fallback_id(original))
         self.transport.result = {}
         self.now += visitors.RETRY_SECONDS
         self.assertEqual(self.desk.step(), "IN_FLIGHT")
         self.assertEqual(self.transport.sent[-1][2], original)
         self.assertTrue(self.ack())
-        self.assertNotIn("ping_floods", self.counts())
+        self.assertNotIn("reply_floods", self.counts())
         self.assertEqual(self.desk.ledger.pool(self.now)[:3], (1, 1, 460))
 
-    def test_uncertain_flood_keeps_the_shared_cooldown_and_never_retries(self):
+    def test_uncertain_flood_stays_in_the_shared_limit_and_never_retries(self):
         self.transport.refusals = [visitors.NO_ROUTE]
         self.transport.result = {"sent": False, "reason": "quote changed"}
         self.assertEqual(self.say("LLM PING")[0], "UNKNOWN_DELIVERY")
@@ -694,25 +743,28 @@ class Desk(DeskCase):
         self.assertIsNone(self.desk.step())
         self.assertEqual(len(self.transport.sent), 1)
         self.desk = self.new_desk()
-        self.assertFalse(visitors.ping_flood_allowed(self.db, self.now))
+        self.assertEqual(self.floods(FLOODS_ALL - 1), FLOODS_ALL)
+        self.assertFalse(visitors.reply_flood_allowed(self.db, self.now))
         self.assertEqual(self.desk.ledger.pool(self.now)[:3], (1, 1, 460))
 
     def test_cancelled_recovery_after_ack_timeout_never_repeats_the_directed_send(self):
         self.assertEqual(self.say("LLM PING")[0], "IN_FLIGHT")
         original = self.transport.sent[-1][2]
         self.transport.result = {"sent": False, "untransmitted": True, "reason": "local airtime changed"}
-        self.now += 20
+        self.now += ACK_WINDOW
         self.assertEqual(self.desk.step(), WAIT)
-        self.assertTrue(visitors.ping_flood_allowed(self.db, self.now))
+        self.assertTrue(visitors.reply_flood_allowed(self.db, self.now))
         self.assertEqual(self.desk.ledger.pool(self.now)[:3], (1, 1, 460))
         self.transport.result = {}
         self.now += visitors.RETRY_SECONDS
         self.assertEqual(self.desk.step(), "IN_FLIGHT")
         self.assertTrue(self.ack())
-        fallback = pilot_requests.ping_fallback_id(original)
+        fallback = pilot_requests.flood_fallback_id(original)
         self.assertEqual([call[2] for call in self.transport.asked], [original, fallback, fallback])
+        self.assertEqual(len({call[1] for call in self.transport.asked}), 1)
+        self.assertEqual(len(set(self.transport.stamps)), 1)
         self.assertEqual(self.desk.ledger.pool(self.now)[:3], (2, 2, 920))
-        self.assertFalse(visitors.ping_flood_allowed(self.db, self.now))
+        self.assertEqual(self.floods(), 1)
 
     def test_unrelated_receipt_cannot_erase_a_recovery_or_its_original_debit(self):
         self.assertEqual(self.say("LLM PING")[0], "IN_FLIGHT")
@@ -720,10 +772,10 @@ class Desk(DeskCase):
         for arrival in (self.now - 0.1, self.now + 0.1, True, "now", float("nan"), float("inf")):
             self.assertFalse(self.desk.acknowledge(tag, arrival))
         self.assertTrue(self.desk.ledger.in_flight(self.desk._ref(VISITOR)))
-        self.now += 20
+        self.now += ACK_WINDOW
         self.assertEqual(self.desk.step(), "IN_FLIGHT")
         self.assertTrue(self.ack())
-        self.assertEqual(self.counts()["ping_floods"], 1)
+        self.assertEqual(self.counts()["reply_floods"], 1)
 
     def test_slow_ping_quote_cannot_extend_the_deadline(self):
         received = self.now
@@ -738,11 +790,11 @@ class Desk(DeskCase):
         with patch.object(self.transport, "quote", side_effect=slow_quote):
             self.assertEqual(self.desk.step(), "expired before reply")
         self.assertEqual(len(self.transport.sent), 1)
-        self.assertTrue(visitors.ping_flood_allowed(self.db, self.now))
+        self.assertTrue(visitors.reply_flood_allowed(self.db, self.now))
 
-    def test_ping_fallback_cancelled_even_by_late_ack_after_busy_quote(self):
+    def test_flood_fallback_cancelled_even_by_late_ack_after_busy_quote(self):
         self.assertEqual(self.say("LLM PING")[0], "IN_FLIGHT")
-        self.now += 22
+        self.now += ACK_WINDOW + 2
         self.transport.refusals = [BUSY]
         self.assertEqual(self.desk.step(), WAIT)
         self.assertFalse(self.ack())
@@ -758,23 +810,177 @@ class Desk(DeskCase):
         self.transport.result = {}
         self.assertEqual(self.say("LLM PING")[0], "IN_FLIGHT")
         self.assertEqual(self.say("HELP")[0], WAIT)
-        self.now += 23
+        self.now += ACK_WINDOW + 3
         self.assertEqual(self.desk.step(), "IN_FLIGHT")
         self.assertTrue(self.ack())
         self.assertFalse(self.desk.busy())
-        self.assertNotIn("ping_floods", self.counts())
+        self.assertNotIn("reply_floods", self.counts())
 
-    def test_ping_fallback_obeys_per_person_limit_and_disconnect(self):
-        for _ in range(2):
-            self.answered("LLM PING")
+    def test_flood_fallback_counts_for_the_persons_ten_minutes_and_not_their_day(self):
+        ref = self.desk._ref(VISITOR)
+        self.answered("LLM PING")
         self.assertEqual(self.say("LLM PING")[0], "IN_FLIGHT")
-        self.now += 21
+        self.assertEqual(self.desk.ledger.own(ref, self.now), (2, 2))
+        # Its receipt never comes. The same answer sent again is one more transmission for
+        # this person's ten minutes, as before, and no second answer for their day.
+        self.now += ACK_WINDOW + 1
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertEqual(self.desk.ledger.own(ref, self.now), (3, 2))
+        self.assertEqual(self.desk.ledger.pool(self.now)[:2], (3, 3))
+        self.assertEqual(self.counts()["reply_floods"], 1)
+        # Three transmissions in ten minutes: a new message from them is refused.
+        self.now += ACK_WINDOW + 1
+        self.assertIsNone(self.desk.step())
+        self.assertEqual(self.say("LLM PING"), ("visitor limit", None))
+        # The last answer a radio may have in ten minutes is not sent again past that limit.
+        self.answered("LLM PING", SECOND)
+        self.answered("LLM PING", SECOND)
+        self.assertEqual(self.say("LLM PING", SECOND)[0], "IN_FLIGHT")
+        self.now += ACK_WINDOW + 1
         self.assertEqual(self.desk.step(), "visitor limit")
+        # With the limit for all visitors full, nobody else is answered either.
+        self.assertEqual(self.desk.ledger.pool(self.now)[:2], (6, 6))
+        self.assertEqual(self.say("LLM PING", OTHER)[0], "all visitors limit")
+        self.assertEqual(self.counts()["reply_floods"], 1)
+
+    def test_a_guests_answers_are_sent_again_at_most_half_as_often_as_a_day_allows(self):
+        """A radio whose receipts never come back takes no more of what all visitors share in
+        ten minutes than before, and does not lose half its day's answers either."""
+        self.set_limits(per_10m=4, per_day=6, all_per_10m=20)
+        ref = self.desk._ref(VISITOR)
+
+        def unconfirmed():
+            """One message whose answer gets no receipt: what became of the answer, and of the
+            flood that follows it when its time is up."""
+            answer = self.say("LLM PING")[0]
+            if answer != "IN_FLIGHT":
+                return answer, None
+            self.now += ACK_WINDOW + 1
+            flood = self.desk.step()
+            # No receipt comes for the flood either, and the next answer waits for neither.
+            self.now += ACK_WINDOW + 1
+            self.desk.step()
+            return answer, flood
+
+        # Ten minutes hold four transmissions: two answers, each sent twice.
+        self.assertEqual([unconfirmed() for _ in range(3)],
+                         [("IN_FLIGHT", "IN_FLIGHT"), ("IN_FLIGHT", "IN_FLIGHT"), ("visitor limit", None)])
+        self.assertEqual((self.desk.ledger.own(ref, self.now), self.desk.ledger.resent(ref, self.now)), ((4, 2), (2, 2)))
+        self.assertEqual(self.desk.ledger.pool(self.now)[:2], (4, 4))
+        # A day's six answers get three floods, however they are spread.
+        self.now += 700
+        self.assertEqual(unconfirmed(), ("IN_FLIGHT", "IN_FLIGHT"))
+        self.now += 700
+        self.assertEqual(unconfirmed(), ("IN_FLIGHT", "visitor limit"))
+        self.assertEqual((self.desk.ledger.own(ref, self.now), self.desk.ledger.resent(ref, self.now)), ((1, 4), (0, 3)))
+        # Someone else's are their own.
+        self.assertEqual(self.say("LLM PING", SECOND)[0], "IN_FLIGHT")
+        self.now += ACK_WINDOW + 1
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertEqual(self.counts()["reply_floods"], 4)
+        self.assertEqual(self.counts()["refused:visitor limit"], 2)
+
+    def test_a_leave_keeps_the_ten_minutes_of_answers_sent_again(self):
+        """LEAVE erases the day, and the person's ten minutes hold across it, floods included."""
+        self.set_limits(per_10m=4, per_day=10, all_per_10m=20)
+        self.assertEqual(self.say("LLM PING")[0], "IN_FLIGHT")
+        self.now += ACK_WINDOW + 1
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.now += ACK_WINDOW + 1
+        self.assertIsNone(self.desk.step())
+        self.assertEqual(self.say("LEAVE")[0], "IN_FLIGHT")
+        self.assertTrue(self.ack())
+        self.answered("LLM PING")
+        # Four in ten minutes: an answer, its flood, and an answer after the LEAVE, with the
+        # LEAVE's own line counted for everyone and not for the person.
+        self.assertEqual(self.say("LLM PING"), ("IN_FLIGHT", self.transport.sent[-1][1]))
+        self.assertEqual(self.say("LLM PING"), ("visitor limit", None))
+
+    def test_flood_fallback_is_not_sent_after_a_disconnect(self):
         self.assertEqual(self.say("LLM PING", SECOND)[0], "IN_FLIGHT")
         self.desk.disconnected()
-        self.now += 21
+        self.now += ACK_WINDOW + 1
         self.assertIsNone(self.desk.step())
-        self.assertNotIn("ping_floods", self.counts())
+        self.assertNotIn("reply_floods", self.counts())
+
+    def test_a_relayed_reading_is_as_long_as_delivery_to_that_radio_allows(self):
+        """LINKTEST.md: short until a reply is confirmed, shortest for ten minutes after one is not."""
+        def ping(key=VISITOR):
+            event = self.message("LLM PING", key)
+            event["observation"].update(route="relayed", hops=2, path_hashes=["a57e", "06be"], snr_db=11.75)
+            before = len(self.transport.sent)
+            self.assertEqual(self.desk.offer(event), "QUEUED")
+            self.now += 1.1
+            self.assertEqual(self.desk.step(), "IN_FLIGHT")
+            return self.transport.sent[before][1].removesuffix(prompt.DM_HINT)
+
+        self.set_limits(per_10m=12, all_per_10m=20)
+        middle = "Pong via 2 repeaters (a57e>06be). SNR +11.75 dB is 06be's, not yours."
+        full = "Pong via 2 repeaters (a57e>06be). SNR +11.75 dB is 06be's signal, not yours."
+        short = "Pong via a57e>06be. Last hop SNR +11.75 dB."
+        # Nothing is known about delivery to this radio: five cipher blocks.
+        self.assertEqual(ping(), middle)
+        self.assertTrue(self.ack())
+        # That reply was confirmed and none went unconfirmed: the full reading.
+        self.now += 20
+        self.assertEqual(ping(), full)
+        # Its receipt never comes. The same words go out once more by flood, and that is confirmed.
+        self.now += ACK_WINDOW + 1
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertTrue(self.ack())
+        self.assertEqual([row[0] for row in self.db.execute("SELECT state FROM visitor_replies ORDER BY created")],
+                         ["ACKNOWLEDGED", "UNKNOWN_DELIVERY", "ACKNOWLEDGED"])
+        self.assertEqual(ping(), short)
+        self.assertLessEqual(len(short.encode()), 43)
+        self.assertTrue(self.ack())
+        # A confirmed short reply does not bring the long one back while the miss is recent.
+        self.now += 60
+        self.assertEqual(ping(), short)
+        self.assertTrue(self.ack())
+        # Another radio's replies are its own.
+        self.assertEqual(ping(SECOND), middle)
+        self.assertTrue(self.ack())
+        # Ten minutes after the miss, only the reply confirmed a minute after it is in view.
+        self.now += 560
+        self.assertEqual(ping(), full)
+        self.assertTrue(self.ack())
+        # With nothing in the last ten minutes, nothing is known again.
+        self.now += 601
+        self.assertEqual(ping(), middle)
+
+    def test_the_limit_warning_never_makes_a_reply_kept_short_after_a_miss_long_again(self):
+        """LIVE_HELP.md: after an unconfirmed reply the warning goes only within 43 bytes."""
+        def ping():
+            event = self.message("LLM PING")
+            event["observation"].update(route="relayed", hops=2, path_hashes=["a57e", "06be"], snr_db=11.75)
+            before = len(self.transport.sent)
+            self.assertEqual(self.desk.offer(event), "QUEUED")
+            self.now += 1.1
+            self.assertEqual(self.desk.step(), "IN_FLIGHT")
+            return self.transport.sent[before][1].removesuffix(prompt.DM_HINT)
+
+        self.set_limits(per_10m=4, all_per_10m=20)
+        short = "Pong via a57e>06be. Last hop SNR +11.75 dB."
+        ping()
+        self.assertTrue(self.ack())
+        # The next reply's receipt never comes; the flood after it is confirmed.
+        self.now += 20
+        ping()
+        self.now += ACK_WINDOW + 1
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertTrue(self.ack())
+        # The fourth transmission in ten minutes reaches the limit. Its reading stays short,
+        # and the warning that would make it long is left off.
+        self.now += 20
+        self.assertEqual(ping(), short)
+        self.assertTrue(self.ack())
+        self.assertEqual(self.say("LLM PING"), ("visitor limit", None))
+        # With no miss in view, the last reply carries the warning again.
+        self.now += 601
+        for _ in range(3):
+            self.assertNotIn("Wait", ping())
+            self.assertTrue(self.ack())
+        self.assertIn("Reply limit reached. Wait", ping())
 
     def test_a_visitors_ping_is_answered_from_that_message_and_nothing_names_them_on_disk(self):
         decision, reply = self.say("LLM PING")
@@ -1050,13 +1256,18 @@ class Desk(DeskCase):
         self.now += 60
         self.assertIsNone(self.desk.step())
         self.assertEqual(len(self.transport.sent), 2)
-        # An unacknowledged HELP never triggers a retry or the rest of a welcome.
+        # An unacknowledged HELP is flooded once, and never brings the rest of a welcome.
         self.welcome("HELP", key=SECOND)
-        self.now += 21
-        self.assertIsNone(self.desk.step())
+        self.now += ACK_WINDOW + 1
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertEqual(self.transport.sent[-1][:2], self.transport.sent[-2][:2])
         self.assertEqual(self.desk.status()["welcomes_under_way"], 0)
-        self.assertEqual(self.db.execute(
-            "SELECT state FROM visitor_replies ORDER BY created DESC LIMIT 1").fetchone()[0], "UNKNOWN_DELIVERY")
+        self.assertTrue(self.ack())
+        self.now += 60
+        self.assertIsNone(self.desk.step())
+        self.assertEqual(len(self.transport.sent), 4)
+        self.assertEqual([row[0] for row in self.db.execute(
+            "SELECT state FROM visitor_replies ORDER BY created DESC LIMIT 2")], ["ACKNOWLEDGED", "UNKNOWN_DELIVERY"])
         # It was not given, so it is still owed to that person.
         self.assertIsNone(self.desk.ledger.welcomed(self.desk._ref(SECOND)))
         # The stop switch, and arming again does not revive it.
@@ -1345,6 +1556,9 @@ class Desk(DeskCase):
         for refusal in (visitors.NO_ROUTE, BUSY, visitors.AIRTIME, STRAINED):
             key = f"{len(self.transport.sent) + 96:02x}" * 32
             self.transport.refusals = [refusal, refusal]
+            if refusal == visitors.NO_ROUTE:
+                # The flood offered behind each missing route is refused during the route grace.
+                self.transport.refusals = [refusal, "receipt pending"] * 2
             self.assertEqual(self.say("HELP", key), (WAIT, None))
             self.assertEqual(self.desk.status()["waiting"], 1)
             self.assertIsNone(self.desk.step())            # not due yet
@@ -1356,7 +1570,7 @@ class Desk(DeskCase):
             self.assertEqual(self.desk.status()["waiting"], 0)
             self.now += 700
         self.assertEqual(self.counts()["answered"], 4)
-        self.assertEqual({k for k in self.counts() if k.startswith("refused")}, set())
+        self.assertEqual({k for k in self.counts() if k.startswith("refused") or k == "reply_floods"}, set())
 
     def test_delayed_reply_can_use_75_seconds_but_welcome_still_expires_from_the_dm(self):
         received = self.now
@@ -1453,14 +1667,16 @@ class Desk(DeskCase):
 
         with patch.object(self.transport, "send_directed", side_effect=slow_send):
             self.welcome("HELP")
-            self.now += 19
+            self.now += ACK_WINDOW - 1
             self.desk.prune()
             self.assertEqual(self.follow()[0], "IN_FLIGHT")
-            self.now += 19
+            self.now += ACK_WINDOW - 1
             self.assertTrue(self.ack())
             self.transport.refusals = [visitors.NO_ROUTE]
             self.transport.overrides["timeout_ms"] = 31000
-            self.assertEqual(self.say("LLM PING", SECOND), ("IN_FLIGHT", "Pong."))
+            decision, text = self.say("LLM PING", SECOND)
+            self.assertEqual((decision, text[:13]), ("IN_FLIGHT", "Pong, direct."))
+            self.assertEqual(self.transport.sent[-1][2], pilot_requests.flood_fallback_id(self.transport.asked[-2][2]))
             tag = self.transport.sent[-1][3]
             arrived = self.now + 30
             self.now += 37
@@ -1489,7 +1705,7 @@ class Desk(DeskCase):
         self.assertEqual((decision, reply), ("IN_FLIGHT", MESH))
         self.assertEqual(self.counts()["refused:superseded by a newer message"], 1)
         # An acknowledgement that comes too late, or twice, settles nothing.
-        self.now += 21
+        self.now += ACK_WINDOW + 1
         self.assertFalse(self.ack())
         self.assertFalse(self.desk.acknowledge(1))
         self.assertFalse(self.desk.acknowledge("5001"))
@@ -1665,7 +1881,7 @@ class Session(DeskCase):
         self.session.drain()
         self.assertEqual(self.say("HELP")[0], "IN_FLIGHT")
         tag = self.transport.sent[-1][3]
-        self.now += 18
+        self.now += ACK_WINDOW - 2
         self.deliver(self.message("MESH", SECOND))
         offer = self.desk.offer
 
@@ -1718,6 +1934,41 @@ class Session(DeskCase):
         self.assertEqual(self.db.execute("SELECT state FROM visitor_replies").fetchone()[0], "ACKNOWLEDGED")
         status = self.session.status()["visitors"]
         self.assertEqual((status["today"]["answered"], status["today"]["acknowledged"], status["error"]), (1, 1, None))
+
+    def test_a_visitor_goes_next_as_soon_as_the_approved_replys_receipt_time_runs_out(self):
+        """An approved reply without a receipt holds visitors until its own time is up, not until a tick."""
+        quote, send = self.transport.quote, self.transport.send_directed
+
+        def flood_quote(key, text, stamp, *, visitor=False, flood_fallback=False, **more):
+            result = quote(key, text, stamp, visitor=visitor, flood_fallback=flood_fallback, **more)
+            if flood_fallback and not visitor:
+                # The station floods the approved reply's fallback. A resend changes the
+                # attempt number, so its receipt differs from the directed reply's.
+                result = dict(result, is_flood=True, flood_fallback=True, learned_directed=False,
+                              expected_ack=result["expected_ack"] + 1)
+            return result
+
+        def flood_send(*args, visitor=False, flood_fallback=False, **more):
+            result = send(*args, visitor=visitor, flood_fallback=flood_fallback, **more)
+            return dict(result, is_flood=True, flood_fallback=True) if flood_fallback and not visitor else result
+
+        self.transport.quote, self.transport.send_directed = flood_quote, flood_send
+        self.session.drain()
+        start = self.now
+        self.assertEqual(self.live.handle(self.approved()), "IN_FLIGHT")
+        self.deliver(self.message("HELP"))
+        for _ in range(60):
+            self.now += 1
+            self.session.drain()
+            if self.transport.sent:
+                break
+        # Neither the directed reply nor its flood got a receipt, and nothing ran the tick
+        # (service.py), whose next run could be up to 30 seconds away.
+        rows = self.db.execute("SELECT state, created FROM delivery_transactions ORDER BY created").fetchall()
+        self.assertEqual([(state, created - start) for state, created in rows],
+                         [("UNKNOWN_DELIVERY", 0), ("UNKNOWN_DELIVERY", ACK_WINDOW)])
+        self.assertEqual(self.now - start, 2 * ACK_WINDOW)
+        self.assertEqual([sent[:2] for sent in self.transport.sent], [(VISITOR, features.visitor_help(self.cfg))])
 
     def test_a_visitor_waits_while_the_approved_handsets_tour_is_under_way(self):
         from mesh_edge.tour import FollowUps
@@ -1786,7 +2037,7 @@ class Session(DeskCase):
 
     def test_counts_arrive_from_the_listener_without_touching_the_database_there(self):
         frames = [{"type": "connected", "visitors": "open"},
-                  {"type": "visitors", "seen": 3, "passed": 2, "limited": 1},
+                  {"type": "visitors", "seen": 3, "passed": 2, "limited": 1, "repeats": 2},
                   {"type": "visitors", "seen": 1, "passed": 0, "limited": 0}]
         frames += [self.message("HELP", f"{n:02x}" * 32) for n in range(160, 172)]
 
@@ -1801,13 +2052,15 @@ class Session(DeskCase):
         # Eight places. The rest were dropped and counted, and the connection was not ended.
         self.assertIsNone(self.session.last_error)
         self.assertEqual(self.session.visitor_events.qsize(), 8)
-        self.assertEqual(self.session.visitor_counts, {"seen": 4, "passed": 2, "limited": 5})
+        self.assertEqual(self.session.visitor_counts, {"seen": 4, "passed": 2, "limited": 5, "repeats": 2})
         self.assertEqual(self.db.execute("SELECT count(*) FROM visitor_counts").fetchone()[0], 0)
         self.session.connected = True
         self.session.drain()
         self.assertEqual(self.session.visitor_counts, {})
         today = self.desk.status()["today"]
         self.assertEqual((today["seen"], today["passed"], today["station_limited"]), (4, 2, 5))
+        # Later attempts of a message that had its reply: counted, and nothing else is known of them.
+        self.assertEqual(today["repeats"], 2)
         # Four of the eight wait for the radio. The other four found the desk's own queue full.
         self.assertEqual((self.desk.status()["waiting"], today["refused:visitor queue full"]), (MAX_WAITING, 4))
 
@@ -2093,6 +2346,46 @@ class Service(unittest.TestCase):
                                  ("visitors", {"operation": "resume"}),
                                  ("visitors", {"operation": "limit", "name": "per_10m", "value": 2})])
 
+    def test_the_advert_command_floods_by_default_and_waits_out_a_busy_station(self):
+        from mesh_edge import cli
+
+        calls, answers, naps = [], [], []
+
+        def control(socket, operation, args=None, timeout=12):
+            calls.append((operation, dict(args), timeout))
+            return {"decision": answers.pop(0)}
+
+        def run(argv, *decisions):
+            calls.clear()
+            answers[:] = decisions
+            with patch("mesh_edge.pilot.control", control), patch("builtins.print") as shown, patch(
+                    "time.sleep", naps.append):
+                try:
+                    cli.main(argv)
+                    status = 0
+                except SystemExit as stop:
+                    status = stop.code
+            self.assertFalse(answers)
+            self.assertEqual(json.loads(shown.call_args.args[0]), {"decision": decisions[-1]})
+            return status
+
+        # A busy station spent nothing, so the same request is offered until it is taken.
+        self.assertEqual(run(["advert"], "discovery quote unavailable", "declined before transmit",
+                             "submitted single flood advert"), 0)
+        self.assertEqual([(op, args["flood"], timeout) for op, args, timeout in calls],
+                         [("manual_advert", True, 20)] * 3)
+        self.assertEqual(len({args["request_id"] for _, args, _ in calls}), 1)
+        self.assertRegex(calls[0][1]["request_id"], r"\A[0-9a-f]{32}\Z")
+        self.assertEqual(naps, [2, 2])
+        self.assertEqual(run(["advert", "--zero-hop"], "submitted single local advert"), 0)
+        self.assertIs(calls[0][1]["flood"], False)
+        # Anything else is final: an uncertain handoff is never asked for twice, and neither is a refusal.
+        for decision in ("handoff uncertain", "user cooldown", "manual discovery disabled or disarmed"):
+            self.assertEqual(run(["advert"], decision), 1)
+            self.assertEqual(len(calls), 1)
+        self.assertEqual(run(["advert", "--wait", "0"], "congestion or unknown load"), 1)
+        self.assertEqual(len(naps), 2)
+
 
 class Client(unittest.TestCase):
     """The worker's connection: what it asks of the station and what it accepts from it."""
@@ -2200,6 +2493,19 @@ class Client(unittest.TestCase):
         # A link test without its reception cannot be answered and is not passed on.
         self.assertEqual(next(gen), {"type": "heartbeat"})
         self.assertEqual(next(gen), {"type": "visitors", "seen": 2, "passed": 1, "limited": 0})
+
+    def test_the_stations_numbers_may_name_later_attempts_of_a_message(self):
+        pilot = self.make("open")
+        gen = self.stream(pilot, self.hello | {"visitors": "open"},
+                          {"type": "visitors", "seen": 3, "passed": 1, "limited": 0, "repeats": 2},
+                          {"type": "visitors", "seen": 1, "passed": 1, "limited": 0})
+        next(gen)
+        self.assertEqual(next(gen), {"type": "visitors", "seen": 3, "passed": 1, "limited": 0, "repeats": 2})
+        # A station that names none sends the frame it always sent.
+        self.assertEqual(next(gen), {"type": "visitors", "seen": 1, "passed": 1, "limited": 0})
+        for bad in (-1, True, "2", 100001):
+            with self.subTest(repeats=bad), self.assertRaises(ValueError):
+                pilot._visitor_count({"type": "visitors", "seen": 1, "passed": 1, "limited": 0, "repeats": bad})
 
     def test_frames_that_do_not_fit_the_stage_end_the_connection(self):
         bad = [

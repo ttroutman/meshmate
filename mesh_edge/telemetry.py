@@ -198,6 +198,110 @@ LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.()-]{0,31}")
 PREFIX = re.compile(r"(?:[0-9a-f]{2}){1,3}")
 
 
+FRESH_ADVERT = 600  # seconds between a zero-hop advert's own timestamp and the time it was heard
+
+
+def direct_companion_key(raw_packet, original_path, heard=None):
+    """The key of a companion radio heard with no relay, from one archived advert, or None.
+
+    The advert's own path byte must say zero hops, and openHop must have recorded no received
+    path for it. Whether the repeater then forwarded the advert is no evidence either way: the
+    archive keeps each packet as it was received.
+
+    A flood advert with no hops (route 1, or route 0 when scoped to a region) came straight from
+    its sender. So did a zero-hop advert (route 2), which no repeater passes on. Older firmware
+    shares another radio's contact in that same form by replaying that radio's stored advert,
+    so a zero-hop advert counts only if its timestamp is within ten minutes of HEARD, the time
+    the archive received it. A share sent with transport codes (route 3) never counts.
+
+    The node type is the low nibble of the advert's flags byte, after the 32-byte key, 4-byte
+    timestamp and 64-byte signature: 1 is a companion (chat) radio, so repeaters, rooms and
+    sensors are left out.
+    """
+    if not isinstance(raw_packet, str) or len(raw_packet) > 600:
+        return None
+    try:
+        data = bytes.fromhex(raw_packet)
+        if original_path is not None and json.loads(original_path) != []:
+            return None
+    except (TypeError, ValueError):
+        return None
+    route = data[0] & 0x03 if data else 3
+    at = 5 if route == 0 else 1  # transport codes come before the path byte
+    # Payload type 4 is an advert. The path byte holds the hop count below a two-bit hash width.
+    if (route == 3 or len(data) <= at or (data[0] >> 2) & 0x0F != 4
+            or data[at] & 0x3F or data[at] >> 6 == 3):
+        return None
+    payload = data[at + 1:]
+    if len(payload) < 101 or payload[100] & 0x0F != 1:
+        return None
+    if route == 2 and not (number(heard)
+                           and abs(int.from_bytes(payload[32:36], "little") - heard) <= FRESH_ADVERT):
+        return None
+    return payload[:32].hex()
+
+
+class DirectCompanions:
+    """Distinct companion radios whose own adverts the repeater heard directly in the last 24 hours.
+
+    Reads the archive by row ID a bounded slice per sample, so neither the first read nor a busy
+    day holds the 1 s archive socket. Keys stay in this process's memory, each for 24 hours from
+    its last direct advert; only the count leaves. None until the scan has covered the whole
+    24 hours and caught up with the newest row.
+    """
+
+    WINDOW = 86400
+    CHUNK = 5000        # row IDs read per sample (one sample every 20 s by default)
+    MAX_KEYS = 4096
+
+    def __init__(self):
+        self.cursor = None
+        self.seen = {}
+
+    def _first_id(self, db, low, high, since):
+        """The first row ID at or after SINCE. Archive rows are written in time order."""
+        while low < high:
+            middle = (low + high) // 2
+            row = db.execute("SELECT timestamp FROM packets WHERE id>=? ORDER BY id LIMIT 1", (middle,)).fetchone()
+            if row is None or not number(row[0]) or row[0] >= since:
+                high = middle
+            else:
+                low = middle + 1
+        return low
+
+    def update(self, db, now, high, verified=None):
+        """Read the next slice. Returns the count, or None while it is incomplete."""
+        since = now - self.WINDOW
+        if self.cursor is None or high < self.cursor:
+            low = db.execute("SELECT coalesce(min(id),0) FROM packets").fetchone()[0]
+            self.cursor = self._first_id(db, low, high + 1, since) - 1
+            self.seen = {}
+        stop = min(high, self.cursor + self.CHUNK)
+        rows = db.execute(
+            """SELECT timestamp,raw_packet,original_path FROM packets
+               WHERE id>? AND id<=? AND type=4 AND route IN (0,1,2) AND rssi<0""",
+            (self.cursor, stop),
+        )
+        for ts, raw, original in rows:
+            if not number(ts) or not since <= ts <= now + 60:
+                continue
+            key = direct_companion_key(raw, original, ts)
+            if key is not None:
+                self.seen[key] = max(ts, self.seen.get(key, ts))
+        self.cursor = stop
+        self.seen = {k: ts for k, ts in self.seen.items() if ts >= since}
+        if len(self.seen) > self.MAX_KEYS:
+            self.cursor, self.seen = None, {}
+            return None
+        if stop < high:
+            return None
+        keys = self.seen.keys()
+        if verified is not None:
+            # Count only keys openHop's signature-checking advert handler also recorded.
+            keys = verified(sorted(keys))
+        return len(keys)
+
+
 def approved_infrastructure():
     path = os.environ.get("MESH_EDGE_INFRASTRUCTURE_FILE")
     if not path:
@@ -326,6 +430,7 @@ class Collector:
         self.archive = Path(archive)
         self.cursor = None
         self.last_neighbor_read = None
+        self.direct = DirectCompanions()
         self.last_noise_ts = None
         self.last_stats_poll = None
         self.last_completed_minute = None
@@ -480,6 +585,22 @@ class Collector:
                 result["values"]["observed_repeaters"] = count
                 result["sources"]["observed_repeaters"] = "openhop_archive"
                 self.last_neighbor_read = now
+
+            def verified(keys):
+                if "adverts" not in optional_tables:
+                    return keys
+                found = set()
+                for i in range(0, len(keys), 500):
+                    part = keys[i:i + 500]
+                    found.update(row[0] for row in db.execute(
+                        f"""SELECT DISTINCT lower(pubkey) FROM adverts WHERE is_repeater=0
+                            AND lower(pubkey) IN ({','.join('?' * len(part))})""", part))
+                return [k for k in keys if k in found]
+
+            direct = self.direct.update(db, now, high, verified)
+            if direct is not None:
+                result["values"]["direct_companions"] = direct
+                result["sources"]["direct_companions"] = "openhop_archive"
         finally:
             db.close()
 

@@ -12,9 +12,31 @@ Send `PING` or ask `Can you hear me?` A reply might start like this.
 
 **Direct** means G3-Console heard your radio itself. The signal-to-noise ratio (SNR) compares your signal with the noise at the receiver. Here the signal was 3.5 dB below the noise, yet the LoRa radio still decoded it.
 
-If a repeater passed your message along, the reading belongs to the last repeater in the chain. Before [comparing signal readings](RF_MEASUREMENT_SEMANTICS.md#read-a-signal-margin) from different spots, check that both say **direct**.
+If a repeater passed your message along, the reading belongs to the last repeater in the chain, and the reply says so.
 
-At six or more hops, a `PING` by DM gets a short reply to save airtime. For example, you might see “Pong, 10 repeaters. Last hop SNR +3.25 dB.” Send `PATH` for the relay list.
+> Pong via 2 repeaters (2a>b6). SNR -3.25 dB is b6's signal, not yours.
+
+Before [comparing signal readings](RF_MEASUREMENT_SEMANTICS.md#read-a-signal-margin) from different spots, check that both say **direct**.
+
+A DM sent over a route your radio saved arrives without its list of repeaters, so G3 can’t tell whose signal it measured.
+
+> Pong. SNR +8.0 dB, yours or a repeater's: a saved path hides which.
+
+`PATH` says how to see the route. Resetting the path makes your radio flood its next DM, so do it when you need the route or when replies have stopped, not before every `PING`.
+
+**How long the reply is.** A long packet is lost on a weak hop more often than a short one. When your message came through a repeater or over a saved route, G3 looks at its replies to your radio in the last ten minutes.
+
+| Replies to your radio in the last ten minutes | A `PING` gets |
+| --- | --- |
+| One was confirmed and none went unconfirmed | The full reply, with the repeaters’ names where G3 knows them and a note when one applies. |
+| None yet | A reply of at most 75 bytes, like the two above. |
+| One went unconfirmed | The shortest form, at most 43 bytes: “Pong via 2a>b6. Last hop SNR -3.25 dB.” or “Pong. SNR +8.0 dB, yours or a repeater's.” |
+
+A reply counts as unconfirmed when its directed send got no receipt, even if the flood after it got through, and when G3 restarted while it was on its way. A message G3 heard with no repeater between gets the full reply unless a reply went unconfirmed. Questions in plain words, such as “how do I sound”, follow the same rule.
+
+`PATH` gives the repeaters it read in full, because they are what you asked for, and cuts them to 75 bytes only after an unconfirmed reply. When G3 couldn’t read the route, `PATH` stays within 75 bytes until a reply to your radio is confirmed, and within 43 after an unconfirmed one. Your last reply in ten minutes can run longer than the table says, because it carries the limit warning. After an unconfirmed reply the warning is left off unless the whole reply stays within 43 bytes, so that the reading still gets through. On the operator’s approved handset, a `PING` over a saved route gets “Pong.” alone when G3 holds a relay path to send it on.
+
+At six or more hops, a `PING` by DM always gets the short reply. For example, you might see “Pong, 10 repeaters. Last hop SNR +3.25 dB.” Send `PATH` for the relay list.
 
 ### Follow your route
 
@@ -39,11 +61,21 @@ If you’re wondering whether multiple repeaters can reach the station from your
 
 If replies stop after you move, open the G3-Console contact, choose **Reset Path**, and send one `PING` by DM. Anyone who can use the bot can try this. Leave the conversation open for up to 75 seconds. A newer DM can cancel a pending reply.
 
-Look for an **incoming** “Pong.” The “Delivered” label on your outgoing message only confirms the trip to G3. A busy station may still be waiting for an acknowledgment of an earlier reply. Let one request finish before starting another.
+Look for an **incoming** reply that starts with “Pong”. The “Delivered” label on your outgoing message only confirms the trip to G3. A busy station may still be waiting for an acknowledgment of an earlier reply. Let one request finish before starting another.
 
-G3 tries the saved route or a usable list of repeaters from your DM first. It waits at least 20 seconds for an acknowledgment, longer on long routes. If the receipt doesn’t come back in time, G3 can send one short encrypted **“Pong.”** by flood. If G3 knows your radio but has no usable route, it can go straight to that one flood. Your radio can return a `PATH` packet that teaches G3 a route for your next DM.
+A radio floods a DM only when it has no working route: on first contact, after **Reset Path**, or after its directed attempts went unanswered. G3 first waits for the copies of that DM and the route exchange that follows it to go quiet. That takes at least four seconds and at most ten. Then it picks the first of these that applies.
 
-A flood asks multiple repeaters to carry the packet. G3 shares **one automatic fallback every ten minutes** across visitors and the operator. The usual reply limits, airtime checks and 75-second window still apply. You may see two replies if your radio received the first one but its receipt got lost.
+1. Your radio’s own `PATH` packet arrived and changed the route G3 holds: the reply follows that route, even one with no repeater, and so do the pages that follow it.
+2. A directed reply to your radio went unconfirmed in the last minute, and no later one was confirmed: the reply is flooded.
+3. G3 heard this DM through repeaters: the reply goes back through the same repeaters in reverse order, and so do the tour or welcome pages that follow it. A route G3 saved before the DM arrived is not used, because your radio has just said that routes are in doubt.
+4. G3 heard this DM with no repeater between at 8 dB SNR or better, and holds no route through repeaters: the reply goes straight to your radio.
+5. Otherwise the reply is flooded.
+
+After a directed reply G3 waits at least 10 seconds for an acknowledgment, longer on long routes. If the receipt doesn’t come back in time, G3 sends the same encrypted reply once more by flood. A retry that your radio sends of the same message is the same request. It is answered once. A flooded retry restarts the wait, but only within 45 seconds of the first try, and it becomes the relay path G3 keeps for your next directed DM. If your radio is still retrying after the reply and its flood have both gone out, G3 answers it again.
+
+For a directed DM, G3 tries the saved route or a usable list of repeaters from your DM first, and the same single flood follows a missing receipt. If G3 knows your radio but has no usable route, it waits about six seconds for one to arrive and then goes straight to that one flood. This applies to every reply by DM, not only to `PING`. Your radio returns a `PATH` packet that teaches G3 a route for your next DM.
+
+A flood asks multiple repeaters to carry the packet. G3 allows **six flooded replies per radio and twelve in total every ten minutes**, shared by visitors and the operator. The later messages of a tour or welcome are never flooded. The usual reply limits, airtime checks and 75-second window still apply. You may see two replies if your radio received the first one but its receipt got lost.
 
 **Operator’s approved handset only** — You can also DM `REPATH`. Wait for the encrypted “Route check. Send PING.” and then send one `PING`. This explicit check has its own ten-minute limit. A lost acknowledgment still counts.
 
@@ -53,7 +85,7 @@ Sending another directed DM won’t extend the temporary route. A new flood from
 
 **Moved since the route was saved?** If G3 misses two acknowledgments on the same saved multi-hop route within ten minutes, it can try the repeaters from your next freshly relayed DM in reverse order. The route must differ from the saved one. This changes the route of one reply, costs no extra transmission and leaves the saved contact alone. A receipt that reaches G3 before that attempt can cancel the change.
 
-After an incoming “Pong.”, send `HELP` once and look for a list of commands. This tests a normal directed reply. Only the short recovery Pong and the operator’s explicit route check can go by flood.
+After the reply arrives, send `HELP` once and look for a list of commands. This tests a normal directed reply over the route G3 has just learned.
 
 ## Compare signals with LinkIQ
 

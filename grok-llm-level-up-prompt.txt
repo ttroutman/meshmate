@@ -1,0 +1,101 @@
+You are Grok Code in this repository:
+
+  /Users/ttroutman/Documents/AI-Project/G3-Linux/meshmate
+
+Go all out. Use the largest useful wave of parallel read-only subagents the session can run, then you alone write one report. Research how the local LLM on this station could be more useful. Do not implement anything.
+
+Write the report to exactly one new file:
+
+  grok-llm-level-up.md
+
+That file is the only write you may make. Do not edit, reformat, delete, or create any other file. Do not commit, push, open a PR, install packages, start services, SSH, open a database, call llama.cpp, send mesh traffic, or run the app. Reading source, docs, tests, and fixtures is allowed. Running tests is not. Do not use the web, the deep-research workflow, or any host outside this working tree. If a fact is not in this tree, say it is unknown. Do not copy tokens, private keys, live credentials, or real DM text into the report. The public G3-Console contact link in README.md is not a secret, but do not spread other key material.
+
+## What this station is
+
+MeshMate is the Python worker beside openHop on one board. The live station is a BQ Voyage Station G3 motherboard, SX1262 LoRa, Debian 13, Radxa Cubie A7Z with 2 GB of RAM. openHop Repeater 1.1.5 and Core 1.1.4 own the radio, forwarding, and the companion identity. MeshMate does not own the radio.
+
+On Austin’s mesh the names are split on purpose:
+
+- G3-Console is the companion contact people DM. It is the bot.
+- G3-Rover is the repeater. It forwards other people’s packets.
+- The same board runs both. A packet the repeater hears is not the same event as a DM the companion decrypts.
+
+The on-board model is a small local llama.cpp server, reached at 127.0.0.1:8080, identified in code as qwen3-0.6b. It has no radio, admin socket, or database handle. Code computes facts. The model may phrase a fact it was handed, inside a tiny reply. Explicit commands beat free-form chat. Guest chat starts only after CHAT ON, stays in memory, and is one DM reply of at most 150 bytes, about 44 tokens. The board needs roughly 384 MiB free, a cool CPU, and calm traffic before the model runs. Two A76 cores are the budget that already exists. Do not propose a bigger model, a longer context, tool-calling into SQLite, or a second always-on model unless you also show it cannot fit this board. Prefer the pattern already in meshdiag_prompt.py, mesh_edge/inference.py, mesh_edge/chat.py, and mesh_edge/features.py: fixed lines and measured FACTS in code, model last.
+
+Read these before you judge any idea. Do not treat this prompt as a substitute for them:
+
+- README.md, ARCHITECTURE.md, PRIVACY.md, LIVE_HELP.md, LINKTEST.md, DIAGNOSTICS.md, RF_MEASUREMENT_SEMANTICS.md, GUI.md, DEPLOYMENT.md, SECURITY.md
+- mesh_edge/chat.py, inference.py, features.py, commands.py, visitors.py, pilot.py, live_openhop.py, governor.py, telemetry.py, diagnostics.py, linkiq.py, linktest_live.py, linktest_facts.py, storage.py, wywo.py, community_wywo.py, station.py
+- meshdiag_prompt.py, llm-linktest-brief.md
+- deploy/openhop/ and deploy/live/ for what the companion plugin actually emits
+- tests that name visitors, chat, question sorting, live help, telemetry, and direct reception
+
+## Two answers the operator wants the bot to be able to give
+
+A person DMs G3-Console in plain words. The bot should be able to answer, honestly, within one short DM:
+
+1. How many users have accessed G3-Console by DM.
+2. How many companions have accessed the repeater directly.
+
+These are different populations. Do not merge them into one “user count.”
+
+Question 1 is about the companion. Count distinct senders who sent a DM that this companion decrypted and accepted, addressed to G3-Console. Include a PING or Hi from someone who never signed up for WYWO, because that is still access by DM. Exclude public channel posts, forwarded ciphertext between two other radios, adverts, and packets the repeater only repeated. Say whether the unit is a full public key, a keyed hash, or a display name, and why a display name is the wrong unit. Say what “accessed” requires: any accepted DM, a DM that got a reply, a completed signup, or a chat session. Recommend one definition and say what the others would change.
+
+Question 2 is about the repeater’s own radio, not about DMs to the bot. Count distinct companion identities the repeater heard directly: zero hops, this SX1262 decoded that radio, the signal is that radio’s own signal. A companion whose packet arrived through another repeater accessed the mesh, not this repeater directly. A node that only appears as a relay ID inside someone else’s path is not a direct companion. Use the project’s own words for a direct reception (recv_direct_count, direct_verified, observed hop count 0, and the last-hop rule in RF_MEASUREMENT_SEMANTICS.md). Map the operator’s word “companions” onto MeshCore and openHop identities as this repo uses them: companion contact, repeater, visitor handset, approved handset, paired second radio. If the code uses “companion” for this station’s own bot identity, say so, and do not let that meaning silently replace “other radios heard at zero hops.”
+
+For each question the report must answer, from the code:
+
+- Can the worker answer it today from data it already stores? Quote the table or memory structure and the retention window.
+- Which lookalike stores must not be used as that count: GUI message archive, openHop contact table, repeater packet archive, advert catalog, visitor_known, reply-budget rows, MeshDiag topology, LinkIQ history, WYWO registrations. Say what each one actually counts.
+- What is missing for an honest answer over 24 hours, 7 days, and “since boot.”
+- The smallest added record that would make the count true, who it identifies, how long it lives, what LEAVE and CLEAR do to it, and whether a quiet mesh makes the count identify one person. PRIVACY.md already warns that a single active radio makes an aggregate personal. A public count must have a floor or a refusal when the number is small. State the floor you recommend and why.
+- Who may ask: any visitor, a signed-up inbox, or only the approved handset. Default to the narrower audience when the count can be linked back to a person. The approved handset already has a wider command set. Visitors already share tight reply budgets.
+- How code should answer: a fixed line from features.py-style text, not a model invention. The model may add one clause only when code also passes a FACTS block that contains the number. If FACTS lacks the number, the only legal reply is that the station does not know. Never let the model estimate, round from a story, or read the database.
+- A sample DM and a sample reply that fit the existing visitor reply size. Show the FACTS block the model would see if a model is involved at all. Prefer no model for a pure count.
+
+Also say how the two numbers can be asked in the same breath (“how many people DM’d you, and how many radios can you hear directly?”) without the reply mixing last-hop SNR with the sender’s own signal.
+
+## Other mesh features
+
+Mine the tree for every other question a person on the mesh would actually ask this repeater, that code can already measure or could measure without giving the model a new power. Keep what is specific to this station. Drop generic chatbot ideas.
+
+Look hard at:
+
+- Direct versus relayed hearing, last-hop SNR versus the sender’s own signal, PATH, PING, route repair, flood versus directed reply.
+- Whether the repeater is busy, noisy, or failing to get acknowledgements back, in words a handset user can use.
+- What the station can and cannot do for this radio: WYWO, tour, chat, link tests, visitor reply limits, time left in a limit. Counts of held mentions for the asking radio only. Never another person’s inbox, watches, name, key, route, or DM.
+- Neighbor repeaters and infrastructure the station has actually heard, with the collision and staleness rules the code already has. No guessed coverage map. No coordinates in a DM.
+- Clock skew, duplicate floods, airtime the station itself is using, and why a reply was late or missing.
+- Differences among approved handset, paired second radio, community visitor, and a stranger who only sent PING.
+- Operator-only LinkIQ and diagnostics that must stay off the visitor DM path.
+- Questions the model is already forbidden to answer (itself, weather, news, scores, prices, a claimed reading of the asker’s signal) and whether any mesh question should join that list.
+
+Rank the extras. For each survivor give: the plain question, the command or sentence that should trigger it, the code that already knows the fact, the privacy and airtime cost, whether it needs new retention, and whether a fixed line is enough. Mark anything that would need a schema change, a new companion event, or a longer reply as a proposal, not as something the station can do now. Cut any idea that needs the model to see other people’s traffic, to transmit on its own, to keep a transcript on disk, or to run when the ResourceGuard would refuse.
+
+## How to use agents
+
+Do the reading with a single parallel wave of read-only subagents. You write every subagent prompt yourself. A subagent cannot see this conversation, so each prompt must contain the station facts, the two questions, the write ban, and the exact files that agent owns. No subagent may write or edit files, including the report. No subagent may spawn further agents. Do not start a second wave unless a first-wave agent stopped before it covered its files.
+
+Launch all of these together:
+
+1. Local model path. Own chat.py, inference.py, features.py, topic shadow files, meshdiag_prompt.py, llm-linktest-brief.md, and the chat and question-sorting tests. Return how a DM becomes a model call, what the model is allowed to see, byte and token limits, and the existing FACTS pattern to copy.
+2. DM access accounting. Own visitors.py, pilot.py, commands.py, governor.py, live_openhop.py, community_wywo.py, wywo.py. Return every place a sender key is stored or hashed after a DM, the retention, and which of those stores can or cannot answer question 1.
+3. Direct reception. Own telemetry.py, diagnostics.py, linkiq.py, linktest_live.py, linktest_facts.py, linktest_store.py, RF_MEASUREMENT_SEMANTICS.md, LINKTEST.md. Return how a zero-hop companion is identified, which counters are station-wide rather than per companion, and which stores can or cannot answer question 2.
+4. Companion versus repeater boundary. Own ARCHITECTURE.md, README.md, DEPLOYMENT.md, deploy/openhop/, deploy/live/. Return the event fields that prove a packet was a DM to this companion, and the fields that prove the repeater heard another radio directly.
+5. Privacy and retention. Own PRIVACY.md, SECURITY.md, storage.py, and the schema strings in the modules above. Return what a new counter is allowed to store, what LEAVE must delete, and where a small count becomes personal.
+6. Reply budget and wording. Own LIVE_HELP.md, DIAGNOSTICS.md, GUI.md, features.py, tour.py, and the command grammar in commands.py. Return the byte limits, who may receive which class of fact, and fixed lines that already sit next to the two questions.
+
+When the wave returns, check the citations yourself by reading the named lines. If two agents disagree, the source wins. Drop any claim you cannot tie to a file and a symbol.
+
+## Report shape
+
+Write grok-llm-level-up.md in plain Markdown. Lead with the answer. Use these sections and no others:
+
+1. What the bot can honestly say today, for the two questions. If the answer is “it cannot,” say that in the first paragraph.
+2. Question 1, G3-Console DM users. Definition, existing stores, gaps, proposed record, who may ask, sample DM and fixed reply, FACTS block only if a model touch is justified.
+3. Question 2, companions heard directly by the repeater. Same subsections. Include the last-hop trap in words a later implementer cannot miss.
+4. Ranked other mesh features. One subsection each. Put the rank in the heading.
+5. What not to build. Model-side tools, disk transcripts, cross-user context, counts with no small-number floor, anything that does not fit the A7Z.
+6. Evidence index. Path and symbol for every claim in sections 1 to 4. No claim without a row.
+
+Stay concrete. Name tables, functions, and limits. Do not tell a later session to “consider exploring.” The report is suggestions only. It must not contain a patch, a migration, or instructions that change the running station.

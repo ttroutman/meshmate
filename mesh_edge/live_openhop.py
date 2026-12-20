@@ -20,7 +20,7 @@ from pathlib import Path
 
 from .telemetry import host_values, number
 from .commands import COMMANDS, WELCOME_AFTER
-from .live_help import PING_FALLBACK_REPLY, STRAINED
+from .live_help import STRAINED
 from .tour import FOLLOW_UPS
 from .visitors import VISITOR_FOLLOW_UPS, scope as visitor_scope
 from .wywo_channels import MAX_CHANNELS, all_post_text, channel_command, public_channel_name, valid_alias
@@ -34,6 +34,7 @@ UINT32_MAX = 0xFFFFFFFF
 EVENTS = "/api/companion/pilot_events"
 DIRECTED = "/api/companion/directed_text"
 BOT_REPLY = "/api/companion/bot_reply"
+ADVERT = "/api/companion/manual_advert"
 CHANNEL_COMMANDS = frozenset(f"LLM {cmd}" for cmd in ("ALIVE", "PING", "PATH", "MULTI", "HELP", "ABOUT"))
 DM_COMMANDS = CHANNEL_COMMANDS | {"LLM ASK", "LLM HEALTH", "LLM TRACE"}
 
@@ -389,9 +390,12 @@ class OpenHopPilot:
     def _visitor_count(self, raw):
         """How many messages from other people the station saw: numbers, nothing else."""
         if (self._session is None or self.visitors_negotiated is None
-                or set(raw) - {"type", "seen", "passed", "limited"}):
+                or set(raw) - {"type", "seen", "passed", "limited", "repeats"}):
             raise ValueError("unrequested visitor count")
         counts = {name: raw.get(name, 0) for name in ("seen", "passed", "limited")}
+        if "repeats" in raw:
+            # Later attempts of messages that were given their reply already: the same request.
+            counts["repeats"] = raw["repeats"]
         if any(type(value) is not int or not 0 <= value <= 100000 for value in counts.values()):
             raise ValueError("invalid visitor count")
         return {"type": "visitors", **counts}
@@ -684,9 +688,10 @@ class OpenHopPilot:
 
     def _post(self, body, endpoint=DIRECTED):
         # A busy channel can delay the single radio write past four seconds.
-        # Only a directed send waits on that write. Never repeat a lost POST.
+        # A directed send and an operator's advert wait on that write. Never repeat a lost POST.
         sending = endpoint == DIRECTED and body.get("operation") == "send"
-        conn = http.client.HTTPConnection("127.0.0.1", 8000, timeout=12 if sending else 4)
+        waits = sending or (endpoint == ADVERT and body.get("operation") == "send")
+        conn = http.client.HTTPConnection("127.0.0.1", 8000, timeout=12 if waits else 4)
         try:
             try:
                 headers = _auth(self.token_file) | {"Content-Type": "application/json"}
@@ -731,13 +736,11 @@ class OpenHopPilot:
                      or (self.visitors_negotiated == "named" and key in self.visitor_keys)))
 
     def _body(self, key, text, timestamp, request_id=None, *, linktest=False, visitor=False, repath=False,
-              ping_fallback=False):
+              flood_fallback=False):
         # The native grant decides how to route the packet. Never ask for a flood over HTTP.
-        if ping_fallback is not False:
-            if (ping_fallback is not True or repath is not False or text != PING_FALLBACK_REPLY
-                    or not self.full or self.live_negotiated not in ("dm", "#bot")
-                    or not ((visitor is True and linktest is False) or (visitor is False and linktest is True))):
-                raise ValueError("invalid PING fallback")
+        if flood_fallback is not False:
+            if flood_fallback is not True or repath is not False or not self.full:
+                raise ValueError("invalid flood fallback")
         if repath is not False:
             from .linktest_live import REPATH_REPLY
             if (repath is not True or linktest is not True or visitor is not False
@@ -773,8 +776,11 @@ class OpenHopPilot:
             timestamp=timestamp,
         )
 
-    def manual_discovery(self, operation, quote=None, *, proof=None):
-        """One local operator action. Uses a separate capability in the station policy."""
+    def manual_discovery(self, operation, quote=None, *, proof=None, flood=False):
+        """One local operator action. Uses a separate capability in the station policy.
+
+        The advert reaches direct neighbors only, or the mesh when `flood` is true.
+        """
         session = self._session
         if session is None or not 0 <= time.monotonic() - self._last_event <= 15 or not _resources_ok():
             raise ValueError("resources or connection unavailable")
@@ -785,9 +791,12 @@ class OpenHopPilot:
             body["proof"] = proof
         elif operation != "quote":
             raise ValueError("invalid operator discovery quote")
-        result = self._post(body, "/api/companion/manual_advert")
+        elif flood:
+            body["flood"] = True
+        result = self._post(body, ADVERT)
         if (session is not self._session or result.get("sender_public_key") != self.station
-                or result.get("zero_hop") is not True):
+                or result.get("zero_hop") is not (not flood)):
+            # The station must name the route that was asked for, on the quote and on the send.
             raise ValueError("unverified operator discovery")
         if operation == "quote":
             if (result.get("sent") is not False or not isinstance(result.get("quote_token"), str)
@@ -796,12 +805,12 @@ class OpenHopPilot:
             result = result | {"resources_ok": True, "session": session}
         return result
 
-    def _matches(self, fields, key=None, *, repath=False, ping_fallback=False):
+    def _matches(self, fields, key=None, *, repath=False, flood_fallback=False):
         return (
             fields.get("sender_public_key") == self.station
             and fields.get("recipient_public_key") == (self.peer if key is None else key)
-            and fields.get("is_flood") is (repath or ping_fallback)
-            and fields.get("ping_fallback", False) is ping_fallback
+            and fields.get("is_flood") is (repath or flood_fallback)
+            and fields.get("flood_fallback", False) is flood_fallback
             and fields.get("repath", False) is repath
             and _uint32(fields.get("expected_ack"))
         )
@@ -821,7 +830,7 @@ class OpenHopPilot:
     def _matches_channel(self, result, event):
         return (result.get("channel") == "#bot" and result.get("is_flood") is True
                 and result.get("repath", False) is False
-                and result.get("ping_fallback", False) is False
+                and result.get("flood_fallback", False) is False
                 and result.get("request_id") == event["request_id"]
                 and result.get("sender_public_key") == self.station)
 
@@ -856,7 +865,7 @@ class OpenHopPilot:
         return result
 
     def quote(self, public_key, text, timestamp, *, request_id=None, linktest=False, visitor=False, repath=False,
-              ping_fallback=False):
+              flood_fallback=False):
         self._issued = None
         if self._session is not None and not _resources_ok():
             # Ask the station for nothing while the board is short of memory, warm or loaded.
@@ -869,7 +878,7 @@ class OpenHopPilot:
             # dropped, and the person heard nothing.
             return {"learned_directed": False, "refusal": STRAINED}
         body = self._body(public_key, text, timestamp, request_id, linktest=linktest, visitor=visitor,
-                          repath=repath, ping_fallback=ping_fallback)
+                          repath=repath, flood_fallback=flood_fallback)
         session = self._session
         quote = self._post(body | {"operation": "quote"})
         if quote.get("reason") and quote.get("sent") is False:
@@ -881,7 +890,7 @@ class OpenHopPilot:
         if (
             session is not self._session
             or quote.get("sent") is not False
-            or not self._matches(quote, public_key, repath=repath, ping_fallback=ping_fallback)
+            or not self._matches(quote, public_key, repath=repath, flood_fallback=flood_fallback)
             or quote.get("queue_clear") is not True
             or not number(cost)
             or cost <= 0
@@ -893,19 +902,19 @@ class OpenHopPilot:
             or not re.fullmatch(r"[A-Za-z0-9._=-]{1,256}", token)
         ):
             raise ValueError("unusable directed quote")
-        quote = quote | {"learned_directed": not (repath or ping_fallback), "resources_ok": _resources_ok()}
+        quote = quote | {"learned_directed": not (repath or flood_fallback), "resources_ok": _resources_ok()}
         self._issued = (
-            (session, body, token, quote["expected_ack"], time.monotonic(), repath, ping_fallback)
+            (session, body, token, quote["expected_ack"], time.monotonic(), repath, flood_fallback)
             if quote["resources_ok"]
             else None
         )
         return quote
 
     def send_directed(self, public_key, text, timestamp, quote, *, request_id=None, linktest=False,
-                      visitor=False, repath=False, ping_fallback=False):
+                      visitor=False, repath=False, flood_fallback=False):
         issued, self._issued = self._issued, None
         body = self._body(public_key, text, timestamp, request_id, linktest=linktest, visitor=visitor,
-                          repath=repath, ping_fallback=ping_fallback)
+                          repath=repath, flood_fallback=flood_fallback)
         if (
             not issued
             or not isinstance(quote, dict)
@@ -914,8 +923,8 @@ class OpenHopPilot:
             or issued[2] != quote.get("quote_token")
             or issued[3] != quote.get("expected_ack")
             or issued[5] is not repath
-            or issued[6] is not ping_fallback
-            or not self._matches(quote, public_key, repath=repath, ping_fallback=ping_fallback)
+            or issued[6] is not flood_fallback
+            or not self._matches(quote, public_key, repath=repath, flood_fallback=flood_fallback)
         ):
             raise ValueError("directed quote unavailable")
         # The bound quote was consumed locally and no send was posted. Once
@@ -933,13 +942,13 @@ class OpenHopPilot:
                     "reason": reason if isinstance(reason, str) else None}
         if (
             result.get("sent") is not True
-            or not self._matches(result, public_key, repath=repath, ping_fallback=ping_fallback)
+            or not self._matches(result, public_key, repath=repath, flood_fallback=flood_fallback)
             or result["expected_ack"] != issued[3]
         ):
             raise ValueError("uncertain directed handoff")
-        receipt = {"sent": True, "is_flood": repath or ping_fallback, "expected_ack": result["expected_ack"]}
+        receipt = {"sent": True, "is_flood": repath or flood_fallback, "expected_ack": result["expected_ack"]}
         if repath:
             receipt["repath"] = True
-        if ping_fallback:
-            receipt["ping_fallback"] = True
+        if flood_fallback:
+            receipt["flood_fallback"] = True
         return receipt

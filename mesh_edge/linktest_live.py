@@ -1,12 +1,14 @@
 """Compose a single solicited reply. Only the pilot governor can hand it to openHop."""
 
 import re
+import sqlite3
 
 import meshdiag_prompt as prompt
 
 from .community_wywo import pairing_text
 from .linkiq import correlate, observation_fields
 from .linktest import LinkTest
+from .linktest_facts import delivery
 from .wywo import printable
 
 
@@ -28,8 +30,11 @@ def _pairing(event):
 
 class LiveLinkTest:
     def __init__(self, shadow, config, settings, model, headroom, answers=None, reference=None, chat=None,
-                 welcome=None, describe=None, topic_shadow=None, pair_command=None):
+                 welcome=None, describe=None, topic_shadow=None, pair_command=None, usage=None):
         self.pair_command = pair_command
+        # usage(question) gives the station's counts of who used it (mesh_edge/usage.py), or
+        # None when the question asks for none. Only a verified approved handset gets here.
+        self.usage = usage
         self.topic_shadow = topic_shadow
         # describe(question, services the last such answer was about, topic) gives (services,
         # text): the station's own answer to a question about what it offers
@@ -60,6 +65,16 @@ class LiveLinkTest:
 
     def forget(self, key):
         self.described.pop(key, None)
+
+    def _delivery(self, key):
+        """How replies to this handset fared lately (linktest_facts.delivery), or None.
+
+        Read on the session thread, which owns the database (finalize). A database without
+        the ledger, as some tests build, says nothing."""
+        try:
+            return delivery(self.shadow.db, "delivery_transactions", "public_key", key, self.shadow.clock())
+        except sqlite3.Error:
+            return None
 
     def _described(self, key, question, topic=None):
         """The station's own line for a question about what it offers, or None."""
@@ -170,6 +185,9 @@ class LiveLinkTest:
                 provider = (self.answers.get("about_messages") if about else None) or self.answers.get(chosen)
                 if provider:
                     found["answers"] = {chosen: provider(key, obs)}
+            if key:
+                # How long a reading may be follows how replies to this handset fared.
+                found["delivery"] = self._delivery(key)
             result = self.worker.preview(text, commit=False, **opts, **found)
             if result.action != "preview":
                 return None
@@ -227,6 +245,13 @@ class LiveLinkTest:
             return line
 
         def decide():
+            if isinstance(question, str) and self.usage is not None:
+                # How many others used the station. Counts from code, ahead of the table, which
+                # reads "how many users" as a question about the mesh, and ahead of chat: the
+                # model is never shown or asked for them, and they never join a conversation.
+                counted = self.usage(question)
+                if counted:
+                    return counted
             own = station_line()
             if own:
                 return kept(own)

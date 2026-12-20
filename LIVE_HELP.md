@@ -28,6 +28,8 @@ If you own the station’s **approved handset** and a second radio, both can col
 
 The radios get separate copies. Reading, clearing or pausing one inbox leaves the other alone. Pairing never copies old posts, all-post watches, chat sessions or operator privileges.
 
+While paired, the second radio has the approved handset’s reply limits instead of a visitor’s, and they’re counted on their own. A drive test with it can’t use up the visitors’ limits, and the visitors can’t stop it. What it was sent while paired stays out of the visitors’ count after the pairing ends.
+
 Only one second radio can be paired at a time. Sending `WYWO PAIR` again replaces an outstanding invitation. On the approved handset, `WYWO UNPAIR` cancels a pending invitation or stops future copies. Either radio can send `LEAVE` to delete its own inbox and end the pairing. The other inbox keeps any existing posts until read, cleared or expired. [What the station stores](PRIVACY.md#paired-radios).
 
 ## Manage an inbox
@@ -66,9 +68,9 @@ G3-Console counts incoming requests and outgoing replies separately. All limits 
 | Replies in the last ten minutes | 12 | 20 |
 | Replies in the last 24 hours | 40 | 120 |
 
-`REG` and `YES` each use one reply. Chat controls and AI answers count toward the same limits. A `PING` can use two if G3 tries a directed reply and then [one encrypted fallback](LINKTEST.md#repair-a-route). Each transmission counts, even when a receipt gets lost. Extra welcome pages count only against the shared pool.
+`REG` and `YES` each use one reply. Chat controls and AI answers count toward the same limits. A `PING` can use two replies in ten minutes if G3 tries a directed reply and then [one encrypted fallback](LINKTEST.md#repair-a-route). Each transmission counts in the ten-minute limits, even when a receipt gets lost. The fallback doesn’t count toward your daily limit, and G3 sends one radio at most half as many fallbacks in a day as that limit allows. Extra welcome pages count only against the shared pool.
 
-The last allowed directed reply can include a warning such as `Reply limit reached. Wait 7m.` G3 rounds the longest wait up to the next minute, or to the next second for waits under a minute. If your radio can get another reply in two minutes but the shared pool needs seven, wait seven minutes. Another visitor can use that shared slot first. G3 sends no separate warning once a limit is full. The fixed `Pong.` sent by flood never carries a warning.
+The last allowed directed reply can include a warning such as `Reply limit reached. Wait 7m.` If a reply to your radio went unconfirmed in the last ten minutes, the warning is added only when the whole reply stays within 43 bytes, so that the reply itself still gets through. The signup question and a page of held mentions always carry it, because a `YES` or `M` sent at once would get no answer. G3 rounds the longest wait up to the next minute, or to the next second for waits under a minute. If your radio can get another reply in two minutes but the shared pool needs seven, wait seven minutes. Another visitor can use that shared slot first. G3 sends no separate warning once a limit is full. The fixed `Pong.` sent by flood never carries a warning.
 
 If G3 asks you to retry `REG` after the wait, send it again and wait for the signup terms before sending `YES`. A limit warning by itself can’t confirm signup.
 
@@ -89,5 +91,6 @@ The approved handset has a separate set of permissions and reply limits. Some fu
 | `REPATH` | [Request one encrypted route check](LINKTEST.md#repair-a-route) from the approved handset. Limited to one per ten minutes. |
 | `LINK ON`, then `YES` after the terms | Opt into LinkIQ history. `LINK HIST` reads it. `LINK OFF` stops and deletes it. |
 | `MULTI`, `HEALTH` | Inspect repeated receptions or station health. |
+| `usage`, or ask “how many users have DMed G3-Console?” or “how many companions reached the repeater directly?” | Get the station's counts, with chat on or off. DMs: other radios answered in the last 24 hours, and DMs from other radios today (UTC) and over 7 days. Direct: distinct companion radios whose own adverts the repeater heard with no relay in the last 24 hours. Code reads these from the station's records. The local model never sees or writes them, and visitors can't ask. |
 
 For more detail, see [signal interpretation and chat](LINKTEST.md), [retention and deletion](PRIVACY.md) and [operator controls](DEPLOYMENT.md).

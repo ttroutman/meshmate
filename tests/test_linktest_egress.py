@@ -1,5 +1,6 @@
 """Live link tests using authenticated fixture frames, memory-only SQLite and a fake HTTP boundary."""
 
+import json
 import tempfile
 import time
 import unittest
@@ -11,7 +12,7 @@ from mesh_edge.commands import Commands
 from mesh_edge.config import Config
 from mesh_edge.governor import Governor
 from mesh_edge.live_help import (
-    LiveHelp, mark_ping_flood, ping_fallback_id, ping_flood_allowed, release_ping_flood,
+    ACK_WINDOW, FLOODS_ALL, LiveHelp, mark_reply_flood, flood_fallback_id, reply_flood_allowed, release_reply_flood,
 )
 from mesh_edge.live_openhop import BOT_REPLY, DIRECTED, OpenHopPilot
 from mesh_edge.pilot import PilotSession
@@ -89,19 +90,27 @@ class LinkTestEgress(unittest.TestCase):
         self.tick += seconds
         self.transport._last_event = self.tick
 
-    def ping(self, *, refusal=None, timeout_ms=5000, verb="LLM PING"):
+    def ping(self, *, refusal=None, timeout_ms=5000, verb="LLM PING", pending=0):
         self.cfg.dm_cooldown_seconds = 0
         event = self.transport._event(self.raw("dm", verb))
-        fallback = ping_fallback_id(event["request_id"])
+        fallback = flood_fallback_id(event["request_id"])
+        said, waits = [], [pending]
 
         def post(body, endpoint=DIRECTED):
             self.assertEqual(endpoint, DIRECTED)
-            self.assertNotIn("ping_fallback", body)
+            self.assertNotIn("flood_fallback", body)
             reply = self.post(body, endpoint)
             if body["request_id"] == fallback:
-                self.assertEqual(body["text"], "Pong.")
-                return reply | {"is_flood": True, "ping_fallback": True}
+                # The flood carries the words of the directed reply, and after a handoff its timestamp.
+                self.assertEqual(body["text"], said[-1][0])
+                if not refusal:
+                    self.assertEqual(body["timestamp"], said[-1][1])
+                if waits[0]:
+                    waits[0] -= 1
+                    return {"sent": False, "reason": "receipt pending"}
+                return reply | {"is_flood": True, "flood_fallback": True}
             self.assertEqual(body["request_id"], event["request_id"])
+            said.append((body["text"], body["timestamp"]))
             if refusal:
                 return {"sent": False, "reason": refusal}
             return reply | {"timeout_ms": timeout_ms}
@@ -109,29 +118,48 @@ class LinkTestEgress(unittest.TestCase):
         self.transport._post = post
         return event
 
-    def test_private_ping_without_a_route_uses_just_the_short_flood(self):
-        event = self.ping(refusal="unknown route")
-        event["follow_ups"] = 2
-        live = LiveHelp(self.g, self.transport, STATION)
-        session = PilotSession(self.transport, live, linktest_live=lambda e: "Pong. SNR -4 dB.")
-        session.connected, session.generation = True, 1
-        session.events.put((1, self.tick, event))
-        session.drain()
-        self.advance(1)
-        session.drain()
-        self.assertEqual(session.status()["last_linktest_decision"], "IN_FLIGHT")
-        self.assertEqual([(b["operation"], b["text"]) for _, b in self.calls], [
-            ("quote", "Pong. SNR -4 dB."), ("quote", "Pong."), ("send", "Pong.")])
-        self.assertIsNone(live.follow.run)
-        self.assertTrue(live.acknowledge(self.now))
-        self.assertEqual(session.status()["last_linktest_decision"], "ACKNOWLEDGED")
-        self.assertEqual(self.g.reply_budget()["used"], 1)
-        self.assertEqual(self.send(event), "duplicate request")
+    def test_private_reply_without_a_route_is_flooded_once_after_the_route_grace(self):
+        for verb in ("LLM PING", "LLM PATH"):
+            self.calls.clear()
+            # The station refuses the first flood quote: the PATH exchange still has its time.
+            event = self.ping(refusal="unknown route", verb=verb, pending=1)
+            ids = [event["request_id"], flood_fallback_id(event["request_id"])]
+            live = LiveHelp(self.g, self.transport, STATION)
+            session = PilotSession(self.transport, live, linktest_live=lambda e: "Pong. SNR -4 dB.")
+            session.connected, session.generation = True, 1
+            session.events.put((1, self.tick, event))
+            session.drain()
+            self.advance(1)
+            session.drain()
+            self.assertEqual(session.status()["last_linktest_decision"], "DEFERRED")
+            for _ in range(2):
+                self.advance(1)
+                session.drain()
+            self.assertEqual(session.status()["last_linktest_decision"], "IN_FLIGHT")
+            # The directed quote is tried first each time, and the flood says the same words.
+            self.assertEqual([(b["operation"], ids.index(b["request_id"])) for _, b in self.calls], [
+                ("quote", 0), ("quote", 1), ("quote", 0), ("quote", 1), ("send", 1)])
+            self.assertEqual({b["text"] for _, b in self.calls}, {"Pong. SNR -4 dB."})
+            self.assertIsNone(self.g.deferred)
+            self.assertIsNone(self.g.standby)
+            self.assertTrue(live.acknowledge(self.now))
+            self.assertEqual(session.status()["last_linktest_decision"], "ACKNOWLEDGED")
+            self.assertEqual(self.send(event), "duplicate request")
+            self.advance(30)
+            session.drain()
+            self.assertEqual(len(self.calls), 5)
+        self.assertEqual(self.g.reply_budget()["used"], 2)
         self.boot()
-        self.assertFalse(ping_flood_allowed(self.db, self.now + 599))
-        self.assertTrue(ping_flood_allowed(self.db, self.now + 600))
+        # Both floods count for ten minutes, also after a restart.
+        self.assertEqual(len(json.loads(self.db.execute(
+            "SELECT value FROM settings WHERE key='reply_floods'").fetchone()[0])), 2)
+        with self.db:
+            for n in range(FLOODS_ALL - 2):
+                mark_reply_flood(self.db, self.now, f"other{n}")
+        self.assertFalse(reply_flood_allowed(self.db, self.now))
+        self.assertTrue(reply_flood_allowed(self.db, self.now + 600))
 
-    def test_private_ping_gets_its_whole_ack_timeout_after_radio_handoff(self):
+    def test_private_reply_gets_its_whole_ack_timeout_before_the_same_words_are_flooded(self):
         event = self.ping(timeout_ms=31_000)
         admitted = Mock()
         live = LiveHelp(self.g, self.transport, STATION)
@@ -152,7 +180,8 @@ class LinkTestEgress(unittest.TestCase):
         self.advance(1)
         session.drain()
         self.assertEqual([b["text"] for _, b in self.calls if b["operation"] == "send"],
-                         ["Pong. SNR -4 dB.", "Pong."])
+                         ["Pong. SNR -4 dB."] * 2)
+        self.assertEqual(len({b["timestamp"] for _, b in self.calls}), 1)
         admitted.assert_called_once_with(event, "Pong. SNR -4 dB.")
         self.assertTrue(live.acknowledge(self.now))
         self.assertEqual(session.status()["last_linktest_decision"], "ACKNOWLEDGED")
@@ -162,23 +191,23 @@ class LinkTestEgress(unittest.TestCase):
         rows = self.db.execute("SELECT state,estimated_ms FROM delivery_transactions ORDER BY created")
         self.assertEqual([tuple(row) for row in rows], [("UNKNOWN_DELIVERY", 315.5), ("ACKNOWLEDGED", 315.5)])
 
-    def test_matching_ack_even_after_timeout_cancels_a_queued_ping_flood(self):
-        for delay in (3, 21):
+    def test_matching_ack_even_after_timeout_cancels_a_queued_reply_flood(self):
+        for delay in (3, ACK_WINDOW + 1):
             event = self.ping()
             self.assertEqual(self.send(event, "Pong."), "IN_FLIGHT")
             tag = self.now
             self.advance(delay)
             self.g.prune()
             self.assertEqual(LiveHelp(self.g, self.transport, STATION).acknowledge(tag), delay == 3)
-            self.advance(20)
+            self.advance(ACK_WINDOW)
             self.assertIsNone(self.g.resume())
         self.assertEqual(len(self.calls), 4)
-        self.assertTrue(ping_flood_allowed(self.db, self.now))
+        self.assertTrue(reply_flood_allowed(self.db, self.now))
 
-    def test_ping_fallback_obeys_budget_disconnect_and_change_of_generation(self):
+    def test_flood_fallback_obeys_budget_disconnect_and_change_of_generation(self):
         self.cfg.global_per_day = 1
         self.assertEqual(self.send(self.ping(), "Pong."), "IN_FLIGHT")
-        self.advance(21)
+        self.advance(ACK_WINDOW + 1)
         self.assertEqual(self.g.resume()[1], "response quota")
         self.assertEqual(len(self.calls), 2)
         self.cfg.global_per_day = 10
@@ -190,33 +219,44 @@ class LinkTestEgress(unittest.TestCase):
         self.transport._session = object()
         self.assertEqual(self.g.resume()[1], "disconnected before reply")
         self.assertEqual(len(self.calls), 4)
-        self.assertTrue(ping_flood_allowed(self.db, self.now))
+        self.assertTrue(reply_flood_allowed(self.db, self.now))
 
-    def test_no_ping_rescue_after_other_commands_or_an_uncertain_handoff(self):
+    def test_other_commands_are_flooded_once_but_never_after_an_uncertain_handoff(self):
         event = self.ping(verb="LLM PATH", refusal="unknown route")
         self.assertEqual(self.send(event, "Path report."), "DEFERRED")
-        self.transport._post = self.post
         self.advance(1)
         self.assertEqual(self.g.resume()[1], "IN_FLIGHT")
-        self.assertEqual([body["request_id"] for _, body in self.calls], [event["request_id"]] * 3)
+        fallback = flood_fallback_id(event["request_id"])
+        self.assertEqual([(body["request_id"], body["text"]) for _, body in self.calls],
+                         [(event["request_id"], "Path report.")] + [(fallback, "Path report.")] * 2)
         self.assertTrue(LiveHelp(self.g, self.transport, STATION).acknowledge(self.now))
-        self.advance(1)
+        self.advance(ACK_WINDOW + 1)
+        self.assertIsNone(self.g.resume())
         self.assertEqual(self.send(self.ping(refusal="unknown contact")), "unknown contact")
         self.assertIsNone(self.g.deferred)
         self.transport.send_directed = Mock(side_effect=TimeoutError())
         self.assertEqual(self.send(self.ping(), "Pong."), "UNKNOWN_DELIVERY")
-        self.advance(21)
+        self.assertIsNone(self.g.standby)
+        self.advance(ACK_WINDOW + 1)
         self.assertIsNone(self.g.resume())
-        self.assertTrue(ping_flood_allowed(self.db, self.now))
+        self.assertEqual(len(self.calls), 5)
 
-    def test_matching_refund_only_for_the_current_shared_ping_reservation(self):
+    def test_a_refund_takes_only_its_own_flood_out_of_the_rolling_limit(self):
         with self.db:
-            mark_ping_flood(self.db, self.now, "older")
-            mark_ping_flood(self.db, self.now + 600, "newer")
-            self.assertFalse(release_ping_flood(self.db, "older"))
-            self.assertFalse(ping_flood_allowed(self.db, self.now + 1199))
-            self.assertTrue(release_ping_flood(self.db, "newer"))
-            self.assertTrue(ping_flood_allowed(self.db, self.now + 600))
+            for n in range(FLOODS_ALL):
+                self.assertTrue(reply_flood_allowed(self.db, self.now + n))
+                mark_reply_flood(self.db, self.now + n, f"flood{n}")
+            self.assertFalse(reply_flood_allowed(self.db, self.now + 599))
+            # The oldest leaves the window by itself, and a clock set back opens nothing.
+            self.assertTrue(reply_flood_allowed(self.db, self.now + 600))
+            self.assertFalse(reply_flood_allowed(self.db, self.now - 3600))
+            self.assertFalse(release_reply_flood(self.db, "another"))
+            self.assertFalse(reply_flood_allowed(self.db, self.now + FLOODS_ALL))
+            self.assertTrue(release_reply_flood(self.db, "flood3"))
+            self.assertFalse(release_reply_flood(self.db, "flood3"))
+            self.assertTrue(reply_flood_allowed(self.db, self.now + FLOODS_ALL))
+            self.db.execute("UPDATE settings SET value='damaged' WHERE key='reply_floods'")
+            self.assertFalse(reply_flood_allowed(self.db, self.now + FLOODS_ALL))
 
     def test_an_unsent_flood_releases_its_debit_and_prefers_a_new_directed_route(self):
         event = self.ping(refusal="unknown route")
@@ -225,8 +265,8 @@ class LinkTestEgress(unittest.TestCase):
             "sent": False, "untransmitted": True, "reason": "quote changed",
         }) as rejected:
             self.assertEqual(self.g.resume()[1], "DEFERRED")
-            self.assertTrue(rejected.call_args.kwargs["ping_fallback"])
-        self.assertTrue(ping_flood_allowed(self.db, self.now))
+            self.assertTrue(rejected.call_args.kwargs["flood_fallback"])
+        self.assertTrue(reply_flood_allowed(self.db, self.now))
         self.assertEqual(self.g.reply_budget()["used"], 0)
         self.transport._post = self.post
         self.advance(1)
@@ -235,34 +275,43 @@ class LinkTestEgress(unittest.TestCase):
         self.assertEqual(self.calls[-1][1]["text"], "Pong. SNR -4 dB.")
         self.assertTrue(LiveHelp(self.g, self.transport, STATION).acknowledge(self.now))
         self.assertEqual(self.g.reply_budget()["used"], 1)
-        self.assertTrue(ping_flood_allowed(self.db, self.now))
+        self.assertTrue(reply_flood_allowed(self.db, self.now))
 
-    def test_uncertain_flood_keeps_its_cooldown_even_after_restart(self):
+    def test_uncertain_flood_stays_counted_even_after_restart_and_a_full_limit_floods_nothing(self):
         self.assertEqual(self.send(self.ping(refusal="unknown route"), "Pong."), "DEFERRED")
         self.transport.send_directed = Mock(return_value={"sent": False, "reason": "quote changed"})
         self.assertEqual(self.g.resume()[1], "UNKNOWN_DELIVERY")
         self.assertIsNone(self.g.deferred)
         token = self.db.execute("SELECT token FROM delivery_transactions").fetchone()[0]
         self.boot()
-        with self.db:
-            self.assertFalse(release_ping_flood(self.db, token))
         self.assertEqual(self.g.reply_budget()["used"], 1)
-        self.assertFalse(ping_flood_allowed(self.db, self.now + 599))
+        floods = json.loads(self.db.execute("SELECT value FROM settings WHERE key='reply_floods'").fetchone()[0])
+        self.assertEqual(floods, [[self.now, token]])
+        with self.db:
+            for n in range(FLOODS_ALL - 1):
+                mark_reply_flood(self.db, self.now, f"other{n}")
+        self.assertFalse(reply_flood_allowed(self.db, self.now + 599))
+        # With the limit full a reply waits for its route and has no flood behind it.
+        self.advance(1)
+        self.assertEqual(self.send(self.ping(refusal="unknown route"), "Pong."), "DEFERRED")
+        self.assertNotIn("flood_fallback", self.g.deferred)
+        self.assertEqual(self.send(self.ping(), "Pong."), "IN_FLIGHT")
+        self.assertIsNone(self.g.standby)
 
-    def test_recovery_pong_keeps_the_full_ack_window_after_its_own_handoff(self):
+    def test_recovery_flood_keeps_the_full_ack_window_after_its_own_handoff(self):
         self.assertEqual(self.send(self.ping(), "Pong."), "IN_FLIGHT")
         live = LiveHelp(self.g, self.transport, STATION)
         self.assertFalse(live.acknowledge(self.now, self.now - 1))
-        self.advance(20)
+        self.advance(ACK_WINDOW)
         tag = self.now
         self.before_result = lambda b: self.advance(2) if b["operation"] == "send" else None
         self.assertEqual(self.g.resume()[1], "IN_FLIGHT")
-        self.advance(19)
+        self.advance(ACK_WINDOW - 1)
         self.g.prune()
         self.assertTrue(live.acknowledge(tag))
         self.assertEqual(self.g.reply_budget()["used"], 2)
 
-    def test_even_a_silent_new_dm_cancels_ping_recovery(self):
+    def test_even_a_silent_new_dm_cancels_the_pending_flood(self):
         event = self.ping()
         live = LiveHelp(self.g, self.transport, STATION)
         session = PilotSession(self.transport, live, linktest_live=lambda e: "Pong." if e is event else None)
@@ -271,13 +320,14 @@ class LinkTestEgress(unittest.TestCase):
         session.drain()
         self.advance(1)
         session.drain()
-        self.assertIsNotNone(self.g.deferred)
+        self.assertIsNotNone(self.g.standby)
         self.advance(1)
         session.events.put((1, self.tick, self.transport._event(self.raw("dm", "LLM PATH"))))
         session.drain()
-        self.advance(20)
+        self.advance(ACK_WINDOW)
         session.drain()
         self.assertIsNone(self.g.deferred)
+        self.assertIsNone(self.g.standby)
         self.assertEqual(len(self.calls), 2)
 
     def test_verified_public_request_quotes_exact_address_no_keys_or_ack_history(self):

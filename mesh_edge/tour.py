@@ -74,7 +74,8 @@ class FollowUps:
         if not pages:
             return False
         self.run = dict(key=key, origin=origin, pages=pages, sent=0, due=None, welcome=bool(welcome),
-                        waiting=request_digest(key, origin), started=governor.clock(),
+                        # A first reply that went out as a flood is in the ledger under the flood's own request.
+                        waiting=event.get("first_reply") or request_digest(key, origin), started=governor.clock(),
                         generation=governor.tx_generation)
         self.counts["started"] += 1
         if welcome and introduced:

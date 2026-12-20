@@ -121,13 +121,11 @@ class TestPreview(unittest.TestCase):
 
         for text, obs, want in (
             ("can you hear me ok?", DIRECT, "Signal: direct. I hear you at SNR -6.0 dB."),
-            ("how do i sound", relay, "Signal: via 2 repeaters (0d>a5). I heard the last one, a5, at SNR -4.5 dB: "
-                                      "its signal, not yours."),
-            ("radio check", saved, "Signal: SNR +11.5 dB, but this DM used a saved path, so I can't tell if I heard "
-                                   "you or a repeater. Reset Path on my contact, then ping."),
+            ("how do i sound", relay, "Signal: via 2 repeaters (0d>a5). SNR -4.5 dB is a5's signal, not yours."),
+            ("radio check", saved, "Signal: SNR +11.5 dB, yours or a repeater's: a saved path hides which."),
             ("how many hops was that", relay, "Route: you>0d>a5>me: 2 repeaters"),
-            ("did that go direct", saved, "I can't see the route: a DM over a saved path arrives without it. "
-                                          "Reset Path on my contact, then send path."),
+            # Nothing is known about delivery to this radio, and no route was read: five blocks.
+            ("did that go direct", saved, "Route not visible over a saved path. Reset Path, then send path."),
             ("is the station ok", DIRECT, "Station is up. Noise floor -109 dBm, normal for this site. "
                                           "Transmitting 2.2% of the time."),
             ("what can you do", DIRECT, prompt.DM_HELP),
@@ -252,16 +250,19 @@ class TestPreview(unittest.TestCase):
             self.assertNotIn(unsafe, reply.text)
         # The measured line itself now says whose signal a last-hop reading is.
         self.assertEqual(self.bot.preview("ping", via="dm", sender="Sam", public_key=KEY, observation=relay).text,
-                         "Pong via 1 repeater. I heard it at SNR +9.5 dB: its signal, not yours.")
-        self.assertIn("I can't tell if I heard you or a repeater", self.bot.preview(
+                         "Pong via 1 repeater. SNR +9.5 dB is its signal, not yours.")
+        self.assertIn("yours or a repeater's", self.bot.preview(
             "ping", via="dm", sender="Sam", public_key=OTHER, observation=unknown).text)
         note = "Only the last hop was measured."
         reply = self.bot.preview("ping", via="dm", sender="Sam", public_key=KEY,
-                                 observation=relay, candidate_note=note)
+                                 observation=relay, candidate_note=note, delivery="confirmed")
         self.assertIn(note, reply.text)
+        # Until a reply to this radio has been confirmed, a relayed reading goes out alone.
+        self.assertNotIn(note, self.bot.preview("ping", via="dm", sender="Sam", public_key=KEY, commit=False,
+                                                observation=relay, candidate_note=note).text)
         reply = self.bot.preview("how strong is my link?", via="dm", sender="Sam", public_key=KEY,
                                  observation=relay, candidate_note=unsafe)
-        self.assertTrue(reply.text.startswith("Signal: via 1 repeater. I heard it at SNR +9.5 dB: its signal, not yours."))
+        self.assertTrue(reply.text.startswith("Signal: via 1 repeater. SNR +9.5 dB is its signal, not yours."))
         self.assertNotIn(unsafe, reply.text)
 
     def test_fixture_notes_are_optional_and_bounded_by_measured_text(self):

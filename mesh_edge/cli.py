@@ -129,6 +129,26 @@ def replay(stream, skill=None, config=None):
         db.close()
 
 
+# The station was busy. Nothing was debited or sent, so the same request can be offered again.
+ADVERT_BUSY = {"delivery pending", "discovery quote unavailable", "pressure or unknown resources",
+               "congestion or unknown load", "declined before transmit"}
+
+
+def advert(control, socket, *, flood, wait):
+    """Ask the service for one advert of the companion, waiting out a busy station."""
+    import secrets
+    import time
+
+    # Every try carries the same id. A try that was debited answers "duplicate request", never a second advert.
+    request = {"request_id": secrets.token_hex(16), "flood": flood}
+    deadline = time.monotonic() + wait
+    while True:
+        result = control(socket, "manual_advert", request, timeout=20)
+        if result.get("decision") not in ADVERT_BUSY or time.monotonic() >= deadline:
+            return result
+        time.sleep(2)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="meshmate", description="MeshMate | MeshCore inboxes, link tests and station diagnostics")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -161,6 +181,11 @@ def main(argv=None):
     ctl = sub.add_parser("pilot", help="check pilot status, control replies or reset the daily reply count")
     ctl.add_argument("operation", choices=("status", "arm", "kill", "arm-at-boot", "reset-reply-budget"))
     ctl.add_argument("--socket", type=Path, default=Path("/run/mesh-edge/admin.sock"))
+    adv = sub.add_parser("advert", help="announce the companion once: flood routed, or to direct neighbors only")
+    adv.add_argument("--zero-hop", action="store_true", help="reach direct neighbors only: no repeater passes it on")
+    adv.add_argument("--wait", type=int, default=30, metavar="SECONDS",
+                     help="keep asking this long while the station is busy (default 30)")
+    adv.add_argument("--socket", type=Path, default=Path("/run/mesh-edge/admin.sock"))
     vis = sub.add_parser("visitors", help="people the station has not approved: show the counts, pause or "
                                           "resume answering them, or change one of their limits")
     vis.add_argument("operation", choices=("status", "pause", "resume", "limit"))
@@ -172,7 +197,8 @@ def main(argv=None):
     mode.add_argument("--socket", type=Path, default=Path("/run/mesh-edge/admin.sock"))
     args = parser.parse_args(argv)
     os.umask(0o077)
-    if args.command in {"pilot", "mode", "linktest-status", "linktest-history", "linktest-stage", "visitors"}:
+    if args.command in {"pilot", "advert", "mode", "linktest-status", "linktest-history", "linktest-stage",
+                        "visitors"}:
         from .pilot import control
 
         if args.command == "linktest-history":
@@ -193,11 +219,15 @@ def main(argv=None):
             result = control(args.socket, "visitors", request)
         elif args.command == "mode":
             result = control(args.socket, "set_mode", {"mode": args.mode})
+        elif args.command == "advert":
+            result = advert(control, args.socket, flood=not args.zero_hop, wait=args.wait)
         else:
             op = {"status": "pilot_status", "arm": "arm_help", "kill": "kill",
                   "arm-at-boot": "remember_boot_arm", "reset-reply-budget": "reset_reply_budget"}[args.operation]
             result = control(args.socket, op)
         print(json.dumps(result, indent=2))
+        if args.command == "advert" and not str(result.get("decision")).startswith("submitted"):
+            raise SystemExit(1)
     elif args.command == "linktest-shadow":
         import time
         from .linktest_replay import read_config

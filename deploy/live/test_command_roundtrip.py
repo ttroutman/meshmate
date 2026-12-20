@@ -15,16 +15,19 @@ if not find_spec("repeater") or not find_spec("repeater.directed_reply"):
 
 from openhop_core.companion.models import Contact
 from openhop_core.node.handlers.ack import AckHandler
-from openhop_core.protocol import LocalIdentity, Packet, PacketBuilder, PathUtils
+from openhop_core.protocol import CryptoUtils, Identity, LocalIdentity, Packet, PacketBuilder, PathUtils
 from openhop_core.protocol.constants import PAYLOAD_TYPE_PATH
 from repeater.companion.bridge import RepeaterCompanionBridge
+from repeater.directed_reply import FOLLOW_UP_SHARE, VISITOR_REPLY_SHARE
 from repeater.web import pilot_events
+from repeater.web import pilot_requests
+from repeater.web.pilot_requests import FLOODS_PER_PEER, SETTLE_MIN, SETTLE_QUIET
 
 from deploy.live import test_directed_reply as fixtures
 from mesh_edge.commands import COMMANDS, Commands
 from mesh_edge.config import Config
 from mesh_edge.governor import Governor
-from mesh_edge.live_help import LiveHelp
+from mesh_edge.live_help import ACK_WINDOW, LiveHelp
 from mesh_edge.live_openhop import OpenHopPilot
 from mesh_edge.pilot import REQUEST_GRACE_SECONDS, PilotSession
 from mesh_edge.storage import connect
@@ -45,7 +48,16 @@ class PilotHarness(unittest.TestCase):
     visitors = "off"    # the stage for people the station has not approved (LIVE_HELP.md)
     visitor_wywo = False
 
+    def settle_wait(self, on):
+        """Whether the first reply to a flooded DM waits for the repeaters, as it does on the station.
+
+        Off in this harness, so a test reads the reply at once. The tests about that wait turn it on.
+        """
+        for name, value in (("SETTLE_MIN", SETTLE_MIN), ("SETTLE_QUIET", SETTLE_QUIET)):
+            self.enterContext(patch.object(pilot_requests, name, value if on else 0))
+
     def setUp(self):
+        self.settle_wait(False)
         self.assertEqual(COMMANDS, pilot_events.COMMANDS)
         loop = asyncio.new_event_loop()
         self.addCleanup(loop.close)
@@ -223,6 +235,15 @@ class PilotHarness(unittest.TestCase):
             patch("mesh_edge.live_openhop._resources_ok", return_value=True)
         )
 
+    def use_up_floods(self, *keys):
+        """The station has flooded all it may to each key (the approved handset's when none is named).
+
+        A DM that arrived by flood is answered by flood while the station's limits have room.
+        With the flood limits used up, a relayed DM is answered along its reversed path, and
+        any flooded DM by a directed packet, which is what the tests that call this are about.
+        """
+        self.native.use_up_floods(*keys)
+
     def frame(self):
         event = json.loads(next(self.stream).removeprefix("data: "))
         self.client._last_event = time.monotonic()
@@ -329,6 +350,38 @@ class PilotHarness(unittest.TestCase):
         packet = Packet()
         packet.read_from(wire)
         self.assertEqual(packet.get_payload_type(), PAYLOAD_TYPE_PATH)
+
+    def flood_dm(self, handset, text):
+        """A DM that the handset flooded, heard by the station with no relay between. The frame it raised."""
+        self.now += 61
+        outgoing, _ = PacketBuilder.create_text_message(
+            contact=handset.contacts.get_proxy_by_key(self.native.sender),
+            local_identity=handset._identity, message=text, message_type="flood", timestamp=self.now,
+        )
+        self.receive(outgoing)
+        # The companion answers a flood with its PATH, which carries the receipt.
+        self.run_async(self.native.settled())
+        return outgoing
+
+    def read_flooded_reply(self, reader, packet):
+        """A handset receives a flooded reply. Its PATH return carries the receipt to the station."""
+        self.assertTrue(packet.is_route_flood())
+        received = asyncio.Event()
+
+        async def return_path(response, **kwargs):
+            self.assertEqual(response.get_payload_type(), PAYLOAD_TYPE_PATH)
+            await self.native.bridge.process_received_packet(response)
+            received.set()
+            return True
+
+        handler = self.native.bridge._protocol_response_handler
+        # The memory radio has only one copy. Skip waiting for better copies.
+        with patch.object(reader, "_packet_injector", return_path), patch.object(handler.return_path_teacher, "_settle_s", 0):
+            self.run_async(reader.process_received_packet(packet))
+            self.run_async(asyncio.wait_for(received.wait(), 4))
+            self.run_async(handler.wait_for_pending_reciprocals())
+            self.run_async(handler.return_path_teacher.wait_for_pending())
+        return packet.decrypted["text"]
 
     def exchange(self, event, before_ack=None, session=None, *, immediate=False):
         before = len(self.native.radio.wires)
@@ -448,7 +501,7 @@ class LiveLinkTestRoundTrip(PilotHarness):
 
     def test_public_relayed_ping_labels_the_last_hop(self):
         reply = self.public_exchange("llm ping", bytes.fromhex("12ab"))
-        self.assertIn("Pong via 2 repeaters (12>ab). I heard the last one, ab, at SNR -3.5 dB: its signal, not yours.", reply)
+        self.assertIn("Pong via 2 repeaters (12>ab). SNR -3.5 dB is ab's signal, not yours.", reply)
 
     def test_public_path_returns_the_observed_relay_hashes_in_order(self):
         reply = self.public_exchange("llm path", bytes.fromhex("12ab"))
@@ -571,22 +624,23 @@ class LiveLinkTestRoundTrip(PilotHarness):
         session = PilotSession(self.client, self.responder, linktest_live=feature.answer,
                                linktest_admitted=feature.admitted)
         session.connected, session.generation = True, 1
-        no_route = "I can't see the route: a DM over a saved path arrives without it."
+        no_route = "Route not visible over a saved path. Reset Path, then send path."
         requests = (
             ("llm alive", "LLM ALIVE", "Online. Try ping, path, health or HELP."),
             ("llm help", "LLM HELP", "PING = how well I hear you. PATH = your route. MULTI = all routes in 6 s."),
             ("llm about", "LLM ABOUT", "Link-test bot at station"),
-            # These directed DM packets do not record the traversed route.
-            ("llm ping", "LLM PING", "Pong. SNR -3.5 dB, but this DM used a saved path, so I can't tell if I heard you or a "
-                                      "repeater."),
-            ("ping", "LLM PING", "Reset Path on my contact, then ping."),
+            # These directed DM packets do not record the traversed route. Each request here comes more
+            # than ten minutes after the last reply, so nothing is known about delivery, and a reading
+            # and a route that could not be read are kept to five cipher blocks (LINKTEST.md).
+            ("llm ping", "LLM PING", "Pong. SNR -3.5 dB, yours or a repeater's: a saved path hides which."),
+            ("ping", "LLM PING", "a saved path hides which."),
             ("llm path", "LLM PATH", no_route),
             ("llm multi", "LLM MULTI", "this DM used a saved path: one route, which I can't see."),
             ("llm trace", "LLM TRACE", "trace is not available on this station."),
             ("llm health", "LLM HEALTH", "Station is up."),
             # A question in plain words is answered from the same measurements, and says what it understood.
             ("How did my signal reach you?", "LLM ASK", no_route),
-            ("hey bot, can you hear me?", "LLM ASK", "Signal: SNR -3.5 dB, but this DM used a saved path"),
+            ("hey bot, can you hear me?", "LLM ASK", "Signal: SNR -3.5 dB, yours or a repeater's: a saved path hides which."),
             ("is the station ok?", "LLM ASK", "Station is up."),
             ("how busy is the mesh tonight", "LLM ASK", mesh),
             # What the station offers is told from its own lines (mesh_edge/features.py).
@@ -699,6 +753,58 @@ class CommandRoundTrip(PilotHarness):
             self.assertEqual(gov.manual_advert(self.native.sender.hex(), self.client, request), "duplicate request")
             self.assertEqual(len(self.native.radio.wires), before + 1)
 
+    def test_operator_flood_advert_is_debited_once_and_refunded_when_the_station_never_transmits(self):
+        from repeater import directed_reply
+        from repeater.web.manual_advert import ManualAdvert
+        gov = self.responder.governor
+        self.native.daemon.advert_helper = None
+        self.native.engine.tx_delay_factor = 0
+        sign_key = "65"*32
+        gov.kill()
+        gov.config = gov.config.updated({"allow_manual_advert": True, "manual_advert_key": sign_key})
+        self.responder.arm()
+        native = ManualAdvert()
+        station = self.native.sender.hex()
+
+        def post(body, endpoint):
+            self.assertEqual(endpoint, "/api/companion/manual_advert")
+            # The route is named once, on the quote, exactly as the station's endpoint accepts it.
+            self.assertEqual("flood" in body, body["operation"] == "quote")
+            return self.run_async(native.process(
+                self.native.daemon, self.native.bridge, "console", self.native.sender,
+                body["operation"], body.get("quote_token"), signing_key=sign_key, proof=body.get("proof"),
+                flood=body.get("flood", False),
+            ))
+
+        real = directed_reply.radio_state
+
+        def busy_at_the_radio(daemon, wire_length, inside_inject=False, **kwargs):
+            if inside_inject:
+                raise directed_reply.Refused(directed_reply.BUSY)
+            return real(daemon, wire_length, inside_inject=inside_inject, **kwargs)
+
+        def ledger():
+            return [tuple(row) for row in self.db.execute(
+                "SELECT t.state, a.token IS NOT NULL FROM delivery_transactions t "
+                "LEFT JOIN manual_advert_receipts a USING(token) WHERE t.request LIKE 'advert:%'")]
+
+        with patch.object(self.client, "_post", side_effect=post):
+            before = len(self.native.radio.wires)
+            request = "24"*16
+            with patch.object(directed_reply, "radio_state", busy_at_the_radio):
+                self.assertEqual(gov.manual_advert(station, self.client, request, flood=True),
+                                 "declined before transmit")
+            self.assertEqual((len(self.native.radio.wires), ledger()), (before, []))
+            # Nothing was spent, so the same request goes out as soon as the radio is free.
+            self.assertEqual(gov.manual_advert(station, self.client, request, flood=True),
+                             "submitted single flood advert")
+            self.assertEqual(gov.manual_advert(station, self.client, request, flood=True), "duplicate request")
+            self.assertEqual((len(self.native.radio.wires), ledger()), (before + 1, [("SUBMITTED", 1)]))
+        pkt = Packet()
+        pkt.read_from(self.native.radio.wires[-1])
+        self.assertEqual((pkt.get_payload_type(), pkt.is_route_flood(), pkt.get_path_hash_count()), (4, True, 0))
+        self.assertEqual(bytes(pkt.payload)[:32], self.native.sender)
+
     def test_directed_link_request_unknown_origin_with_receiver_ack(self):
         # Simulate a protocol ACK that still owns the TX path past the old
         # 250 ms sleep. The quote can proceed after its actual completion.
@@ -786,15 +892,22 @@ class CommandRoundTrip(PilotHarness):
         # Learning the route revives this exact request. No second DM is needed.
         self.native.set_route(0, b"")
         self.now += 1
+        # The flood that stood by for a missing route is asked for first, and the station refuses it.
+        self.assertEqual(self.responder.resume()[1], "DEFERRED")
+        self.assertFalse(self.text_frames(before))
+        self.now += 1
         self.assertEqual(self.responder.resume()[1], "IN_FLIGHT")
         self.assertIsNone(self.responder.resume())
         replies = self.text_frames(before)
         self.assertEqual(len(replies), 1)
+        self.assertTrue(replies[0].is_route_direct())
         self.assertTrue(self.finish(replies[0]))
         self.assertEqual(self.responder.status()["attempts_24h"], 1)
         self.assertEqual(self.db.execute("SELECT count(*) FROM delivery_transactions").fetchone()[0], 1)
 
     def test_zero_hop_contact_uses_a_recent_flood_when_reciprocal_path_is_lost(self):
+        # With the flood limits used up, a relayed DM is answered along its reversed path.
+        self.use_up_floods()
         for hops, width in ((5, 1), (10, 2)):
             with self.subTest(hops=hops, width=width):
                 hashes = [bytes(range(i, i + width)) for i in range(32, 32 + hops)]
@@ -839,11 +952,39 @@ class CommandRoundTrip(PilotHarness):
         self.assertEqual(reply.get_path_hashes(), [])
         self.assertIn("HELP", self.finish(reply))
 
+    def test_directed_reply_without_a_receipt_makes_the_next_flooded_dm_a_flood_in_both_tables(self):
+        hashes = [b"AB", b"CD"]
+        self.receive_relayed_dm(self.phone, "HELP", hashes)
+        start = len(self.native.radio.wires)
+        self.assertEqual(self.responder.handle(self.frame()), "IN_FLIGHT")
+        (reply,) = self.text_frames(start)
+        self.assertTrue(reply.is_route_direct())
+        self.assertEqual(reply.get_path_hashes(), hashes[::-1])
+        self.assertIsNone(self.sub.grants.missed)
+        # No receipt comes, and the handset floods again.
+        self.now += 61
+        self.receive_relayed_dm(self.phone, "MESH", hashes)
+        event = self.frame()
+        self.assertIsNotNone(self.sub.grants.missed)
+        self.assertEqual(self.sub.bot_dm_grants.missed, self.sub.grants.missed)
+        start = len(self.native.radio.wires)
+        decision = self.responder.handle(event)
+        for _ in range(4):
+            if self.text_frames(start):
+                break
+            self.assertEqual(decision, "DEFERRED")
+            self.now += 1
+            decision = self.responder.resume()[1]
+        (flood,) = self.text_frames(start)
+        self.assertTrue(flood.is_route_flood())
+        self.assertEqual([key for _, key in self.native.worker.floods], [self.native.peer])
+
     def test_flooded_command_heard_three_times_gets_one_path_return_and_one_reply(self):
         # A handset's first message, or one sent after Reset Path, is a flood. The
         # station hears it direct and again from each repeater. The repeater daemon
         # leaves duplicate filtering to its forwarding engine, so every copy
         # reaches the companion.
+        self.settle_wait(True)
         self.native.daemon.dispatcher.dedupe_enabled = False
         self.native.daemon.path_helper = None
         session = PilotSession(self.client, self.responder, self.commands.collect)
@@ -866,15 +1007,25 @@ class CommandRoundTrip(PilotHarness):
             copy.read_from(outgoing.write_to())
             copy.set_path(path)
             self.receive(copy, expect_event=False)
+        # The handset flooded, so it holds no working route to the station, and the first copy
+        # was heard weakly with no relay between. The reply waits until the repeaters have had
+        # SETTLE_MIN seconds to finish with the DM, and then goes through the relay of the best
+        # later copy. Until then the worker asks and is told to wait.
+        saved = self.native.bridge.contacts.get_by_key(self.native.peer)
+        self.assertEqual(saved.out_path_len, 0)
+        arrived = time.monotonic()
         decisions = []
-        for _ in range(16):
+        for _ in range(int((SETTLE_MIN + 3) / 0.25)):
             self.run_async(asyncio.sleep(0.25))
             self.now += 0.25
             session.drain()
             decisions.append(session.last_decision)
             if session.last_decision == "IN_FLIGHT":
                 break
+            self.assertFalse(self.text_frames(start), decisions)
         self.assertEqual(decisions[-1], "IN_FLIGHT", decisions)
+        self.assertLessEqual(set(decisions[:-1]), {None, "DEFERRED"})
+        self.assertGreaterEqual(time.monotonic() - arrived, SETTLE_MIN - 0.5)
         sent = []
         for data in self.native.radio.wires[start:]:
             packet = Packet()
@@ -882,9 +1033,16 @@ class CommandRoundTrip(PilotHarness):
             sent.append(packet)
         self.assertEqual(len([p for p in sent if p.get_payload_type() == 8]), 1)
         replies = [p for p in sent if p.get_payload_type() == 2]
+        # One reply: a directed packet through the relay of the shortest later copy. No flood.
         self.assertEqual(len(replies), 1)
         self.assertTrue(replies[0].is_route_direct())
-        self.assertEqual(replies[0].get_path_hashes(), [])  # The first copy arrived directly.
+        self.assertEqual(replies[0].get_path_hashes(), [bytes.fromhex("0d")])
+        self.assertEqual(self.native.worker.floods, [])
+        grants = self.sub.grants
+        self.assertFalse(grants.recovery.mirror)
+        self.assertEqual(grants.recovery.source, event["request_id"])
+        self.assertTrue(grants.claimed(event["request_id"]))
+        replies[0].set_path(b"", PathUtils.encode_path_len(1, 0))  # The relay forwarded it.
         self.received_ack.clear()
         self.run_async(self.phone.process_received_packet(replies[0]))
         self.run_async(asyncio.wait_for(self.received_ack.wait(), 3))
@@ -893,6 +1051,12 @@ class CommandRoundTrip(PilotHarness):
         session.drain()
         self.assertEqual(session.status()["last_delivery_state"], "ACKNOWLEDGED")
         self.assertEqual(self.responder.status()["attempts_24h"], 1)
+        # Nothing more follows: no directed copy and no second flood.
+        for _ in range(8):
+            self.run_async(asyncio.sleep(0.25))
+            self.now += 0.25
+            session.drain()
+        self.assertEqual(len(self.text_frames(start)), 1)
 
     def test_reviewed_mention_to_consenting_peer_cleared_by_native_ack(self):
         self.assertIn("Save every @mention of you on #austin for 24h?", self.exchange(self.request("REG")))
@@ -1084,8 +1248,8 @@ class TourRoundTrip(FollowUpHarness):
         for number in (1, 2, 3, 4):
             self.assertEqual(self.after(GAP_SECONDS - 1), [], number)      # not before the gap is over
             (message,) = self.after(1)
-            # Until it is acknowledged, time alone sends nothing more.
-            self.assertEqual(self.after(GAP_SECONDS + 5), [], number)
+            # Until it is acknowledged, time alone sends nothing more. The receipt still comes in time.
+            self.assertEqual(self.after(ACK_WINDOW - 1), [], number)
             got.append(self.acknowledge(message))
         self.assertEqual(got, [commands.tour_intro(), *self.pages])
         self.assertTrue(all(len(text.encode()) <= 120 for text in got))
@@ -1135,6 +1299,54 @@ class TourRoundTrip(FollowUpHarness):
         # A minute later that traffic has left the window, and the tour carries on.
         (message,) = self.after(60)
         self.assertEqual(self.acknowledge(message), self.pages[0])
+
+
+class FloodedTourRoundTrip(FollowUpHarness):
+    """TOUR sent as a flood, as a handset sends it on first contact or after Reset Path."""
+
+    def setUp(self):
+        super().setUp()
+        from repeater import directed_reply
+        from repeater.web import pilot_requests
+
+        # Advance the station and the worker together, as PingFallbackRoundTrip does.
+        clock = self.enterContext(patch.object(pilot_events, "time", wraps=time))
+        for module in (pilot_requests, directed_reply):
+            self.enterContext(patch.object(module, "time", clock))
+        offset = time.monotonic() - self.now
+        clock.monotonic.side_effect = lambda: self.now + offset
+        self.native.daemon.path_helper = None
+        self.native.engine.tx_delay_factor = 0
+        self.settle_wait(True)
+
+    def test_flooded_tour_gets_its_introduction_by_flood_and_then_its_four_messages(self):
+        commands = self.governor.commands
+        self.flood_dm(self.phone, "tour")
+        event = self.frame()
+        self.assertEqual((event["text"], event["follow_ups"], event["observation"]["route"]), ("TOUR", 4, "direct"))
+        self.session.events.put_nowait((self.session.generation, time.monotonic() - REQUEST_GRACE_SECONDS, event))
+        sent = self.after(0)
+        for _ in range(SETTLE_MIN - 1):
+            sent += self.after(1)
+        self.assertEqual(sent, [])
+        (intro,) = self.after(1) + self.after(1) + self.after(1)
+        self.assertEqual(self.session.last_decision, "IN_FLIGHT")
+        self.assertEqual(self.read_flooded_reply(self.phone, intro), commands.tour_intro())
+        ack = self.frame()
+        self.assertEqual(ack["type"], "ack")
+        self.session.events.put_nowait((self.session.generation, time.monotonic(), ack))
+        self.session.drain()
+        self.assertEqual(self.responder.status()["acknowledged_24h"], 1)
+        # The introduction arrived and was acknowledged, so the tour goes on, along the route
+        # that the flood's PATH return taught the station.
+        got = []
+        for _ in range(60):
+            for message in self.after(2):
+                got.append(self.acknowledge(message))
+        self.assertEqual(got, list(self.pages))
+        self.assertEqual(self.responder.status()["tour"]["last_end"], "completed")
+        self.assertEqual(self.responder.status()["acknowledged_24h"], 5)
+        self.assertEqual([key for _, key in self.native.worker.floods], [self.native.peer])
 
 
 class WelcomeRoundTrip(FollowUpHarness):
@@ -1243,8 +1455,8 @@ class VisitorHarness(PilotHarness):
                 session.queue_receipt(event)
             elif kind == "visitors":
                 with session.lock:
-                    for name in ("seen", "passed", "limited"):
-                        session.visitor_counts[name] = session.visitor_counts.get(name, 0) + event[name]
+                    for name in ("seen", "passed", "limited", "repeats"):
+                        session.visitor_counts[name] = session.visitor_counts.get(name, 0) + event.get(name, 0)
             else:
                 session.events.put_nowait((session.generation, time.monotonic(), event))
             kinds.append(kind)
@@ -1345,7 +1557,24 @@ class PingFallbackRoundTrip(VisitorHarness):
         self.session.events.put_nowait((self.session.generation, arrived, event))
         return self.after(0)
 
-    def read_flood(self, packet, reader):
+    def plain(self, packet, reader):
+        """What a reply says to the radio it is for, read without a receipt: timestamp, attempt, text."""
+        secret = Identity(self.native.sender).calc_shared_secret(reader._identity.get_private_key())
+        plain = CryptoUtils.mac_then_decrypt(secret[:16], secret, bytes(packet.payload[2:]))
+        return int.from_bytes(plain[:4], "little"), plain[4] & 3, plain[5:].split(b"\0")[0].decode()
+
+    def resent(self, direct, reader):
+        """A directed reply got no receipt. The one flood that follows it, once its time is up."""
+        self.assertTrue(direct.is_route_direct())
+        stamp, attempt, text = self.plain(direct, reader)
+        self.assertEqual(attempt, 0)
+        self.assertEqual(self.after(ACK_WINDOW - 1), [])
+        (fallback,) = self.after(1)
+        # The same words and timestamp, counted as a second attempt.
+        self.assertEqual(self.plain(fallback, reader), (stamp, 1, text))
+        return fallback, text
+
+    def read_flood(self, packet, reader, text):
         self.assertTrue(packet.is_route_flood())
         self.assertEqual(packet.get_path_hash_count(), 0)
         self.assertNotIn(b"Pong.", packet.write_to())
@@ -1368,7 +1597,7 @@ class PingFallbackRoundTrip(VisitorHarness):
             self.run_async(asyncio.wait_for(received.wait(), 4))
             self.run_async(handler.wait_for_pending_reciprocals())
             self.run_async(handler.return_path_teacher.wait_for_pending())
-        self.assertEqual(packet.decrypted["text"], "Pong.")
+        self.assertEqual(packet.decrypted["text"], text)
         self.assertEqual(self.pump(), ["visitor_ack" if reader is self.visitor else "ack"])
         self.session.drain()
         contact = self.native.bridge.contacts.get_by_key(reader._identity.get_public_key())
@@ -1378,10 +1607,9 @@ class PingFallbackRoundTrip(VisitorHarness):
     def test_visitor_missed_direct_reply_gets_one_flood_and_learns_next_direct_route(self):
         self.says("PING")
         (direct,) = self.after(2)
-        self.assertTrue(direct.is_route_direct())
-        self.assertEqual(self.after(19), [])
-        (fallback,) = self.after(1)
-        learned = self.read_flood(fallback, self.visitor)
+        fallback, text = self.resent(direct, self.visitor)
+        self.assertIn("Pong. SNR", text)
+        learned = self.read_flood(fallback, self.visitor, text)
         self.assertEqual([row[0] for row in self.db.execute("SELECT state FROM visitor_replies ORDER BY created")],
                          ["UNKNOWN_DELIVERY", "ACKNOWLEDGED"])
         self.assertEqual(self.after(60), [])  # No welcome pages follow the fallback.
@@ -1396,24 +1624,259 @@ class PingFallbackRoundTrip(VisitorHarness):
 
     def test_approved_ping_without_ack_gets_one_flood_after_timeout(self):
         (direct,) = self.approved_ping()
-        self.assertTrue(direct.is_route_direct())
-        self.assertEqual(self.after(19), [])
-        (fallback,) = self.after(1)
-        self.read_flood(fallback, self.phone)
+        fallback, text = self.resent(direct, self.phone)
+        self.assertIn("Pong. SNR", text)
+        self.read_flood(fallback, self.phone, text)
         self.assertEqual(self.responder.status()["acknowledged_24h"], 1)
         self.assertEqual(self.after(60), [])
 
-    def test_unknown_routes_share_one_flood_per_ten_minutes(self):
+    def test_unknown_routes_flood_after_the_route_grace_and_share_the_rolling_limits(self):
         for key in (self.visitor_key, self.native.peer):
             self.native.bridge.contacts.update(Contact(public_key=key, out_path_len=-1, out_path=b""))
+
+        def flooded(sent):
+            """What follows a message once the PATH exchange has had its time, and nothing before."""
+            self.assertEqual(sent + self.after(2), [])
+            return self.after(2) + self.after(2) + self.after(2)
+
         self.says("PING")
-        (fallback,) = self.after(2)
+        (fallback,) = flooded(self.after(2))
         self.assertTrue(fallback.is_route_flood())
-        self.assertEqual(self.after(21), [])  # Losing the flood's ACK never starts another attempt.
-        self.assertEqual(self.approved_ping(advance=599 - 21), [])
-        (approved,) = self.approved_ping(advance=1)
+        self.assertIn("Pong. SNR", self.plain(fallback, self.visitor)[2])
+        self.assertEqual(self.after(ACK_WINDOW + 1), [])  # Losing the flood's ACK never starts another attempt.
+        # FLOODS_PER_PEER floods to one key in ten minutes. The next reply is not flooded.
+        for _ in range(FLOODS_PER_PEER):
+            (approved,) = flooded(self.approved_ping())
+            self.assertTrue(approved.is_route_flood())
+        self.assertEqual(flooded(self.approved_ping()), [])
+        self.assertEqual([key for _, key in self.native.worker.floods], [self.visitor_key] + [self.native.peer] * FLOODS_PER_PEER)
+        # Someone else still has theirs, and the approved handset again once its oldest is ten minutes old.
+        self.says("MESH")
+        (fallback,) = flooded(self.after(2))
+        self.assertEqual(self.plain(fallback, self.visitor)[1:], (0, self.mesh))
+        (approved,) = flooded(self.approved_ping(advance=600))
         self.assertTrue(approved.is_route_flood())
         self.assertEqual(self.after(90), [])
+        self.assertEqual(self.today()["reply_floods"], 2)
+
+    # ------------------------------------------------------------------ a flooded DM is answered by flood
+
+    def approved_flood(self, text="PING"):
+        """The approved handset floods a DM, as after Reset Path. What the worker sent at once."""
+        self.flood_dm(self.phone, text)
+        event = self.frame()
+        self.assertEqual(event["observation"]["route"], "direct")
+        self.session.events.put_nowait((self.session.generation, time.monotonic() - REQUEST_GRACE_SECONDS, event))
+        return self.after(0)
+
+    def mirrored(self, sent):
+        """What follows a flooded DM once the repeaters have had SETTLE_MIN seconds, and nothing before."""
+        for _ in range(SETTLE_MIN - 1):
+            sent = sent + self.after(1)
+        self.assertEqual(sent, [])
+        return self.after(1) + self.after(1) + self.after(1)
+
+    def after_the_wait(self):
+        """Nothing while the repeaters finish with a flooded DM. Then the first thing sent, the second it is."""
+        for _ in range(SETTLE_MIN - 1):
+            self.assertEqual(self.after(1), [])
+        for _ in range(3):
+            sent = self.after(1)
+            if sent:
+                return sent
+        return []
+
+    def test_approved_flooded_dm_with_a_saved_route_is_answered_by_one_flood_and_no_directed_packet(self):
+        # Heard weakly, with no relay between and none in any later copy: nothing says a
+        # directed packet would arrive.
+        self.settle_wait(True)
+        peer = self.native.peer
+        self.assertEqual(self.native.bridge.contacts.get_by_key(peer).out_path_len, 0)
+        (flood,) = self.mirrored(self.approved_flood())
+        self.assertTrue(flood.is_route_flood())
+        stamp, attempt, text = self.plain(flood, self.phone)
+        self.assertEqual(attempt, 0)      # the first sending of these words, not a resend
+        self.assertIn("Pong, direct.", text)
+        self.assertEqual([key for _, key in self.native.worker.floods], [peer])
+        self.assertTrue(self.sub.bot_dm_grants.recovery.mirror)
+        self.read_flood(flood, self.phone, text)
+        status = self.responder.status()
+        self.assertEqual((status["attempts_24h"], status["acknowledged_24h"]), (1, 1))
+        # One transmission in all: no directed copy, and a lost receipt would start nothing either.
+        self.assertEqual(self.after(ACK_WINDOW + 1), [])
+        self.assertEqual(self.after(60), [])
+        self.assertEqual(len(self.native.worker.floods), 1)
+
+    def test_visitor_dm_flooded_through_relays_is_answered_along_its_reversed_path_and_then_by_one_flood(self):
+        self.settle_wait(True)
+        hashes = [b"AB", b"CD"]
+        for saved in ((0, b""), (-1, b"")):
+            with self.subTest(saved_route=saved[0]):
+                self.native.bridge.contacts.update(Contact(
+                    public_key=self.visitor_key, out_path_len=saved[0], out_path=saved[1]))
+                self.receive_relayed_dm(self.visitor, "PING", hashes)
+                self.assertEqual(self.pump(), ["visitors", "visitor"])
+                self.session.drain()
+                floods = len(self.native.worker.floods)
+                # Nothing before the repeaters are done. Then one directed packet, back through them.
+                (direct,) = self.after_the_wait()
+                self.assertTrue(direct.is_route_direct())
+                self.assertEqual(direct.get_path_hashes(), hashes[::-1])
+                self.assertEqual(len(self.native.worker.floods), floods)
+                if saved[0] == 0:
+                    # It arrives, and its receipt ends the sequence: no flood is spent.
+                    direct.set_path(b"", PathUtils.encode_path_len(2, 0))
+                    self.assertIn("Pong via 2 repeaters", self.reads(direct))
+                    for packet in self.after(ACK_WINDOW + 1) + self.after(60):
+                        self.assertTrue(packet.is_route_direct())
+                    self.assertEqual(len(self.native.worker.floods), floods)
+                    continue
+                # No receipt: the same words follow once as a flood, which teaches the route.
+                fallback, text = self.resent(direct, self.visitor)
+                # The welcome that followed the first exchange was not confirmed, so this reading
+                # came in its shortest form (LINKTEST.md): three cipher blocks.
+                self.assertEqual(text, "Pong via 4142>4344. Last hop SNR -3.5 dB.")
+                self.assertEqual([key for _, key in self.native.worker.floods[floods:]], [self.visitor_key])
+                self.read_flood(fallback, self.visitor, text)
+                self.assertEqual(self.after(60), [])
+                self.assertEqual(len(self.native.worker.floods), floods + 1)
+        today = self.today()
+        # Three transmissions for two messages: the second message's reply went out twice.
+        self.assertEqual((today["answered"], today["reply_floods"]), (3, 1))
+
+    # ------------------------------------------------------------------ a retry is the same request
+
+    def retry(self, text, stamp, attempt, hashes=None):
+        """A later attempt of the visitor's message reaches the station: the same words and timestamp.
+
+        Nothing is passed to the worker for it. The station acknowledges it as it does every
+        attempt, with a PATH return for a flood and an ACK otherwise. The text packets sent meanwhile."""
+        self.native.daemon.path_helper = None
+        outgoing, tag = PacketBuilder.create_text_message(
+            contact=self.visitor.contacts.get_proxy_by_key(self.native.sender), local_identity=self.visitor._identity,
+            message=text, message_type="flood" if hashes else "direct", attempt=attempt, txt_type=0, timestamp=stamp)
+        if hashes:
+            outgoing.set_path(b"".join(hashes), PathUtils.encode_path_len(len(hashes[0]), len(hashes)))
+        start = len(self.native.radio.wires)
+        self.receive(outgoing, expect_event=False)
+
+        async def wait_for_path():
+            while len(self.native.radio.wires) == start:
+                await asyncio.sleep(0.005)
+            await self.native.settled()
+
+        self.run_async(asyncio.wait_for(wait_for_path() if hashes else self.wait_for_request_ack(start, tag), 5))
+        self.assertEqual(self.pump(), [])
+        self.session.drain()
+        return self.texts(start)
+
+    def own_replies(self):
+        return self.desk.ledger.own(self.desk._ref(self.visitor_key.hex()), self.now)
+
+    def test_direct_retries_of_one_message_get_one_reply_and_its_one_flood(self):
+        self.says("PING")
+        stamp = self.now
+        (reply,) = self.after(2)
+        self.assertTrue(reply.is_route_direct())
+        words = self.plain(reply, self.visitor)
+        # The handset saw no receipt and sends the same message twice more.
+        for attempt in (1, 2):
+            self.now += 3
+            self.assertEqual(self.retry("PING", stamp, attempt), [])
+            self.assertEqual(self.after(0), [])
+        sent = []
+        for _ in range(ACK_WINDOW):
+            sent += self.after(1)
+        # The one flood that follows a directed reply with no receipt, and nothing for the retries.
+        (flood,) = sent
+        self.assertTrue(flood.is_route_flood())
+        self.assertEqual(self.plain(flood, self.visitor), (words[0], 1, words[2]))
+        self.assertEqual(self.after(30) + self.after(30), [])
+        # Two transmissions against this person's ten minutes and everyone's, one answer against their day.
+        self.assertEqual(self.own_replies(), (2, 1))
+        self.assertEqual([row[0] for row in self.db.execute("SELECT kind FROM visitor_replies ORDER BY created")],
+                         ["reply", "resend"])
+        self.says("MESH")           # the numbers travel with the next message
+        today = self.today()
+        self.assertEqual((today["reply_floods"], today["repeats"]), (1, 2))
+        self.assertNotIn("refused:superseded by a newer message", today)
+
+    def test_flooded_retries_of_one_message_get_one_reply_the_way_the_last_one_came(self):
+        self.settle_wait(True)
+        self.native.bridge.contacts.update(Contact(public_key=self.visitor_key, out_path_len=-1, out_path=b""))
+        first, later = [b"AB", b"CD"], [b"EF", b"GH"]
+        self.receive_relayed_dm(self.visitor, "PING", first)
+        stamp = self.now
+        self.assertEqual(self.pump(), ["visitors", "visitor"])
+        self.session.drain()
+        floods = len(self.native.worker.floods)
+        sent = []
+        for _ in range(SETTLE_MIN - 1):
+            sent += self.after(1)
+        # The handset's next attempt comes through other repeaters before the reply has left.
+        sent += self.retry("PING", stamp, 1, later)
+        for _ in range(SETTLE_MIN - 1):
+            sent += self.after(1)
+        self.assertEqual(sent, [])
+        # The wait began again with that attempt. Then one directed packet, back through its repeaters.
+        for _ in range(3):
+            sent = self.after(1)
+            if sent:
+                break
+        (direct,) = sent
+        self.assertTrue(direct.is_route_direct())
+        self.assertEqual(direct.get_path_hashes(), later[::-1])
+        self.assertEqual(len(self.native.worker.floods), floods)
+        fallback, text = self.resent(direct, self.visitor)
+        self.assertIn("Pong via 2 repeaters (4142>4344)", text)     # the reading is of the message first heard
+        self.assertTrue(fallback.is_route_flood())
+        self.assertEqual(self.after(60), [])
+        self.assertEqual(self.own_replies(), (2, 1))
+        self.assertEqual(len(self.native.worker.floods), floods + 1)
+
+    def test_flooded_dm_is_answered_by_a_directed_packet_when_that_radios_flood_limit_is_used_up(self):
+        # The worker counts only the limit for everyone. The station also holds each radio to
+        # FLOODS_PER_PEER, and with that used up it quotes the directed reply as it always did.
+        self.use_up_floods()
+        (direct,) = self.approved_flood()
+        self.assertTrue(direct.is_route_direct())
+        self.assertEqual(direct.get_path_hashes(), [])
+        self.assertFalse(self.sub.bot_dm_grants.recovery.mirror)
+        self.received_ack.clear()
+        self.run_async(self.phone.process_received_packet(direct))
+        self.run_async(asyncio.wait_for(self.received_ack.wait(), 3))
+        self.assertEqual(self.pump(), ["ack"])
+        self.session.drain()
+        self.assertEqual(self.responder.status()["acknowledged_24h"], 1)
+        self.assertEqual(self.after(ACK_WINDOW + 1), [])
+        self.assertEqual(len(self.native.worker.floods), FLOODS_PER_PEER)
+        # The same for a visitor whose flood came through relays: along the reversed path.
+        self.use_up_floods(self.visitor_key)
+        hashes = [b"AB", b"CD"]
+        self.receive_relayed_dm(self.visitor, "PING", hashes)
+        self.assertEqual(self.pump(), ["visitors", "visitor"])
+        self.session.drain()
+        (reply,) = self.after(2)
+        self.assertTrue(reply.is_route_direct())
+        self.assertEqual(reply.get_path_hashes(), hashes[::-1])
+        self.assertEqual(len(self.native.worker.floods), 2 * FLOODS_PER_PEER)
+        self.assertNotIn("reply_floods", self.today())
+
+    def test_dm_that_arrived_as_a_directed_packet_is_answered_by_a_directed_packet(self):
+        (direct,) = self.approved_ping()
+        self.assertTrue(direct.is_route_direct())
+        self.assertFalse(self.sub.bot_dm_grants.recovery.mirror)
+        self.received_ack.clear()
+        self.run_async(self.phone.process_received_packet(direct))
+        self.run_async(asyncio.wait_for(self.received_ack.wait(), 3))
+        self.assertEqual(self.pump(), ["ack"])
+        self.session.drain()
+        self.says("PING")
+        (reply,) = self.after(2)
+        self.assertTrue(reply.is_route_direct())
+        self.assertIn("Pong", self.reads(reply))
+        self.assertFalse(self.native.worker.floods)
+        self.assertNotIn("reply_floods", self.today())
 
     def test_native_ack_cancels_fallback_even_when_worker_misses_receipt(self):
         (direct,) = self.approved_ping()
@@ -1421,7 +1884,7 @@ class PingFallbackRoundTrip(VisitorHarness):
         self.run_async(self.phone.process_received_packet(direct))
         self.run_async(asyncio.wait_for(self.received_ack.wait(), 3))
         self.assertEqual(self.frame()["type"], "ack")  # Drop it before the worker sees it.
-        self.assertEqual(self.after(20), [])
+        self.assertEqual(self.after(ACK_WINDOW), [])
         self.assertEqual(self.after(60), [])
 
 
@@ -1551,6 +2014,8 @@ class VisitorRoundTrip(VisitorHarness):
         chat = Chat(self.db, model, clock=lambda: self.now, room=lambda: None)
         self.desk.chat = GuestChat(chat)
         relays = [b"AB", b"CD"]
+        # With the flood limits used up, a relayed DM is answered along its reversed path.
+        self.use_up_floods(self.visitor_key)
 
         def send_relayed(command):
             self.receive_relayed_dm(self.visitor, command, relays)
@@ -1593,7 +2058,7 @@ class VisitorRoundTrip(VisitorHarness):
         for private in (self.visitor_key.hex(), question, line):
             self.assertNotIn(private, self.stored())
 
-    def test_saved_route_can_miss_twice_then_an_ordinary_help_uses_fresh_relays_once(self):
+    def test_a_relayed_help_is_answered_along_its_own_relays_and_not_a_route_saved_before_it(self):
         from repeater.web import pilot_requests, visitor_events
         clock = self.enterContext(patch.object(pilot_events, "time", wraps=time))
         for module in (pilot_requests, visitor_events):
@@ -1602,25 +2067,31 @@ class VisitorRoundTrip(VisitorHarness):
         clock.monotonic.side_effect = lambda: self.now + offset
         self.native.bridge.contacts.update(Contact(public_key=self.visitor_key, out_path_len=2, out_path=b"AB"))
         relays = [b"CD", b"EF", b"GH"]
-        for attempt in range(3):
+        # With the flood limits used up, a relayed DM is answered by a directed packet.
+        self.use_up_floods(self.visitor_key)
+        for attempt in range(2):
             self.receive_relayed_dm(self.visitor, "HELP", relays)
             self.assertEqual(self.pump(), ["visitors", "visitor"])
             self.session.drain()
             (reply,) = self.after(2)
             self.assertTrue(reply.is_route_direct())
-            if attempt < 2:
-                self.assertEqual(reply.get_path_hashes(), [b"A", b"B"])
-                self.assertEqual(self.after(21), [])
-        self.assertEqual(reply.get_path_hashes(), relays[::-1])
+            # The radio flooded because the route it held stopped working, and the station's
+            # saved route is as old. The reply goes back the way this DM came.
+            self.assertEqual(reply.get_path_hashes(), relays[::-1])
+            if not attempt:
+                self.assertEqual(self.after(ACK_WINDOW + 1), [])
         reply.set_path(b"", PathUtils.encode_path_len(2, 0))
         self.assertIn("HELP", self.reads(reply))
         self.assertEqual(self.today()["acknowledged"], 1)
-        self.assertEqual(self.today()["answered"], 3)
+        self.assertEqual(self.today()["answered"], 2)
+        # The saved contact is not rewritten: only the radio's own PATH does that.
         self.assertEqual(bytes(self.native.bridge.contacts.get_by_key(self.visitor_key).out_path), b"AB")
 
     def test_last_request_carries_the_wait_back_over_the_same_relays(self):
         from repeater.web import visitor_events
         hashes = [b"AB", b"CD", b"EF"]
+        # With the flood limits used up, a relayed DM is answered along its reversed path.
+        self.use_up_floods(self.visitor_key)
         with patch.object(visitor_events, "PER_KEY", 1):
             self.receive_relayed_dm(self.visitor, "Hi", hashes)
             self.assertEqual(self.pump(), ["visitors", "visitor"])
@@ -1636,6 +2107,8 @@ class VisitorRoundTrip(VisitorHarness):
 
     def test_visitor_hi_returns_over_ten_three_byte_hops(self):
         hashes = [bytes((i, 0x33, 0x44)) for i in range(1, 11)]
+        # With the flood limits used up, a relayed DM is answered along its reversed path.
+        self.use_up_floods(self.visitor_key)
         self.receive_relayed_dm(self.visitor, "Hi", hashes)
         self.assertEqual(self.pump(), ["visitors", "visitor"])
         self.session.drain()
@@ -1648,6 +2121,9 @@ class VisitorRoundTrip(VisitorHarness):
         key = self.visitor_key
         self.native.bridge.contacts.update(Contact(public_key=key, out_path_len=-1, out_path=b""))
         hashes = [b"AB", b"CD", b"EF", b"GH"]
+        # With the flood limits used up, a relayed DM is answered along its reversed path.
+        # While they have room it is answered by flood: PingFallbackRoundTrip has that case.
+        self.use_up_floods(key)
         self.receive_relayed_dm(self.visitor, "PING", hashes)
         self.assertEqual(self.pump(), ["visitors", "visitor"])
         self.session.drain()
@@ -1661,6 +2137,8 @@ class VisitorRoundTrip(VisitorHarness):
 
     def test_visitor_directed_ping_uses_own_recent_relays_for_receipt_and_reply(self):
         hashes = [b"AB", b"CD"]
+        # With the flood limits used up, a relayed DM is answered along its reversed path.
+        self.use_up_floods(self.visitor_key)
         self.receive_relayed_dm(self.visitor, "PING", hashes)
         self.assertEqual(self.pump(), ["visitors", "visitor"])
         self.session.drain()
@@ -1803,7 +2281,7 @@ class VisitorRoundTrip(VisitorHarness):
         # The welcome: two more messages, each after the last was acknowledged and a gap.
         self.assertEqual(self.after(GAP_SECONDS - 1), [])
         (message,) = self.after(1)
-        self.assertEqual(self.after(GAP_SECONDS + 5), [])           # unacknowledged: time alone sends nothing
+        self.assertEqual(self.after(ACK_WINDOW - 1), [])            # unacknowledged: time alone sends nothing
         got = [self.reads(message)]
         (message,) = self.after(GAP_SECONDS)
         got.append(self.reads(message))
@@ -1855,15 +2333,19 @@ class VisitorRoundTrip(VisitorHarness):
         from mesh_edge.visitors import RETRY_SECONDS
         manager = self.native.engine.airtime_mgr
         limit = manager.get_stats()["max_airtime_ms"]
+        # A share of the minute between the two: too full for the welcome, not for the reply.
+        between = 0.60
+        self.assertTrue(FOLLOW_UP_SHARE < between < VISITOR_REPLY_SHARE)
         self.says("ping")
-        manager.record_tx(limit * 0.75)
+        # The visitor's share of the minute is used, so the reply itself has no room.
+        manager.record_tx(limit * VISITOR_REPLY_SHARE)
         self.assertEqual(self.after(2), [])
         self.assertEqual(self.after(46), [])
         self.assertEqual(self.session.status()["visitors"]["waiting"], 1)
         # The busy minute rolls off. The next minute is 60% used, so the reply
         # fits even though the original 45-second deadline would have passed.
         self.now += 12
-        manager.record_tx(limit * 0.60)
+        manager.record_tx(limit * between)
         (reply,) = self.after(RETRY_SECONDS)
         self.assertIn("SNR -3.5 dB", self.reads(reply))
         # The automatic welcome still needs half the minute free.
@@ -1872,9 +2354,9 @@ class VisitorRoundTrip(VisitorHarness):
         (page,) = self.after(60)
         self.assertEqual(self.reads(page), features.visitor_pages(self.governor.config, welcome=True)[0])
 
-    def test_visitor_help_and_mesh_wait_for_a_route_and_are_never_flooded(self):
+    def test_visitor_help_waits_for_a_route_and_is_not_flooded_when_one_arrives(self):
         from mesh_edge import features
-        from mesh_edge.visitors import RETRY_SECONDS, WAIT_SECONDS
+        from mesh_edge.visitors import RETRY_SECONDS
         native = self.native
         # The station holds the contact and has not learned a route to it yet.
         native.bridge.contacts.update(Contact(public_key=self.visitor_key, out_path_len=-1, out_path=b""))
@@ -1886,18 +2368,10 @@ class VisitorRoundTrip(VisitorHarness):
         native.bridge.contacts.update(Contact(public_key=self.visitor_key, out_path_len=0, out_path=b""))
         (reply,) = self.after(RETRY_SECONDS)
         self.assertEqual(self.reads(reply), features.visitor_help(self.governor.config))
-        # A route that never arrives: the reply is dropped, counted, and nothing was transmitted.
-        self.now += 700
-        native.bridge.contacts.update(Contact(public_key=self.visitor_key, out_path_len=-1, out_path=b""))
-        self.says("mesh")
-        sent = []
-        for _ in range(WAIT_SECONDS // RETRY_SECONDS + 2):
-            sent += self.after(RETRY_SECONDS)
-        self.assertEqual(sent, [])
-        self.assertEqual(self.session.status()["visitors"]["waiting"], 0)
-        self.assertEqual(self.today()["refused:unknown route"], 1)
-        self.assertFalse(any(self.packet(wire).is_route_flood() and self.packet(wire).get_payload_type() == 2
-                             for wire in native.radio.wires))
+        # A route that never arrives is PingFallbackRoundTrip's subject: this class leaves the
+        # station's clock alone, so its route grace would never end here.
+        self.assertNotIn("reply_floods", self.today())
+        self.assertFalse(native.worker.floods)
 
     def packet(self, wire):
         packet = Packet()
