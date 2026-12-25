@@ -71,8 +71,11 @@ class ShadowServiceTests(unittest.TestCase):
     def ask(self, text):
         return self.live.answer(request("LLM ASK", question=text))
 
-    def test_qwen_guard_declines_but_tfidf_cannot_read_mail_or_change_reply(self):
-        # No headroom sample yet. Qwen must still be skipped.
+    def test_the_topic_model_is_not_asked_and_tfidf_cannot_read_mail_or_change_reply(self):
+        # The service switches the topic model off: the model is in memory only while someone
+        # chats, and naming a topic is no reason to load it (mesh_edge/service.py). So it is
+        # skipped whatever the headroom is.
+        self.assertIs(self.platform.linktest_model.enabled, False)
         mail = self.live.answers["messages"] = Mock(side_effect=AssertionError("inbox read"))
         before = self.db.total_changes
         self.assertEqual(self.ask(HELD), chat.POINTER)

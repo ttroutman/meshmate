@@ -1,6 +1,7 @@
 """Opt-in local model experiment using only the synthetic cases defined here."""
 
 import argparse
+import functools
 import http.client
 import json
 import os
@@ -351,5 +352,7 @@ if __name__ == "__main__":
     else:
         if args.ssh_control:
             parser.error("--ssh-control requires --station")
-        query, probe = (query_local if args.local_model else None), experiment_headroom
+        # A run by hand may have the model loaded. The worker's own ranking never does.
+        query = functools.partial(query_local, autoload=True) if args.local_model else None
+        probe = experiment_headroom
     print(json.dumps(run(query, manual_guard(probe)), indent=2))

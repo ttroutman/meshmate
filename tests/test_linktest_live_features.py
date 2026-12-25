@@ -245,7 +245,8 @@ class LiveLinkFeatures(unittest.TestCase):
         with patch.object(linktest_model.http.client,"HTTPConnection",Connection):
             self.assertEqual(linktest_model._query("did that go thru a repeater","qwen3-0.6b"),'"route"')
         body=sent["body"]
-        self.assertEqual((sent["host"],sent["port"],sent["path"],sent["closed"]),("127.0.0.1",8080,"/v1/chat/completions",True))
+        # The path tells the server to load nothing: a topic label is no reason to.
+        self.assertEqual((sent["host"],sent["port"],sent["path"],sent["closed"]),("127.0.0.1",8080,"/v1/chat/completions?autoload=false",True))
         self.assertLessEqual(sent["timeout"],6)
         self.assertEqual((body["temperature"],body["max_tokens"]),(0,8))
         self.assertEqual(body["chat_template_kwargs"],{"enable_thinking":False})
@@ -257,6 +258,23 @@ class LiveLinkFeatures(unittest.TestCase):
         shots=[m["content"] for m in body["messages"][1:-1] if m["role"]=="assistant"]
         self.assertTrue(shots and all(json.loads(s) in (*prompt.TOPICS,"none") for s in shots))
         self.assertNotIn("FACTS",json.dumps(body))
+
+    def test_a_server_that_holds_no_model_gives_no_label_and_changes_nothing(self):
+        from mesh_edge import linktest_model
+        calls=[]
+
+        class Connection:
+            def __init__(self, host, port, timeout): pass
+            def request(self, method, path, body, headers): calls.append(path)
+            def getresponse(self):
+                return type("Response",(),{"status":400,"read":lambda self,n:b'{"error":{"code":400,"message":"model is not loaded"}}'})()
+            def close(self): pass
+
+        with patch.object(linktest_model.http.client,"HTTPConnection",Connection), \
+                patch.object(linktest_model,"_ask_probabilities",True):
+            self.assertIsNone(linktest_model._query("did that go thru a repeater","qwen3-0.6b"))
+            # One request, and it is not taken for a server that cannot report probabilities.
+            self.assertEqual((calls,linktest_model._ask_probabilities),(["/v1/chat/completions?autoload=false"],True))
 
     def test_model_options_exclude_forged_evidence_and_unknown_provenance(self):
         rel=Observation("relayed",1,+5,-111,None,("2a",))

@@ -318,7 +318,7 @@ Questions already refused in code, which this list should not reopen: the bot's 
 
 ## What not to build
 
-Do not add tools, a database handle, or a radio handle to the model. The server is `qwen3-0.6b` at `127.0.0.1:8080`. A chat reply is at most 150 bytes, of which the model may fill 44 tokens, and only after `CHAT ON`. Chat runs only with about 384 MiB free, CPU under 60 C, and load inside the two cores already reserved. `ResourceGuard` wants 448 MiB on the first allow and 384 after that, plus calm traffic. A bigger model, a longer context, a second always-on model, or tool calls into SQLite do not fit that budget. The 2 GB board is the reason the link-test notes already warn that a large prompt cache does not fit.
+Do not add tools, a database handle, or a radio handle to the model. The server is `qwen3-0.6b` at `127.0.0.1:8080`. A chat reply is at most 150 bytes, of which the model may fill 44 tokens, and only after `CHAT ON`, which is also what has the model loaded. Chat runs only with about 576 MiB free, CPU under 60 C, and load inside the two cores already reserved. `CHAT ON` loads the model only with about 896 MiB free, and every other request tells the server to load nothing. `ResourceGuard` wants 448 MiB on the first allow and 384 after that, plus calm traffic. Where chat is offered, the ranking also waits for what a chat answer needs: the model loaded and 576 MiB free. A bigger model, a longer context, a second always-on model, or tool calls into SQLite do not fit that budget. The 2 GB board is the reason the link-test notes already warn that a large prompt cache does not fit.
 
 Do not keep chat transcripts on disk. Guest turns and the approved conversation stay in memory. Eight exchanges, ten idle minutes, `CHAT OFF`, `LEAVE`, disconnect, and restart drop them. `chat_optin` stores only the approved key and the time chat was turned on.
 
@@ -392,7 +392,7 @@ Every claim in the sections above is tied to a symbol below. Line numbers are th
 | Visitor refusal for a command that needs approval | `mesh_edge/features.py` | `visitor_approval` | 546–551 |
 | `PING` fact: directly or through repeaters. `MESH` fact: packets and transmit time. No live census | `mesh_edge/features.py` | `FACTS` | 252–267 |
 | Held-mention line names only the asking key | `mesh_edge/commands.py` | `held_summary` | 589–603 |
-| Chat: 150 bytes, 44 tokens, 8 turns, 384 MiB, 60 C, two cores; counts stay out of the prompt | `mesh_edge/chat.py` | module docstring, constants | 1–24, 37–66 |
+| Chat: 150 bytes, 44 tokens, 8 turns, 576 MiB, 60 C, two cores; counts stay out of the prompt | `mesh_edge/chat.py` | module docstring, constants | 1–24, 37–66 |
 | Refusals: self, no signal claim, no weather/news/scores/prices | `mesh_edge/chat.py` | `SELF`, `NO_READINGS`, `NO_LIVE`, `SYSTEM` | 82–109 |
 | Local server, model id `qwen3-0.6b`, `max_tokens` 44 | `mesh_edge/chat.py` | `_query`, `ChatModel` | 227–250 |
 | Operator-check guard: 448 MiB then 384, calm traffic; numbers stay in code | `mesh_edge/inference.py` | `ResourceGuard`, module docstring | 1, 20–41 |

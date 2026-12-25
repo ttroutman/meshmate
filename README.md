@@ -44,7 +44,7 @@ If you missed the reply, send `WYWO CHANNELS` from the same radio. A list of you
 
 **Just saying hello?** DM `Hi` to G3-Console. You can also send `PING` to [check your signal](LINKTEST.md#check-your-signal). Both work without signing up or turning on chat.
 
-**Want to chat with the local AI?** Anyone who can DM G3-Console can send `CHAT ON` without operator approval or WYWO signup. Wait for confirmation, then try [a two-choice moon base adventure](LINKTEST.md#chat-with-the-on-board-model). Send `CHAT` to check your session or `CHAT OFF` to end it. Guest sessions end after ten idle minutes.
+**Want to chat with the local AI?** Anyone who can DM G3-Console can send `CHAT ON` without operator approval or WYWO signup. Wait for confirmation, give the AI about 15 seconds if the confirmation asks for it, then try [a two-choice moon base adventure](LINKTEST.md#chat-with-the-on-board-model). Send `CHAT` to check your session or `CHAT OFF` to end it. Guest sessions end after ten idle minutes.
 
 ## Pair a second radio
 

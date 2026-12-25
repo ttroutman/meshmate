@@ -57,8 +57,8 @@ Every inbox has room for 20 posts. When full, it skips additional posts until sp
 - `PING` or `can you hear me?` checks the signal of your incoming message.
 - `PATH` asks which route information reached the station.
 - `MESH` asks how much activity the station has heard locally.
-- `CHAT ON` starts a [conversation with G3’s local AI](LINKTEST.md#chat-with-the-on-board-model). Guests can start one without operator approval or `REG`. Wait for confirmation before sending your first question.
-- `CHAT` checks the setting for this radio. `CHAT OFF` ends the session and leaves your inbox alone. After ten idle minutes, send `CHAT ON` to start a new guest session.
+- `CHAT ON` starts a [conversation with G3’s local AI](LINKTEST.md#chat-with-the-on-board-model). Guests can start one without operator approval or `REG`. Wait for confirmation before sending your first question. The AI is loaded when someone asks for it, so the confirmation may ask you to give it about 15 seconds.
+- `CHAT` checks the setting for this radio. `CHAT OFF` ends the session and leaves your inbox alone. After ten idle minutes, send `CHAT ON` to start a new guest session. The AI leaves memory 15 minutes after its last answer to anyone. When a reply says it's asleep, send `CHAT ON` again.
 
 G3-Console counts incoming requests and outgoing replies separately. All limits use rolling windows. A reply sent at noon counts toward the daily limit until noon the next day.
 

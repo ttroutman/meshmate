@@ -103,9 +103,9 @@ Detailed ping history requires separate operator action and participant consent.
 
 **Guest chat.** Guest questions bypass the model until you DM `CHAT ON`. This works independently of WYWO registration. The worker keeps the guest opt-in and up to eight exchanges in memory for that radio. Two radios with the same display name still have separate sessions. `CHAT OFF` or `LEAVE` ends the session. It also ends after ten idle minutes, a worker disconnect or restart, or an operator pause of visitor service.
 
-**Approved handset.** `CHAT ON` saves the approved key and activation time in the worker’s database. A restart loses the conversation but keeps the preference. The worker stops using earlier exchanges after ten idle minutes. With chat off, MeshMate can still send an unfamiliar approved-handset question to the local model for topic selection. The separate TF-IDF comparison keeps aggregate timing and counts in memory.
+**Approved handset.** `CHAT ON` saves the approved key and activation time in the worker’s database. A restart loses the conversation but keeps the preference. The worker stops using earlier exchanges after ten idle minutes. With chat off, MeshMate sends no question to the local model. The separate TF-IDF classifier keeps aggregate timing and counts in memory.
 
-**What the model sees.** The local model receives your question and relevant conversation. MeshMate leaves contacts, radio measurements and inbox contents out of chat prompts unless you type them yourself. The operator can read your DMs. Ending chat doesn’t erase [reply records](#reply-records), the separate dashboard archive or the model server’s cache. [Try local chat](LINKTEST.md#chat-with-the-on-board-model).
+**What the model sees.** The local model receives your question and relevant conversation. MeshMate leaves contacts, radio measurements and inbox contents out of chat prompts unless you type them yourself. The operator can read your DMs. Ending chat doesn’t erase [reply records](#reply-records) or the separate dashboard archive. The model server keeps what it has read in memory until the model is unloaded, which the station does 15 minutes after the model’s last answer to anyone. [Try local chat](LINKTEST.md#chat-with-the-on-board-model).
 
 ### Station diagnostics
 

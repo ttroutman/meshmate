@@ -70,12 +70,30 @@ CHECKS = {
 }
 
 
-def query_local(body):
+# Added to the path of every request that asks the model for something, except the one that
+# has it loaded for CHAT ON (mesh_edge/chat.py). The station's server holds a model only while
+# someone chats, and loads the model a request names. With this it answers "model is not
+# loaded" (HTTP 400) at once in place of loading it. A server that keeps its one model for
+# good takes no notice of it. The health check and the unload request name no model to load,
+# so they go without.
+NO_LOAD = "?autoload=false"
+
+
+def absent(status, raw):
+    """Whether the server answered a NO_LOAD request by saying that it holds no such model."""
+    return status == 400 and isinstance(raw, bytes) and b"not loaded" in raw
+
+
+def query_local(body, *, autoload=False):
+    """Have the model rank the checks. A finding is no reason to load it: see NO_LOAD.
+
+    AUTOLOAD is for a run by hand (tools/evaluate_ai.py), which may have the model loaded.
+    """
     client = http.client.HTTPConnection("127.0.0.1", 8080, timeout=6)
     try:
         client.request(
             "POST",
-            "/v1/chat/completions",
+            "/v1/chat/completions" + ("" if autoload else NO_LOAD),
             json.dumps(body),
             {"Content-Type": "application/json"},
         )

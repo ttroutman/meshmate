@@ -18,7 +18,7 @@ import time
 
 import meshdiag_prompt as prompt
 
-from .inference import ResourceGuard
+from .inference import NO_LOAD, ResourceGuard, absent
 
 
 def _valid(value):
@@ -167,11 +167,15 @@ def _query(question, model_id):
             body.pop("logprobs", None), body.pop("top_logprobs", None)
         conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=6)
         try:
-            conn.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
+            # A topic label is no reason to have the model loaded (mesh_edge/inference.py).
+            conn.request("POST", "/v1/chat/completions" + NO_LOAD, json.dumps(body),
+                         {"Content-Type": "application/json"})
             response = conn.getresponse()
             raw = response.read(16385)
         finally:
             conn.close()
+        if absent(response.status, raw):
+            return None
         if response.status == 400 and asked:
             _ask_probabilities = False
             continue

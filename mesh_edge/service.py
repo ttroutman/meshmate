@@ -106,11 +106,16 @@ class Platform:
                 from .linktest_model import DemandGuard, LocalLinkModel
                 from .topic_shadow import TopicShadow
                 self.demand_guard = DemandGuard()
-                self.linktest_model = LocalLinkModel(model_lock=self.model.busy)
+                # The model is in memory only while someone chats (mesh_edge/chat.py). Asking it
+                # for the topic of a question from a handset with chat off would have it loaded,
+                # so it is not asked: such a question gets the pointer.
+                self.linktest_model = LocalLinkModel(enabled=False, model_lock=self.model.busy)
                 # Chat is offered while the operator has the model switched on. Each person
-                # still turns it on for themselves with CHAT ON.
+                # still turns it on for themselves with CHAT ON. Only the running service has
+                # the model loaded and unloaded.
                 from . import features
-                self.chat = Chat(db, ChatModel(config.model_id, model_lock=self.model.busy),
+                self.chat = Chat(db, ChatModel(config.model_id, model_lock=self.model.busy,
+                                               live=lambda: self.serving),
                                  available=lambda: bool(self.config.ai and self.config.linktest_live), stamp=clock)
                 self.commands.chatting = self.chat.on
                 self.live_linktest = LiveLinkTest(self.linktest, config, linktest_settings,
@@ -427,6 +432,12 @@ class Platform:
         if self.demand_guard is not None:
             self.demand_guard.sample(values, tx_pct=tx, rx_rate=traffic, burst=burst,
                                      busy_pct=self.config.busy_tx_pct)
+        if self.chat is not None and not self.chat.ready():
+            # The model is in memory only while someone chats, and a finding is no reason to
+            # have it loaded. It ranks the checks only at a moment when a chat question would
+            # be put to it: loaded, and the board with room for an answer (mesh_edge/chat.py).
+            # With no headroom the guard refuses, and code names the checks.
+            headroom = Headroom()
         allowed = self.model.guard.allows(headroom)
         if self.analysis:
             if not self.analysis.done():
@@ -472,6 +483,9 @@ class Platform:
         # Expiry and deletion remain available even if feature processing is stopped.
         self.commands.prune()
         self.governor.prune()
+        if self.chat is not None:
+            # Fifteen minutes after the last chat request the model leaves memory (mesh_edge/chat.py).
+            self.chat.idle()
         if self.pilot and self.pilot.visitors is not None:
             # Expiry of what is kept about visitors: 24 hours, and 30 days for the welcome.
             self.pilot._visitors(self.pilot.visitors.prune)

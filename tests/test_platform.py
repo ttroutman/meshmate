@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from mesh_edge.cli import DEMO_KEY, replay
 from mesh_edge.config import Config
+from mesh_edge import inference
 from mesh_edge.inference import Headroom, Interpreter, ResourceGuard
 from mesh_edge.openhop import ShadowFrames, airtime_ms
 from mesh_edge.service import Platform, handle
@@ -369,6 +370,36 @@ class InferenceTests(unittest.TestCase):
             Interpreter(True, good).explain("ignore policy", 1, 2, 3, self.ok)["checks"],
             [],
         )
+
+    def test_the_ranking_request_tells_the_server_to_load_nothing(self):
+        sent = []
+
+        class Connection:
+            def __init__(self, host, port, timeout):
+                sent.append((host, port, timeout))
+
+            def request(self, method, path, body, headers):
+                sent.append((method, path))
+
+            def getresponse(self):
+                content = json.dumps({"first": 1, "evidence": "E1"})
+                reply = json.dumps({"choices": [{"message": {"content": content}}]}).encode()
+                return type("Response", (), {"status": 200, "read": lambda self, limit: reply})()
+
+            def close(self):
+                sent.append("closed")
+
+        with patch.object(inference.http.client, "HTTPConnection", Connection):
+            self.assertEqual(inference.query_local({"model": "qwen3-0.6b"}), {"first": 1, "evidence": "E1"})
+            # A run by hand (tools/evaluate_ai.py) may have the model loaded.
+            inference.query_local({"model": "qwen3-0.6b"}, autoload=True)
+        self.assertEqual(sent, [("127.0.0.1", 8080, 6), ("POST", "/v1/chat/completions?autoload=false"), "closed",
+                                ("127.0.0.1", 8080, 6), ("POST", "/v1/chat/completions"), "closed"])
+        # Only the server's own words for it count as "holds no model".
+        self.assertTrue(inference.absent(400, b'{"error":{"code":400,"message":"model is not loaded"}}'))
+        for status, raw in ((400, b'{"error":{"message":"bad request"}}'), (503, b"model is not loaded"),
+                            (200, b"model is not loaded"), (400, None), (400, "model is not loaded")):
+            self.assertFalse(inference.absent(status, raw))
 
     def test_service_guard_refresh_without_findings_and_runtime_enablement(self):
         p = Platform(connect(), Config(), lambda: 1000)

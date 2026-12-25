@@ -116,11 +116,11 @@ You don’t have to memorize the commands. Try one of these in a DM.
 
 With chat off, visitor questions use measured data and prepared explanations. For inbox contents, use `?` and `M` explicitly.
 
-On the approved handset, even with chat off, a local model can help identify the topic of an unfamiliar question. MeshMate still writes the reply from its own rules. A separate TF-IDF classifier compares topic choices in memory for diagnostics. Its results never change the reply.
+With chat off, no question reaches the local model, on the approved handset or any other radio. The model is in memory only while someone chats, and naming the topic of an unfamiliar question is no reason to load it. Such a question gets a pointer to what the station offers, at most once in ten minutes per radio. A further unfamiliar question in that time gets no reply. A separate TF-IDF classifier still makes its own topic choice in memory for diagnostics. Its results never change the reply.
 
 ## Chat with the on-board model
 
-Guests can play a short game with the model running on the Radxa. **No operator approval or WYWO signup is needed.** DM `CHAT ON` to G3-Console and wait for confirmation. Then send the first line below. Once the model offers two choices, send the second line.
+Guests can play a short game with the model running on the Radxa. **No operator approval or WYWO signup is needed.** DM `CHAT ON` to G3-Console and wait for confirmation. The model is loaded when someone asks for it, so the confirmation may ask you to give it about 15 seconds. Then send the first line below. Once the model offers two choices, send the second line.
 
 ```text
 Let's play a text adventure. I'm in an abandoned moon base. Give me 2 choices.
@@ -131,9 +131,13 @@ Model replies start with `AI:`. Each reply fits a single radio message and count
 
 Each radio has a separate conversation, even if two radios have the same name. The worker uses up to eight exchanges, fewer when messages are long. A guest session ends after ten idle minutes, when the worker disconnects or restarts, or when the operator pauses visitor service. Send `CHAT ON` again to start fresh. The approved handset keeps its chat preference across restarts.
 
-The station operator can read your questions. G3’s dashboard can archive incoming chat DMs for 30 days, and the model server can cache prompts separately. [See what turning chat off does](PRIVACY.md#link-measurements-and-chat).
+The model stays in memory only while it's used. `CHAT ON` has it loaded, and 15 minutes after its last answer to anyone the station unloads it. A plain message never loads it. One that finds the model unloaded gets a line asking you to send `CHAT ON` again, and one that arrives while the model is still starting asks you to resend in about 15 seconds. If the AI is asleep and the board is short of memory, warm or busy, `CHAT ON` says so and changes nothing. While the AI is awake, `CHAT ON` keeps it for another 15 minutes. If the station finds only after such a `CHAT ON` that it has lost the model and has no room to load it again, your next plain message gets the line that asks for `CHAT ON`. `CHAT` tells you when the AI is asleep.
 
-The reference integration calls a local model server on `127.0.0.1:8080` with model identifier `qwen3-0.6b`. Weights and a server are optional and installed separately. The model has no web search, forwarding permission or access to held messages. It can make mistakes. Use `PING` and `PATH` for measured answers even during chat.
+This applies to the approved handset too: its preference is kept, but only `CHAT ON` loads the model. Waking the AI therefore takes two replies before the first answer, the line that asks for `CHAT ON` and its confirmation, and both count toward that radio's reply limits. While that handset's chat is on and the model is unloaded, a question that doesn't name what it asks about gets the same line, where with chat off the station would answer it from its own table. Send `CHAT OFF` to have those answers back.
+
+The station operator can read your questions. G3’s dashboard can archive incoming chat DMs for 30 days, and the model server keeps the prompts it has read in memory until the model is unloaded. [See what turning chat off does](PRIVACY.md#link-measurements-and-chat).
+
+The reference integration calls a local model server on `127.0.0.1:8080` with model identifier `qwen3-0.6b`. Weights and a server are optional and installed separately. [Local AI on demand](DEPLOYMENT.md#local-ai-on-demand) describes the server that loads the model for `CHAT ON`. The model has no web search, forwarding permission or access to held messages. It can make mistakes. Use `PING` and `PATH` for measured answers even during chat.
 
 ## Offline checks
 

@@ -28,7 +28,8 @@ from mesh_edge.storage import connect
 
 PEER, STATION = "ab" * 32, "cd" * 32
 FIXED = ("ON", "OFF", "STATUS_ON", "ABOUT", "UNAVAILABLE", "WORKING", "NO_ANSWER", "SELF", "NO_READINGS", "NO_LIVE",
-         "POINTER", "GUEST_ON", "GUEST_FULL")
+         "POINTER", "GUEST_ON", "GUEST_FULL", "ON_STARTING", "GUEST_ON_STARTING", "STATUS_ASLEEP", "STARTING",
+         "ASLEEP", "NO_START")
 
 
 class ScriptedModel:
@@ -50,6 +51,58 @@ class ScriptedModel:
 
     def close(self):
         pass
+
+
+class Sleeper(ScriptedModel):
+    """A model that is loaded on demand: it says where it stands, and keeps each CHAT ON that reached it."""
+
+    def __init__(self, where="asleep"):
+        super().__init__()
+        self.where, self.woken, self.rooms = where, [], []
+
+    def state(self):
+        return self.where
+
+    def wake(self, system, room=None):
+        """As ChatModel.wake: False when loaded, True when being loaded, or ROOM's reason against a load."""
+        self.rooms.append(room)
+        if self.where in ("asleep", "failed"):
+            why = room() if room is not None else None
+            if why:
+                return why
+            self.where = "waking"
+        self.woken.append(system)
+        return self.where != "awake"
+
+
+class Server:
+    """Stands in for the station's model server, and for the threads that wait for it.
+
+    LOADS is its answer to the request that may load the model. HOLDS is its answer to the
+    one that may not ("keep"): True while it has the model, False once it says "not loaded".
+    """
+
+    def __init__(self):
+        self.asked, self.jobs, self.loads, self.holds = [], [], True, True
+
+    def wake(self, model_id, system, timeout, load=True):
+        self.asked.append(("load" if load else "keep", model_id, system, timeout))
+        answer = self.loads if load else self.holds
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def rest(self, model_id):
+        self.asked.append(("unload", model_id))
+        return True
+
+    def spawn(self, run, name):
+        self.jobs.append(run)
+
+    def run(self):
+        """Let every request that was started reach the server, in the order they were started."""
+        while self.jobs:
+            self.jobs.pop(0)()
 
 
 def config(**changes):
@@ -75,6 +128,7 @@ class Wording(unittest.TestCase):
     def test_every_fixed_line_fits_one_reply_and_only_the_pointer_is_a_pointer(self):
         lines = {name: getattr(chat, name) for name in FIXED}
         lines |= {why: chat.RESTING.format(why=why) for why in ("low on memory", "warm", "busy")}
+        lines |= {"no room, " + why: chat.NO_ROOM.format(why=why) for why in ("low on memory", "warm", "busy")}
         lines["clock"] = chat.station_clock(1800000000)
         for name, line in lines.items():
             with self.subTest(line=name):
@@ -82,13 +136,21 @@ class Wording(unittest.TestCase):
                 self.assertTrue(line.isascii() and line.isprintable())
                 self.assertEqual(prompt.is_pointer(line), name == "POINTER")
         # What the model wrote is marked. What code wrote about the switch itself is not.
-        for name in ("WORKING", "NO_ANSWER", "SELF", "NO_READINGS", "NO_LIVE", "warm", "clock"):
+        for name in ("WORKING", "NO_ANSWER", "SELF", "NO_READINGS", "NO_LIVE", "warm", "clock", "STARTING", "ASLEEP",
+                     "NO_START"):
             self.assertTrue(lines[name].startswith(chat.LABEL))
-        for name in ("ON", "OFF", "STATUS_ON", "ABOUT", "UNAVAILABLE"):
+        for name in ("ON", "OFF", "STATUS_ON", "ABOUT", "UNAVAILABLE", "ON_STARTING", "GUEST_ON_STARTING",
+                     "STATUS_ASLEEP", "no room, warm"):
             self.assertFalse(lines[name].startswith(chat.LABEL))
-        for name in ("ON", "STATUS_ON", "ABOUT"):
+        for name in ("ON", "STATUS_ON", "ABOUT", "ON_STARTING", "STATUS_ASLEEP"):
             self.assertIn("It can be wrong", lines[name])
             self.assertIn("CHAT OFF", lines[name])
+        for name in ("GUEST_ON", "GUEST_ON_STARTING"):
+            self.assertIn("AI can be wrong", lines[name])
+            self.assertIn("CHAT OFF", lines[name])
+        # A person who finds the model out of memory is told the one word that brings it back.
+        for name in ("ASLEEP", "NO_START", "STATUS_ASLEEP", "no room, low on memory"):
+            self.assertIn("CHAT ON", lines[name])
 
     def test_answer_is_made_one_plain_line_that_fits(self):
         room = chat.REPLY_BYTES - len(chat.LABEL)
@@ -116,9 +178,19 @@ class Wording(unittest.TestCase):
             self.assertTrue(shaped.isascii() and (shaped == "" or shaped.isprintable()))
 
     def test_room_needs_every_reading_and_refuses_on_a_missing_one(self):
-        good = {"mem_available_mib": 430.0, "cpu_temp_c": 50.0, "cpu_load": 0.4}
+        good = {"mem_available_mib": 620.0, "cpu_temp_c": 50.0, "cpu_load": 0.4}
         with patch("mesh_edge.chat.os.cpu_count", return_value=8):
             self.assertIsNone(chat.room(good))
+            # To load the model the board needs what the model takes on top of that.
+            enough = chat.MIN_FREE_MIB + chat.LOAD_MIB
+            self.assertEqual(chat.load_room(good), "low on memory")
+            self.assertIsNone(chat.load_room(good | {"mem_available_mib": enough}))
+            self.assertIsNone(chat.room(good | {"mem_available_mib": enough}, loading=True))
+            for change, why in (({"mem_available_mib": enough - 0.1}, "low on memory"), ({"mem_available_mib": None}, "low on memory"),
+                                ({"mem_available_mib": enough, "cpu_temp_c": chat.MAX_TEMP_C}, "warm"),
+                                ({"mem_available_mib": enough, "cpu_load": 4.0}, "busy")):
+                with self.subTest(loading=change):
+                    self.assertEqual(chat.load_room(good | change), why)
             self.assertIsNone(chat.room(good | {"mem_available_mib": chat.MIN_FREE_MIB, "cpu_temp_c": 59.9, "cpu_load": 3.99}))
             for change, why in (({"mem_available_mib": chat.MIN_FREE_MIB - 0.1}, "low on memory"),
                                 ({"cpu_temp_c": chat.MAX_TEMP_C}, "warm"), ({"cpu_load": 4.0}, "busy"),
@@ -133,6 +205,8 @@ class Wording(unittest.TestCase):
                 patch("mesh_edge.chat.os.cpu_count", return_value=8):
             self.assertIsNone(chat.room())
             read.assert_called_once_with()
+            self.assertEqual(chat.load_room(), "low on memory")
+            self.assertEqual(read.call_count, 2)
 
 
 class GuestConversation(unittest.TestCase):
@@ -618,8 +692,9 @@ class ModelCalls(unittest.TestCase):
 
         with patch("mesh_edge.chat.http.client.HTTPConnection", Connection):
             self.assertEqual(chat._query([{"role": "user", "content": "hi"}], "qwen3-0.6b", 11), "Hello.")
+            # The path tells the server to load nothing: a question is no reason to.
             self.assertEqual((sent["host"], sent["port"], sent["timeout"], sent["path"]),
-                             ("127.0.0.1", 8080, 11, "/v1/chat/completions"))
+                             ("127.0.0.1", 8080, 11, "/v1/chat/completions?autoload=false"))
             body = sent["body"]
             self.assertEqual(body["max_tokens"], chat.MAX_TOKENS)
             self.assertLessEqual(body["max_tokens"], 48)
@@ -631,8 +706,779 @@ class ModelCalls(unittest.TestCase):
             self.assertTrue(sent["closed"])
             Response.status = 503
             self.assertIsNone(chat._query([], "qwen3-0.6b", 11))
+            # What the station's server answers when it holds no model. Any other refusal is
+            # only a failed request.
+            answer = Response.read
+            Response.status = 400
+            Response.read = lambda self, limit: b'{"error":{"code":400,"message":"model is not loaded"}}'
+            with self.assertRaises(chat.NotLoaded):
+                chat._query([], "qwen3-0.6b", 11)
+            Response.read = lambda self, limit: b'{"error":{"code":400,"message":"the request exceeds the context"}}'
+            self.assertIsNone(chat._query([], "qwen3-0.6b", 11))
+            Response.status, Response.read = 503, lambda self, limit: b'{"error":{"message":"model is not loaded"}}'
+            self.assertIsNone(chat._query([], "qwen3-0.6b", 11))
+            Response.status, Response.read = 200, answer
+            self.assertEqual(chat._query([], "qwen3-0.6b", 11), "Hello.")
             Response.status, Response.read = 200, lambda self, limit: b"x" * limit
             self.assertIsNone(chat._query([], "qwen3-0.6b", 11))
+
+
+class OnDemand(unittest.TestCase):
+    """The running service has the model loaded for CHAT ON and unloaded after fifteen idle minutes."""
+
+    def setUp(self):
+        self.now, self.running, self.server = 5000.0, True, Server()
+
+    def model(self, **changes):
+        settings = {"live": lambda: self.running, "wake": self.server.wake, "rest": self.server.rest,
+                    "spawn": self.server.spawn, "clock": lambda: self.now,
+                    "query": lambda messages, model_id, timeout: "Hello."}
+        model = ChatModel("qwen3-0.6b", **(settings | changes))
+        self.addCleanup(model.close)
+        return model
+
+    def settle(self, model):
+        """Wait until a finished request has given the model lock back."""
+        for _ in range(500):
+            if not model.lock.locked():
+                break
+            time.sleep(0.01)
+        self.assertFalse(model.lock.locked())
+
+    def ask(self, model):
+        answer = model.submit([{"role": "user", "content": "hi"}]).result(5)
+        self.settle(model)
+        return answer
+
+    def loaded(self, **changes):
+        """A model the service has had loaded for a CHAT ON."""
+        model = self.model(**changes)
+        model.idle()
+        self.server.run()
+        model.wake(chat.SYSTEM)
+        self.server.run()
+        self.assertEqual((model.state(), [what[0] for what in self.server.asked]), ("awake", ["unload", "load"]))
+        return model, self.server
+
+    def kinds(self, since=0):
+        return [what[0] for what in self.server.asked[since:]]
+
+    def test_the_times_and_levels_are_the_ones_the_documents_and_the_server_settings_give(self):
+        self.assertEqual((chat.REST_SECONDS, chat.LATE_SECONDS, chat.WAKE_SECONDS, chat.MIN_FREE_MIB, chat.LOAD_MIB),
+                         (900, 60, 90, 576, 320))
+        guide = (Path(__file__).resolve().parent.parent / "DEPLOYMENT.md").read_text(encoding="utf-8")
+        for figure in (f"{chat.MIN_FREE_MIB} MiB", f"{chat.MIN_FREE_MIB + chat.LOAD_MIB} MiB", "15 minutes"):
+            self.assertTrue(figure in guide, figure)
+        # The server's own idle time is the longer one, so that the worker is the one that unloads.
+        # The worker's last request for a model it counts as loaded can come REST_SECONDS and
+        # LATE_SECONDS after the model last answered it, and that answer can have taken
+        # WAKE_SECONDS. The server must still hold the model then, with half a minute to spare.
+        own = [int(line.split("=")[1]) for line in guide.splitlines() if line.startswith("sleep-idle-seconds")]
+        least = chat.REST_SECONDS + chat.LATE_SECONDS + chat.WAKE_SECONDS + 30
+        self.assertTrue(own and all(seconds >= least for seconds in own), (own, least))
+        self.assertTrue("at 18 minutes or more" in guide)
+        self.assertEqual(least, 18 * 60)
+
+    def test_a_worker_that_is_not_the_running_service_asks_the_server_for_nothing(self):
+        self.running = False
+        for model in (self.model(), self.model(live=None)):
+            self.assertEqual(model.state(), "awake")
+            self.assertIs(model.wake(chat.SYSTEM, lambda: "low on memory"), False)
+            model.idle()
+            self.assertEqual(self.ask(model), "Hello.")
+            self.now += chat.REST_SECONDS * 2
+            model.idle()
+            self.assertEqual(model.state(), "awake")
+            self.assertEqual(model.loading(), {"model": None, "loads": 0, "load_failed": 0, "unloads": 0, "lost": 0,
+                                               "load_seconds": None})
+
+            def gone(messages, model_id, timeout):
+                raise chat.NotLoaded
+
+            model.query = gone      # nor does a refusal change what it counts
+            self.assertIsNone(self.ask(model))
+            self.assertEqual((model.state(), model.loading()["lost"]), ("awake", 0))
+        self.assertEqual((self.server.jobs, self.server.asked), ([], []))
+
+    def test_chat_on_loads_it_and_fifteen_minutes_after_the_last_request_it_is_unloaded(self):
+        model, server = self.model(), self.server
+        self.assertEqual(model.state(), "asleep")
+        # The service has just started. What an earlier worker left loaded is unloaded, once.
+        model.idle()
+        model.idle()
+        server.run()
+        self.assertEqual(server.asked, [("unload", "qwen3-0.6b")])
+        self.assertIs(model.wake(chat.SYSTEM), True)
+        self.assertEqual(model.state(), "waking")
+        self.assertIs(model.wake(chat.SYSTEM), True)    # a second CHAT ON and a tick start nothing more
+        model.idle()
+        self.assertEqual(len(server.jobs), 1)
+        self.now += 6
+        server.run()
+        self.assertEqual(server.asked[1:], [("load", "qwen3-0.6b", chat.SYSTEM, chat.WAKE_SECONDS)])
+        self.assertEqual(model.loading(), {"model": "awake", "loads": 1, "load_failed": 0, "unloads": 1, "lost": 0,
+                                           "load_seconds": 6.0})
+        # The fifteen minutes run from the model's last answer, and from a CHAT ON that finds
+        # the model loaded.
+        self.now += chat.REST_SECONDS - 1
+        go = threading.Event()
+
+        def slow(messages, model_id, timeout):
+            go.wait(5)
+            self.now += 5
+            return "Hello."
+
+        model.query = slow
+        answer = model.submit([{"role": "user", "content": "hi"}])
+        self.now += 2
+        model.idle()                    # the time is up while the model is answering: nothing is unloaded
+        self.assertEqual(server.jobs, [])
+        go.set()
+        self.assertEqual(answer.result(5), "Hello.")
+        self.settle(model)
+        self.assertEqual(model.state(), "awake")
+        self.now += chat.REST_SECONDS - 1
+        self.assertEqual(model.state(), "awake")        # counted from the end of that answer
+        self.assertIs(model.wake(chat.SYSTEM), False)
+        server.run()
+        self.now += chat.REST_SECONDS - 1
+        model.idle()
+        self.assertEqual((model.state(), server.jobs, self.kinds()), ("awake", [], ["unload", "load", "keep"]))
+        self.now += 1
+        self.assertEqual(model.state(), "asleep")
+        model.idle()
+        model.idle()
+        server.run()
+        self.assertEqual(server.asked[3:], [("unload", "qwen3-0.6b")])
+        self.assertEqual(model.loading()["unloads"], 2)
+        # It is loaded again the same way.
+        model.wake(chat.SYSTEM)
+        server.run()
+        self.assertEqual((model.state(), server.asked[-1][0], model.loading()["loads"]), ("awake", "load", 2))
+
+    def test_a_question_the_model_did_not_answer_does_not_start_the_fifteen_minutes_again(self):
+        # The server counts its own idle time from the last request its model worked on. If a
+        # question that never got that far started this worker's time again, the worker would
+        # count on a model the server has meanwhile put to sleep, and its next request would
+        # have the model loaded with nobody asking for the memory.
+        model, server = self.loaded()
+        self.now += chat.REST_SECONDS - 1
+        for failure in (TimeoutError("still reading"), ValueError("bad answer"), None):
+            def unanswered(messages, model_id, timeout, failure=failure):
+                if failure is None:
+                    return None         # an answer, but not the model's: "Loading model", say
+                raise failure
+
+            with self.subTest(failure=failure):
+                model.query = unanswered
+                self.assertIsNone(self.ask(model))
+                self.assertEqual(model.state(), "awake")
+        self.now += 1
+        self.assertEqual(model.state(), "asleep")
+        model.idle()
+        server.run()
+        self.assertEqual((self.kinds(2), model.calls), (["unload"], 3))
+
+    def test_nothing_is_unloaded_under_a_request(self):
+        lock = threading.Lock()
+        model, server = self.model(model_lock=lock), self.server
+        model.idle()
+        server.run()
+        model.wake(chat.SYSTEM)
+        server.run()
+        self.now += chat.REST_SECONDS
+        with lock:          # an answer, or another model job, is running
+            model.idle()
+            self.assertEqual(server.jobs, [])
+        model.idle()
+        server.run()
+        self.assertEqual([what[0] for what in server.asked], ["unload", "load", "unload"])
+
+    def test_chat_on_that_comes_before_an_unload_reached_the_server_keeps_the_model(self):
+        model, server = self.model(), self.server
+        model.idle()                    # the unload at the start is on its way...
+        model.wake(chat.SYSTEM)         # ...when CHAT ON comes
+        server.run()
+        self.assertEqual([what[0] for what in server.asked], ["load"])
+        self.assertEqual(model.state(), "awake")
+        # The same when the thread of the load is the first of the two to run.
+        late = self.model()
+        late.idle()
+        late.wake(chat.SYSTEM)
+        server.jobs.reverse()
+        server.run()
+        self.assertEqual(([what[0] for what in server.asked], late.state()), (["load", "load"], "awake"))
+        del server.asked[1:]
+        # The same when the fifteen minutes are over at the moment CHAT ON arrives.
+        self.now += chat.REST_SECONDS
+        model.idle()
+        model.wake(chat.SYSTEM)
+        server.run()
+        self.assertEqual([what[0] for what in server.asked], ["load", "load"])
+        self.assertEqual(model.state(), "awake")
+        # And when CHAT ON comes before the first tick of a service that has just started: the
+        # tick starts nothing while the model is being loaded, and nothing once it is.
+        early = self.model()
+        early.wake(chat.SYSTEM)
+        early.idle()
+        self.assertEqual(len(server.jobs), 1)
+        server.run()
+        early.idle()
+        self.assertEqual((early.state(), server.jobs, early.loading()["unloads"]), ("awake", [], 0))
+        self.assertEqual([what[0] for what in server.asked], ["load", "load", "load"])
+
+    def test_a_load_that_fails_is_known_and_the_server_is_told_to_drop_what_it_may_still_load(self):
+        model, server = self.model(), self.server
+        model.idle()
+        server.run()
+        for failure in (False, None, OSError("refused"), TimeoutError(), ValueError("bad answer")):
+            with self.subTest(failure=failure):
+                server.loads = failure
+                model.wake(chat.SYSTEM)
+                server.run()
+                self.assertEqual(model.state(), "failed")
+                model.idle()
+                model.idle()
+                server.run()
+                self.assertEqual(server.asked[-2:], [("load", "qwen3-0.6b", chat.SYSTEM, chat.WAKE_SECONDS),
+                                                     ("unload", "qwen3-0.6b")])
+        self.assertEqual(model.loading()["load_failed"], 5)
+
+        def no_thread(run, name):
+            raise RuntimeError("can't start new thread")
+
+        model.spawn = no_thread
+        model.wake(chat.SYSTEM)
+        self.assertEqual((model.state(), model.loading()["load_failed"]), ("failed", 6))
+        model.idle()                    # nor for the unload: nothing breaks, and nothing is asked twice
+        model.spawn = server.spawn
+        model.idle()
+        self.assertEqual(server.jobs, [])
+        # A failure is news for fifteen minutes. CHAT ON tries again at any time.
+        self.now += chat.REST_SECONDS
+        self.assertEqual(model.state(), "asleep")
+        server.loads = True
+        model.wake(chat.SYSTEM)
+        server.run()
+        self.assertEqual(model.state(), "awake")
+
+    def test_a_server_that_is_down_or_cannot_unload_changes_nothing_for_the_worker(self):
+        for error in (OSError("refused"), TimeoutError(), ValueError("bad answer")):
+            def refusing(model_id, error=error):
+                raise error
+            with self.subTest(error=error):
+                model = self.model(rest=refusing)
+                model.idle()
+                self.server.run()
+                self.assertEqual((model.state(), model.loading()["unloads"]), ("asleep", 1))
+
+    def test_a_load_waits_on_a_thread_of_its_own(self):
+        release, seen = threading.Event(), []
+
+        def slow(model_id, system, timeout):
+            seen.append(threading.current_thread().name)
+            release.wait(5)
+            return True
+
+        model = self.model(wake=slow, spawn=chat._spawn)
+        self.addCleanup(release.set)
+        model.wake(chat.SYSTEM)                 # returns at once: the session never waits for a load
+        self.assertEqual(model.state(), "waking")
+        release.set()
+        for _ in range(500):
+            if model.state() == "awake":
+                break
+            time.sleep(0.01)
+        self.assertEqual((model.state(), seen), ("awake", ["chat-wake"]))
+
+    def test_a_load_never_reaches_the_server_while_it_is_answering_an_unload(self):
+        entered, release, order = threading.Event(), threading.Event(), []
+
+        def rest(model_id):
+            order.append("unload starts")
+            entered.set()
+            release.wait(5)
+            order.append("unload ends")
+            return True
+
+        def wake(model_id, system, timeout, load=True):
+            order.append("load")
+            return True
+
+        model = self.model(rest=rest, wake=wake, spawn=chat._spawn)
+        self.addCleanup(release.set)
+        model.idle()                            # the unload at the start...
+        self.assertTrue(entered.wait(5))
+        model.wake(chat.SYSTEM)                 # ...is being answered when CHAT ON comes
+        time.sleep(0.05)
+        self.assertEqual((model.state(), order), ("waking", ["unload starts"]))
+        release.set()
+        for _ in range(500):
+            if model.state() == "awake":
+                break
+            time.sleep(0.01)
+        self.assertEqual((model.state(), order), ("awake", ["unload starts", "unload ends", "load"]))
+
+    def test_chat_on_for_a_loaded_model_tells_the_server_too_and_loads_nothing(self):
+        # The server counts its own idle time from its last request. A CHAT ON that only this
+        # worker knew of would leave the server to drop the model while the worker counts on it.
+        model, server = self.loaded()
+        self.now += chat.REST_SECONDS - 1
+
+        def room():
+            raise AssertionError("no load, so no question of room")
+
+        self.assertIs(model.wake(chat.SYSTEM, room), False)
+        # This worker's fifteen minutes start again as CHAT ON arrives, before the server has
+        # answered: a tick in between unloads nothing.
+        self.now += 2
+        model.idle()
+        self.assertEqual((model.state(), len(server.jobs)), ("awake", 1))
+        self.assertIs(model.wake(chat.SYSTEM, room), False)     # a second one while that request is on its way adds none
+        self.assertEqual((model.state(), len(server.jobs)), ("awake", 1))
+        self.now += 3
+        server.run()
+        self.assertEqual(server.asked[2:], [("keep", "qwen3-0.6b", chat.SYSTEM, chat.WAKE_SECONDS)])
+        self.assertEqual(model.loading(), {"model": "awake", "loads": 1, "load_failed": 0, "unloads": 1, "lost": 0,
+                                           "load_seconds": 0.0})
+        # The fifteen minutes run from that request.
+        self.now += chat.REST_SECONDS - 1
+        self.assertEqual(model.state(), "awake")
+        self.now += 1
+        self.assertEqual(model.state(), "asleep")
+        model.idle()
+        server.run()
+        # Each further CHAT ON sends its own.
+        model.wake(chat.SYSTEM)
+        server.run()
+        model.wake(chat.SYSTEM, room)
+        server.run()
+        self.assertEqual(self.kinds(3), ["unload", "load", "keep"])
+
+    def test_chat_on_just_after_the_fifteen_minutes_finds_the_model_still_counted_as_loaded(self):
+        # The tick that unloads comes a little after the fifteen minutes. Until it has come the
+        # server holds the model, and the board's free memory, read with the model in it, can be
+        # below what a load needs. A CHAT ON in that moment is no load, so it is not refused.
+        model, server = self.loaded()
+        self.now += chat.REST_SECONDS + chat.LATE_SECONDS - 1
+        self.assertEqual(model.state(), "asleep")
+
+        def room():
+            raise AssertionError("the server still holds it: no load, so no question of room")
+
+        self.assertIs(model.wake(chat.SYSTEM, room), False)
+        self.assertEqual(model.state(), "awake")
+        model.idle()                    # the tick finds a model that is wanted again
+        server.run()
+        self.assertEqual((self.kinds(2), model.loading()["loads"], model.loading()["unloads"]), (["keep"], 1, 1))
+        # Later than that the count is over, whatever the tick did: CHAT ON is a load, which takes room.
+        self.now += chat.REST_SECONDS + chat.LATE_SECONDS
+        self.assertEqual(model.wake(chat.SYSTEM, lambda: "low on memory"), "low on memory")
+        self.assertEqual((model.state(), server.jobs, model.loading()["loads"]), ("asleep", [], 1))
+        self.assertIs(model.wake(chat.SYSTEM, lambda: None), True)
+        server.run()
+        self.assertEqual((self.kinds(3), model.state(), model.loading()["loads"]), (["load"], "awake", 2))
+
+    def test_the_board_is_asked_for_room_before_every_load_chat_on_starts(self):
+        model, server = self.model(), self.server
+        model.idle()
+        server.run()
+        asked = []
+
+        def room(why=None):
+            asked.append(model.guard.locked())
+            return why
+
+        # No room: nothing is started and nothing is counted, also after a load that failed.
+        for where in ("asleep", "failed"):
+            with self.subTest(where=where):
+                self.assertEqual(model.wake(chat.SYSTEM, lambda: room("warm")), "warm")
+                self.assertEqual((model.state(), server.jobs, model.loading()["loads"]), (where, [], where == "failed"))
+                server.loads = False
+                self.assertIs(model.wake(chat.SYSTEM, room), True)
+                server.run()
+                self.assertEqual(model.state(), "failed")
+        # The readings are never taken with the lock on the count held.
+        self.assertEqual(asked, [False] * 4)
+        # While the board was being read, the request of an earlier CHAT ON has started the load
+        # itself. This CHAT ON starts no second one.
+        server.loads, jobs = True, len(server.jobs)
+
+        def meanwhile():
+            with model.guard:
+                model.waking = True
+            return None
+
+        self.assertIs(model.wake(chat.SYSTEM, meanwhile), True)
+        self.assertEqual((len(server.jobs), model.loading()["loads"]), (jobs, 2))
+
+    def test_a_question_the_server_refuses_for_want_of_a_model_ends_the_count(self):
+        model, server = self.loaded()
+
+        def gone(messages, model_id, timeout):
+            raise chat.NotLoaded
+
+        def nobody(messages, model_id, timeout):
+            raise ConnectionRefusedError("nothing listens")
+
+        def slow(messages, model_id, timeout):
+            raise TimeoutError("still reading")
+
+        model.query = gone
+        self.assertIsNone(self.ask(model))
+        self.assertEqual((model.state(), model.loading()["lost"], model.failed), ("asleep", 1, 0))
+        model.idle()                    # the server said what it holds: there is nothing to unload
+        self.assertEqual(server.jobs, [])
+        # Nothing listens where the server should be. That is worth saying for a while.
+        model.wake(chat.SYSTEM)
+        server.run()
+        model.query = nobody
+        self.assertIsNone(self.ask(model))
+        self.assertEqual((model.state(), model.loading()["lost"], model.failed), ("failed", 2, 1))
+        model.idle()
+        self.assertEqual(server.jobs, [])
+        self.now += chat.REST_SECONDS
+        self.assertEqual(model.state(), "asleep")
+        # A request that only fails says nothing about the model, which stays counted as loaded.
+        model.wake(chat.SYSTEM)
+        server.run()
+        model.query = slow
+        self.assertIsNone(self.ask(model))
+        self.assertEqual((model.state(), model.loading()["lost"], model.failed), ("awake", 2, 2))
+        self.assertEqual(self.kinds(2), ["load", "load"])
+
+    def test_chat_on_that_finds_the_model_lost_has_it_loaded_again_only_with_room(self):
+        model, server = self.loaded()
+        server.holds, asked = False, []         # the kernel ended its process, say
+
+        def room():
+            asked.append(threading.current_thread().name)
+            return None
+
+        model.wake(chat.SYSTEM, room)
+        self.assertEqual((model.state(), asked), ("awake", []))    # nothing is known until the server answers
+        self.now += 7
+        server.run()
+        self.assertEqual(self.kinds(2), ["keep", "load"])
+        self.assertEqual(model.loading(), {"model": "awake", "loads": 2, "load_failed": 0, "unloads": 1, "lost": 1,
+                                           "load_seconds": 0.0})
+        self.assertEqual(len(asked), 1)
+        # Without room it is not loaded. It counts as unloaded, which the server has just said it is.
+        model.wake(chat.SYSTEM, lambda: "low on memory")
+        server.run()
+        self.assertEqual((self.kinds(4), model.state(), model.loading()["loads"], model.loading()["lost"]),
+                         (["keep"], "asleep", 2, 2))
+        model.idle()
+        self.assertEqual(server.jobs, [])
+        # No clear answer: the count ends as after a load that failed, and the next tick has the
+        # server drop whatever it holds.
+        for unclear in (None, TimeoutError(), ValueError("bad answer")):
+            with self.subTest(unclear=unclear):
+                server.holds = True
+                model.wake(chat.SYSTEM)
+                server.run()
+                self.assertEqual(model.state(), "awake")
+                server.holds = unclear
+                model.wake(chat.SYSTEM, room)
+                server.run()
+                self.assertEqual(model.state(), "failed")
+                model.idle()
+                server.run()
+                self.assertEqual(self.kinds()[-3:], ["load", "keep", "unload"])
+        # Only the two times the server said that it holds no model count as lost.
+        self.assertEqual((model.loading()["lost"], model.loading()["load_failed"], len(asked)), (2, 0, 1))
+        # Nothing listens: no server, so no model. The load is tried, and fails the same way.
+        server.holds = True
+        model.wake(chat.SYSTEM)
+        server.run()
+        server.holds = server.loads = ConnectionRefusedError("nothing listens")
+        model.wake(chat.SYSTEM, room)
+        server.run()
+        self.assertEqual((self.kinds()[-2:], model.state(), model.loading()["load_failed"]), (["keep", "load"], "failed", 1))
+
+    def test_a_question_and_a_chat_on_that_both_find_the_model_lost_load_it_once(self):
+        model, server = self.loaded()
+        server.holds = False
+
+        def gone(messages, model_id, timeout):
+            raise chat.NotLoaded
+
+        model.query = gone
+        model.wake(chat.SYSTEM, lambda: None)   # CHAT ON, its request not yet answered...
+        self.assertIsNone(self.ask(model))      # ...when a question is refused
+        self.assertEqual((model.state(), model.loading()["lost"]), ("asleep", 1))
+        server.run()
+        self.assertEqual((self.kinds(2), model.state()), (["keep", "load"], "awake"))
+        self.assertEqual((model.loading()["loads"], model.loading()["lost"]), (2, 1))
+        # A load that began in the meantime is left to decide.
+        server.holds = False
+        model.wake(chat.SYSTEM, lambda: None)
+        with model.guard:
+            model.waking = True
+        server.run()
+        self.assertEqual((self.kinds(4), model.state(), model.loading()["loads"]), (["keep"], "waking", 2))
+
+    def test_no_thread_for_the_request_of_a_chat_on_leaves_the_count_as_it_is(self):
+        model, server = self.loaded()
+        began = model.used
+        self.now += chat.REST_SECONDS - 1
+
+        def no_thread(run, name):
+            raise RuntimeError("can't start new thread")
+
+        model.spawn = no_thread
+        self.assertIs(model.wake(chat.SYSTEM), False)
+        # Nothing was sent, so the fifteen minutes run on from where they were.
+        self.assertEqual((model.state(), model.renewing, model.used), ("awake", False, began))
+        self.now += 1
+        self.assertEqual(model.state(), "asleep")
+        model.spawn = server.spawn
+        model.wake(chat.SYSTEM)
+        self.assertEqual(len(server.jobs), 1)
+
+    def test_the_reload_after_a_lost_model_shows_as_starting(self):
+        # A plain message in those seconds is asked to wait. Counted as loaded, it would be sent
+        # to a server that is loading, and the person would read that no answer came in time.
+        model, server = self.loaded()
+        seen, plain = [], server.wake
+
+        def wake(model_id, system, timeout, load=True):
+            seen.append(("load" if load else "keep", model.state()))
+            return plain(model_id, system, timeout, load)
+
+        model.wake_request = wake
+        server.holds = False
+        model.wake(chat.SYSTEM, lambda: None)
+        server.run()
+        self.assertEqual((seen, model.state()), ([("keep", "awake"), ("load", "waking")], "awake"))
+
+    def test_a_check_of_the_board_that_breaks_leaves_no_chat_on_request_counted_as_under_way(self):
+        # Were it left counted, every later CHAT ON would start this worker's time again and
+        # send the server nothing.
+        model, server = self.loaded()
+        server.holds = False
+
+        def broken():
+            raise RuntimeError("no readings")
+
+        model.wake(chat.SYSTEM, broken)
+        with self.assertRaises(RuntimeError):
+            server.run()
+        self.assertEqual((model.renewing, model.state(), self.kinds(2), model.loading()["lost"]),
+                         (False, "asleep", ["keep"], 1))
+        model.wake(chat.SYSTEM, lambda: None)
+        server.run()
+        self.assertEqual((self.kinds(3), model.state()), (["load"], "awake"))
+
+    def test_requests_to_load_and_to_unload_are_local_and_bounded(self):
+        sent = {}
+
+        class Response:
+            status = 200
+
+            def read(self, limit):
+                return b"{}"
+
+        class Connection:
+            def __init__(self, host, port, timeout):
+                sent.update(host=host, port=port, timeout=timeout)
+
+            def request(self, method, path, body, headers):
+                sent.update(method=method, path=path, body=json.loads(body))
+
+            def getresponse(self):
+                return Response()
+
+            def close(self):
+                sent["closed"] = True
+
+        with patch("mesh_edge.chat.http.client.HTTPConnection", Connection):
+            self.assertIs(chat._wake("qwen3-0.6b", chat.SYSTEM, 90), True)
+            self.assertEqual((sent["host"], sent["port"], sent["timeout"], sent["method"], sent["path"], sent["closed"]),
+                             ("127.0.0.1", 8080, 90, "POST", "/v1/chat/completions", True))
+            body = sent["body"]
+            # It opens with the instruction every chat request opens with, so the server has read
+            # that before the first question. One token: nothing is written for anyone.
+            self.assertEqual(body["messages"][0], {"role": "system", "content": chat.SYSTEM})
+            self.assertEqual((body["model"], body["max_tokens"], body["cache_prompt"]), ("qwen3-0.6b", 1, True))
+            self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": False})
+            sent.clear()
+            self.assertIs(chat._rest("qwen3-0.6b"), True)
+            self.assertEqual((sent["host"], sent["port"], sent["timeout"], sent["method"], sent["path"], sent["body"],
+                              sent["closed"]),
+                             ("127.0.0.1", 8080, 3, "POST", "/models/unload", {"model": "qwen3-0.6b"}, True))
+            for status in (400, 404, 503):
+                Response.status = status
+                self.assertIsNone(chat._wake("qwen3-0.6b", chat.SYSTEM, 90))
+                self.assertIs(chat._rest("qwen3-0.6b"), False)
+            # The request for a CHAT ON that finds the model counted as loaded: the same one,
+            # told to load nothing. Only "not loaded" says that the server has lost the model.
+            Response.status = 200
+            sent.clear()
+            self.assertIs(chat._wake("qwen3-0.6b", chat.SYSTEM, 90, False), True)
+            self.assertEqual((sent["timeout"], sent["method"], sent["path"], sent["closed"]),
+                             (90, "POST", "/v1/chat/completions?autoload=false", True))
+            self.assertEqual(sent["body"], body)
+            Response.status = 400
+            Response.read = lambda self, limit: b'{"error":{"code":400,"message":"model is not loaded"}}'
+            self.assertIs(chat._wake("qwen3-0.6b", chat.SYSTEM, 90, False), False)
+            self.assertIsNone(chat._wake("qwen3-0.6b", chat.SYSTEM, 90))     # a load cannot be told that
+            Response.read = lambda self, limit: b'{"error":{"code":400,"message":"bad request"}}'
+            self.assertIsNone(chat._wake("qwen3-0.6b", chat.SYSTEM, 90, False))
+            Response.status = 503
+            self.assertIsNone(chat._wake("qwen3-0.6b", chat.SYSTEM, 90, False))
+
+
+class AsleepUntilChatOn(unittest.TestCase):
+    """What people are told while the model is out of memory, while it is being loaded, and after."""
+
+    def setUp(self):
+        self.db = connect()
+        self.addCleanup(self.db.close)
+        self.why = self.load_why = None
+        self.offered = True
+        self.model = Sleeper()
+        self.chat = Chat(self.db, self.model, available=lambda: self.offered, clock=lambda: 100.0,
+                         stamp=lambda: 1800000000, room=lambda: self.why, load_room=lambda: self.load_why)
+        self.guest = chat.GuestChat(self.chat)
+        self.visitor = "ef" * 32
+
+    def test_chat_on_has_the_model_loaded_and_says_how_long_that_takes(self):
+        self.assertEqual(self.chat.control(PEER, "chat"), chat.ABOUT)
+        self.assertEqual(self.guest.control(self.visitor, "help chat"), chat.ABOUT)
+        self.assertEqual(self.model.woken, [])          # asking about chat loads nothing
+        self.assertEqual(self.chat.control(PEER, "CHAT ON"), chat.ON_STARTING)
+        self.assertEqual(self.model.woken, [chat.SYSTEM])
+        self.assertTrue(self.chat.on(PEER))
+        # The model gets the check for a load along, for the case that it finds the server without one.
+        self.assertEqual(self.model.rooms, [self.chat.load_room])
+        # Still loading: CHAT ON from someone else is told the same, and a question is asked to wait.
+        self.assertEqual(self.guest.control(self.visitor, "chat on"), chat.GUEST_ON_STARTING)
+        self.assertEqual(self.chat.control(PEER, "chat"), chat.STATUS_ON)
+        self.assertEqual(self.chat.answer(PEER, "tell me a joke"), chat.STARTING)
+        self.assertEqual(self.guest.answer(self.visitor, "tell me a joke"), chat.STARTING)
+        self.assertEqual(self.model.asked, [])
+        self.model.where = "awake"
+        # Loaded: the wording of before. CHAT ON still reaches the model, which keeps it loaded longer.
+        self.assertEqual(self.chat.control(PEER, "chat on"), chat.ON)
+        self.assertEqual(self.guest.control(self.visitor, "chat on"), chat.GUEST_ON)
+        self.assertEqual(len(self.model.woken), 4)
+        self.model.answers.append("Why did the radio blush? It saw the antenna.")
+        future, finish = self.chat.answer(PEER, "tell me a joke")
+        self.assertEqual(finish(future.result()), "AI: Why did the radio blush? It saw the antenna.")
+
+    def test_a_plain_message_never_has_it_loaded(self):
+        self.model.where = "awake"
+        self.chat.control(PEER, "chat on")
+        self.guest.control(self.visitor, "chat on")
+        self.model.woken.clear()
+        self.why = "warm"       # no host reading decides this: the model is not there to be asked
+        for where, line in (("asleep", chat.ASLEEP), ("failed", chat.NO_START), ("waking", chat.STARTING)):
+            self.model.where = where
+            with self.subTest(where=where):
+                self.assertEqual(self.chat.answer(PEER, "tell me a joke"), line)
+                self.assertEqual(self.guest.answer(self.visitor, "tell me a joke"), line)
+        for where in ("asleep", "failed"):
+            self.model.where = where
+            self.assertEqual(self.chat.control(PEER, "chat"), chat.STATUS_ASLEEP)
+            self.assertEqual(self.guest.control(self.visitor, "chat status"), chat.STATUS_ASLEEP)
+        self.assertEqual((self.model.asked, self.model.woken), ([], []))
+        self.assertEqual((self.chat.refused, self.guest.refused), (0, 0))
+        # None of it joined a conversation.
+        self.assertNotIn(PEER, self.chat.turns)
+        self.assertEqual(self.guest.turns[self.visitor][1], ())
+        # What code answers needs no model, so it is answered as before.
+        self.assertEqual(self.chat.answer(PEER, "are you a robot"), chat.SELF)
+        self.assertEqual(self.chat.answer(PEER, "what time is it"), chat.station_clock(1800000000))
+        self.assertEqual(self.guest.answer(self.visitor, "what is the weather"), chat.NO_LIVE)
+        self.assertEqual((self.model.asked, self.model.woken), ([], []))
+
+    def test_a_question_that_finds_the_model_gone_is_told_to_send_chat_on(self):
+        self.model.where = "awake"
+        self.chat.control(PEER, "chat on")
+        # A conversation long enough that the cut after an answer that did not come would shorten it.
+        for number in range(6):
+            self.model.answers.append(f"Answer number {number}, a sentence of ordinary length.")
+            future, finish = self.chat.answer(PEER, f"question number {number} about something")
+            self.assertTrue(finish(future.result()).startswith("AI: "))
+        kept = self.chat.turns[PEER]
+        self.assertEqual(len(kept[1]), 6)
+        self.assertLess(len(chat._fit(kept[1], chat.TURNS // 2, chat.HISTORY_TOKENS // 2)), 6)
+        for where, line in (("asleep", chat.ASLEEP), ("failed", chat.NO_START), ("waking", chat.STARTING)):
+            with self.subTest(where=where):
+                self.model.where = "awake"
+                future, finish = self.chat.answer(PEER, "third")
+                self.model.where = where        # the server answered that it holds no model
+                self.assertEqual(finish(future.result()), line)
+                # It read nothing, so the conversation is not cut and the line is no part of it.
+                self.assertEqual(self.chat.turns[PEER], kept)
+        self.assertEqual(self.chat.answered, 6)
+        # A model that is there and gave no answer in time: as before, and less is kept.
+        self.model.where = "awake"
+        future, finish = self.chat.answer(PEER, "third")
+        self.assertEqual(finish(future.result()), chat.NO_ANSWER)
+        self.assertLess(len(self.chat.turns[PEER][1]), 6)
+
+    def test_ready_means_loaded_and_room_for_an_answer(self):
+        self.assertFalse(self.chat.ready())
+        self.model.where = "awake"
+        self.assertTrue(self.chat.ready())
+        self.why = "warm"
+        self.assertFalse(self.chat.ready())
+        self.why, self.model.where = None, "waking"
+        self.assertFalse(self.chat.ready())
+
+    def test_chat_on_without_room_to_load_the_model_leaves_everything_as_it_was(self):
+        self.load_why = "low on memory"
+        line = chat.NO_ROOM.format(why="low on memory")
+        self.assertEqual(self.chat.control(PEER, "chat on"), line)
+        self.assertEqual(self.guest.control(self.visitor, "chat on"), line)
+        self.assertEqual((self.model.woken, self.chat.on(PEER), self.guest.on(self.visitor)), ([], False, False))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM chat_optin").fetchone()[0], 0)
+        self.assertEqual((self.chat.refused, self.guest.refused), (1, 1))
+        # The same after a load that did not work.
+        self.model.where = "failed"
+        self.assertEqual(self.chat.control(PEER, "chat on"), line)
+        self.assertEqual(self.model.woken, [])
+        # Chat that was on stays on, and can still be turned off.
+        self.model.where, self.load_why = "awake", None
+        self.chat.control(PEER, "chat on")
+        self.model.where, self.load_why = "asleep", "warm"
+        self.assertEqual(self.chat.control(PEER, "chat on"), chat.NO_ROOM.format(why="warm"))
+        self.assertTrue(self.chat.on(PEER))
+        self.assertEqual(self.chat.control(PEER, "chat off"), chat.OFF)
+        # A loaded model needs no room to be loaded, and neither does one that is being loaded.
+        self.model.where = "awake"
+        self.assertEqual(self.chat.control(PEER, "chat on"), chat.ON)
+        self.model.where = "waking"
+        self.assertEqual(self.guest.control(self.visitor, "chat on"), chat.GUEST_ON_STARTING)
+
+    def test_a_full_house_and_a_station_with_chat_off_load_nothing(self):
+        self.model.where = "awake"
+        for n in range(chat.MAX_GUESTS):
+            self.assertEqual(self.guest.control(f"{n:064x}", "chat on"), chat.GUEST_ON)
+        self.model.where = "asleep"
+        self.model.woken.clear()
+        self.assertEqual(self.guest.control(self.visitor, "chat on"), chat.GUEST_FULL)
+        self.offered = False
+        self.assertEqual(self.chat.control(PEER, "chat on"), chat.UNAVAILABLE)
+        self.assertEqual(self.guest.control(self.visitor, "chat on"), chat.UNAVAILABLE)
+        self.assertEqual(self.chat.control(PEER, "chat off"), chat.OFF)
+        self.assertEqual(self.model.woken, [])
+
+    def test_a_model_object_that_cannot_say_counts_as_loaded(self):
+        # The stand-ins of the other tests, and any model object of before, keep working unchanged.
+        for model in (ScriptedModel(),
+                      SimpleNamespace(state=lambda: "elsewhere", wake="no", calls=0, failed=0, last_seconds=None),
+                      SimpleNamespace(state=lambda: None, wake=lambda system, room=None: object(), calls=0, failed=0,
+                                      last_seconds=None)):
+            talk = Chat(self.db, model, room=lambda: None, load_room=lambda: "low on memory")
+            self.assertEqual((talk.model_state(), talk.model_loaded()), ("awake", True))
+            self.assertEqual(talk.control(PEER, "chat on"), chat.ON)
+            talk.idle()
+            self.assertNotIn("model", talk.status())
+        self.model.where = "asleep"
+        self.assertEqual((self.chat.model_state(), self.chat.model_loaded()), ("asleep", False))
 
 
 class PlainQuestions(unittest.TestCase):
@@ -712,6 +1558,23 @@ class PlainQuestions(unittest.TestCase):
         self.assertTrue(self.live.answer(request("LLM PING")).startswith("Pong via 2 repeaters"))
         self.ask("chat off")
         self.assertEqual(self.ask("what is for dinner"), chat.POINTER)
+
+    def test_while_the_model_is_out_of_memory_measured_answers_still_come_and_the_rest_is_told_so(self):
+        self.chat.model = sleeper = Sleeper()
+        self.chat.load_room = lambda: None
+        self.assertEqual(self.ask("chat on"), chat.ON_STARTING)
+        self.assertEqual(self.ask("what is for dinner"), chat.STARTING)
+        sleeper.where = "asleep"
+        self.assertEqual(self.ask("what is for dinner"), chat.ASLEEP)
+        self.assertTrue(self.ask("can you hear me?").startswith("Signal: via 2 repeaters"))
+        self.assertEqual(self.ask("what is snr"), prompt.GLOSSARY["snr"])
+        self.assertEqual(self.ask("are you a bot"), chat.SELF)
+        self.assertEqual(self.ask("chat"), chat.STATUS_ASLEEP)
+        self.assertEqual((sleeper.asked, self.topics, len(sleeper.woken)), ([], [], 1))
+        sleeper.where = "awake"
+        sleeper.answers.append("Tacos are popular in Austin.")
+        future, finish = self.ask("what is for dinner")
+        self.assertEqual(finish(future.result()), "AI: Tacos are popular in Austin.")
 
 
     def test_while_chatting_a_word_the_table_knows_is_no_request_for_a_reading(self):
@@ -1103,6 +1966,205 @@ class Service(unittest.TestCase):
             platform.config.ai = False
             self.assertFalse(platform.chat.available())
             self.assertEqual(platform.chat.control(PEER, "chat on"), chat.UNAVAILABLE)
+
+    def platform(self, own_room=False, **changes):
+        """A worker as the service builds it, with a stand-in for the model server and a clock to set."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        token = Path(folder.name) / "token"
+        token.write_text("t" * 64)
+        db = connect()
+        self.addCleanup(db.close)
+        # The tick would ask the station's archive for its link-test feed. No test reads a real one.
+        feed = patch("mesh_edge.archive_export.read_linktest", side_effect=OSError("no archive in a test"))
+        feed.start()
+        self.addCleanup(feed.stop)
+        with patch.dict("os.environ", {"MESH_EDGE_PILOT_TOKEN_FILE": str(token)}):
+            platform = Platform(db, config(wywo=True, meshdiag=False, **changes), lambda: 1800000000,
+                                linktest_settings={"site": "G3"})
+        self.addCleanup(platform.chat.close)
+        self.addCleanup(platform.linktest_model.close)
+        self.addCleanup(platform.worker.shutdown)
+        server, model = Server(), platform.chat.model
+        model.wake_request, model.rest_request, model.spawn = server.wake, server.rest, server.spawn
+        self.now = 7000.0
+        model.clock = lambda: self.now
+        if not own_room:
+            platform.chat.load_room = lambda: None
+        return platform, server
+
+    def test_the_service_loop_is_what_makes_the_worker_load_and_unload(self):
+        from mesh_edge.service import serve
+
+        class Stop(BaseException):
+            pass
+
+        platform, server = self.platform()
+        tick, seen = platform.tick, []
+
+        def once():
+            tick()
+            server.run()
+            seen.append((platform.serving, platform.chat.model.state(), list(server.asked)))
+            raise Stop
+
+        platform.tick = once
+        self.assertEqual((platform.serving, platform.chat.status()["model"]), (False, None))
+        with tempfile.TemporaryDirectory() as folder:
+            private = Path(folder) / "ipc"
+            private.mkdir(mode=0o700)
+            with patch.object(platform, "pilot", None), self.assertRaises(Stop):
+                serve(platform, private / "edge.sock")
+        # Inside the loop this worker is the service: what an earlier one left loaded is unloaded.
+        self.assertEqual(seen, [(True, "asleep", [("unload", "qwen3-0.6b")])])
+        self.assertEqual((platform.serving, platform.chat.status()["model"]), (False, None))
+
+    def test_chat_on_asks_the_board_for_the_memory_a_load_takes(self):
+        # The service's own check, as it is wired: nothing here hands the chat a check of the test's.
+        platform, server = self.platform(own_room=True, model_id="tiny-test")
+        platform.serving = True
+        platform.tick()
+        server.run()
+        self.assertEqual(server.asked, [("unload", "tiny-test")])
+        readings = {"mem_available_mib": chat.MIN_FREE_MIB + chat.LOAD_MIB - 1, "cpu_temp_c": 45.0, "cpu_load": 0.2}
+        with patch("mesh_edge.chat.telemetry.host_values", return_value=readings), \
+                patch("mesh_edge.chat.os.cpu_count", return_value=8):
+            self.assertEqual(platform.chat.control(PEER, "chat on"), chat.NO_ROOM.format(why="low on memory"))
+            self.assertEqual((server.jobs, platform.chat.on(PEER)), ([], False))
+            readings["mem_available_mib"] += 1
+            self.assertEqual(platform.chat.control(PEER, "chat on"), chat.ON_STARTING)
+            server.run()
+            self.assertEqual(server.asked[1:], [("load", "tiny-test", chat.SYSTEM, chat.WAKE_SECONDS)])
+            # Loaded: an answer needs less than a load, and a second CHAT ON loads nothing.
+            readings["mem_available_mib"] = chat.MIN_FREE_MIB
+            self.assertEqual(platform.chat.control(PEER, "chat on"), chat.ON)
+            server.run()
+            self.assertEqual(server.asked[2:], [("keep", "tiny-test", chat.SYSTEM, chat.WAKE_SECONDS)])
+            # If the server turns out to have lost it, that request has it loaded only with room for a load.
+            server.holds = False
+            self.assertEqual(platform.chat.control(PEER, "chat on"), chat.ON)
+            server.run()
+            self.assertEqual(([what[0] for what in server.asked[3:]], platform.chat.model.state()), (["keep"], "asleep"))
+
+    def test_the_tick_unloads_whatever_else_is_switched_off(self):
+        platform, server = self.platform()
+        platform.serving = True
+        platform.tick()
+        server.run()
+        platform.chat.control(PEER, "chat on")
+        server.run()
+        self.assertEqual(platform.chat.model.state(), "awake")
+        # The operator turns the model off and the session is gone. The model still leaves memory.
+        platform.config.ai = False
+        self.now += chat.REST_SECONDS
+        with patch.object(platform, "pilot", None):
+            platform.tick()
+        server.run()
+        self.assertEqual([what[0] for what in server.asked], ["unload", "load", "unload"])
+
+    def test_only_the_running_service_loads_the_model_and_only_for_chat_on(self):
+        platform, server = self.platform()
+        # Any other worker (a test, a command run by hand) counts the model as loaded and asks the
+        # server for nothing, whatever it does.
+        platform.tick()
+        self.assertEqual(platform.chat.control(PEER, "chat on"), chat.ON)
+        self.assertIsNone(platform.admin("linktest_status", {})["chat"]["model"])
+        self.assertEqual((server.jobs, server.asked), ([], []))
+        # The service: what an earlier worker left loaded is unloaded at the first tick, once.
+        platform.serving = True
+        platform.tick()
+        platform.tick()
+        server.run()
+        self.assertEqual(server.asked, [("unload", "qwen3-0.6b")])
+        status = platform.admin("linktest_status", {})["chat"]
+        self.assertEqual((status["model"], status["loads"], status["unloads"], status["on"]), ("asleep", 0, 1, 1))
+        # Chat that was saved as on has nothing loaded by itself, and neither has a plain message.
+        self.assertEqual(platform.chat.answer(PEER, "tell me a joke"), chat.ASLEEP)
+        self.assertEqual(platform.chat.control(PEER, "chat"), chat.STATUS_ASLEEP)
+        self.assertEqual(server.jobs, [])
+        self.assertEqual(platform.chat.control(PEER, "chat on"), chat.ON_STARTING)
+        server.run()
+        self.assertEqual(server.asked[1:], [("load", "qwen3-0.6b", chat.SYSTEM, chat.WAKE_SECONDS)])
+        self.assertEqual(platform.admin("linktest_status", {})["chat"]["model"], "awake")
+        platform.tick()
+        self.assertEqual(server.jobs, [])
+        # Naming the topic of a plain question is no reason to have the model loaded: it is not asked.
+        self.assertFalse(platform.linktest_model.enabled)
+        self.assertIsNone(platform.linktest_model.submit("where should i put my antenna", Headroom(900, True, True, True, True)))
+        self.assertEqual(platform.linktest_model.status()["calls"], 0)
+
+    def test_a_finding_is_no_reason_to_have_the_model_loaded(self):
+        platform, server = self.platform()
+        asked = []
+        platform.model.enabled = True
+        platform.model.query = lambda body: asked.append(body) or {"first": 1, "evidence": "E1"}
+        metrics = {name: {"age_seconds": 1, "value": 0.1} for name in ("tx_airtime_pct", "rx_packets_per_min")}
+        sample = {"values": {"mem_available_mib": 900, "thermal_throttled": 0, "memory_psi_some_pct": 0,
+                             "power_ok": True}}
+
+        def finding(number):
+            return {"metrics": metrics, "findings": [
+                {"finding_id": number, "last_observed": 1, "metric": "noise_floor_dbm", "baseline": -115,
+                 "current_measurement": -108, "sample_count": 10}]}
+
+        platform.serving = True
+        platform.tick()
+        server.run()
+        with patch.object(platform.diag, "summary", return_value=finding(1)):
+            platform.analyze(sample)
+        self.assertIsNone(platform.analysis)
+        self.assertEqual(platform.interpretation["source"], "deterministic")
+        self.assertTrue(platform.interpretation["checks"])
+        self.assertEqual(asked, [])
+        self.assertEqual([what[0] for what in server.asked], ["unload"])
+        # While someone chats the model is there. It still ranks nothing at a moment when a
+        # chat question would be refused: the board short of what an answer needs.
+        platform.chat.control(PEER, "chat on")
+        server.run()
+        why = ["low on memory"]
+        platform.chat.room = lambda: why[0]
+        with patch.object(platform.diag, "summary", return_value=finding(2)):
+            platform.analyze(sample)
+        self.assertEqual((platform.analysis, platform.interpretation["source"], asked), (None, "deterministic", []))
+        # With room for an answer the same guard as before decides.
+        why[0] = None
+        with patch.object(platform.diag, "summary", return_value=finding(3)):
+            platform.analyze(sample)
+            self.assertEqual(platform.analysis.result(5)["source"], "local model")
+        self.assertEqual(len(asked), 1)
+
+    def test_the_services_own_ranking_request_tells_the_server_to_load_nothing(self):
+        # The request as the service's own ranking sends it, down to the path, against a stand-in
+        # for the connection. The server answers as the station's does when it holds no model.
+        from mesh_edge import inference
+
+        platform, server = self.platform()
+        paths = []
+
+        class Response:
+            status = 400
+
+            def read(self, limit=None):
+                return b'{"error":{"code":400,"message":"model is not loaded"}}'
+
+        class Connection:
+            def __init__(self, host, port, timeout):
+                paths.append((host, port))
+
+            def request(self, method, path, body, headers):
+                paths.append(path)
+
+            def getresponse(self):
+                return Response()
+
+            def close(self):
+                pass
+
+        platform.model.enabled = True
+        with patch.object(inference.http.client, "HTTPConnection", Connection):
+            result = platform.model.explain("noise", -115, -108, 10, Headroom(900, True, True, True, True))
+        self.assertEqual(paths, [("127.0.0.1", 8080), "/v1/chat/completions?autoload=false"])
+        self.assertEqual(result["source"], "deterministic")
 
 
 if __name__ == "__main__":

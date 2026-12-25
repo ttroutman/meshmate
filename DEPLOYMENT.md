@@ -54,7 +54,7 @@ To upgrade a healthy HELP pilot **once**, list up to four approved public channe
 sudo bash deploy/live/enable_commands.sh Public
 ```
 
-This step enables the command services and defaults to requiring `!hold` on mentions. Local AI needs a separately running model server. For subsequent code-only upgrades use `sudo bash deploy/live/update_commands.sh`. The updater checks both policy files, runs in-memory radio tests, keeps the existing database and quotas, and validates the new worker disarmed. It can keep the repeater running when the native code and policy are unchanged.
+This step enables the command services and defaults to requiring `!hold` on mentions. Local AI needs a separately running model server ([Local AI on demand](#local-ai-on-demand)). For subsequent code-only upgrades use `sudo bash deploy/live/update_commands.sh`. The updater checks both policy files, runs in-memory radio tests, keeps the existing database and quotas, and validates the new worker disarmed. It can keep the repeater running when the native code and policy are unchanged.
 
 Each of the following is a separate policy change. Apply only the options you intend from the staging tree. Verify the new release after each change.
 
@@ -76,11 +76,70 @@ sudo bash deploy/live/update_commands.sh --visitor-wywo on --visitors open /root
 
 Visitors also get basic help, tours, link tests and mesh reports. Ordinary registration requires a unique contact name and an acknowledged prompt. The approved handset can [pair a second radio by DM](LIVE_HELP.md#pair-a-second-radio) when live DM link tests and community WYWO are available. The second key must be eligible for visitor replies. The community service holds up to 20 public mentions for each of 64 subscribers for up to the configured retention, capped at 72 hours. The station's `!hold` policy still applies. See the [DM guide](LIVE_HELP.md) and [privacy rules](PRIVACY.md).
 
-With local AI enabled, visitors eligible for replies in `named` or `open` can DM `CHAT ON` without individual approval or community WYWO. To check this on a guest radio, send `CHAT ON`, wait for confirmation, try [a short conversation](LINKTEST.md#chat-with-the-on-board-model) and send `CHAT OFF`. Pausing visitor service ends guest sessions.
+With local AI enabled, visitors eligible for replies in `named` or `open` can DM `CHAT ON` without individual approval or community WYWO. To check this on a guest radio, send `CHAT ON`, wait for confirmation and about 15 seconds while the model loads, try [a short conversation](LINKTEST.md#chat-with-the-on-board-model) and send `CHAT OFF`. Pausing visitor service ends guest sessions.
 
 Verify `visitors.negotiated` matches the selected audience, `visitors.wywo_negotiated` is true and `wywo_watches.synced` is true. After arming, test with a second handset using `REG`, wait for the terms, reply `YES`, then check `WYWO CHANNELS`. After a matching public mention, send `?` by DM. Use `M` for more.
 
 For a temporary stop use `python3 -m mesh_edge visitors pause` from the active release as the service user. Use `visitors resume` to continue and `visitors status` for counts. **Decommissioning deletes affected inboxes.** This includes `--visitor-wywo off`, changing to visitor stage `off`, `count` or `shadow`, and removing keys from the permitted audience.
+
+## Local AI on demand
+
+The worker keeps the model out of memory until someone chats. `CHAT ON` has the model server load it. 15 minutes after the model last answered, the worker asks the server to unload it, and it asks once each time the service starts. A question that got no answer doesn't start the 15 minutes again.
+
+Nothing else loads it. Every other request the worker sends, such as a chat question or the ranking of a diagnostic finding, carries `?autoload=false`, which tells the server to load nothing: it answers `model is not loaded` at once. The health check never touches a model. So if the server loses the model while the worker still counts it as loaded, for example because the kernel ended its process, the next chat question gets the line that asks for `CHAT ON`, and `CHAT ON` loads the model only if the board has the memory for a load. The worker unloads at its first 20-second tick after the 15 minutes. A `CHAT ON` that comes before that tick, up to a minute late, finds the model still loaded: it loads nothing and needs no memory for a load.
+
+That takes a server which holds no model until a request names one, and which unloads on request. llama.cpp's `llama-server` does both when it starts with a preset file in place of a model.
+
+```sh
+llama-server --models-preset ~/.config/g3-llm/models.ini --models-max 1 --host 127.0.0.1 --port 8080
+```
+
+The section name in the preset is the model identifier the worker sends. G3 runs these settings.
+
+```ini
+version = 1
+
+[qwen3-0.6b]
+model = /home/radxa/.local/share/g3-llm/Qwen_Qwen3-0.6B-Q4_K_M.gguf
+ngl = 0
+c = 1024
+no-repack = true
+cache-ram = 128
+np = 1
+t = 2
+tb = 2
+b = 64
+ub = 64
+n = 48
+reasoning = off
+sleep-idle-seconds = 1200
+```
+
+| Setting | Why |
+| --- | --- |
+| `c = 1024` | The longest chat request is about 500 tokens. Each further 1,024 tokens of context cost about 110 MiB |
+| `no-repack = true` | The weights stay in the file cache, which the kernel can drop and read again when memory runs short. Repacked, they are a private copy of about 370 MiB, which it can only swap out or kill the server for |
+| `cache-ram = 128` | Room to park the conversations of people who chat by turns, up to 128 MiB on top of the model. With 32 MiB a second person's conversation didn't fit, and every answer took 9 to 14 seconds |
+| `sleep-idle-seconds = 1200` | The server frees an idle model by itself too, 20 minutes after its last request. That is for a model someone loaded by hand, or a worker that isn't running. Keep it at 18 minutes or more, so that the worker is always the one that unloads: the worker can send a request up to 17.5 minutes after the server last worked for it, and a model the server has put to sleep is loaded again by the next request, whatever the request says |
+
+Measured on the Station G3, which has 2 GB of memory, on 2026-12-24:
+
+| | Always loaded, repacked, 2,048 tokens | On demand, settings above |
+| --- | ---: | ---: |
+| Memory the kernel can't reclaim while the model is loaded | 659 MiB | 175 MiB |
+| Memory the server holds with no model loaded | not possible | 34 MiB, 21 MiB of which the kernel can't reclaim |
+| Free memory with the board idle | 510 MiB | 1,070 to 1,150 MiB unloaded, about 180 MiB less loaded |
+| From `CHAT ON` to a loaded model | already loaded | 6 s, or 12 s when the file comes from the card |
+| Reading speed, tokens a second | 51 | 26 |
+| A chat answer | 1 to 2 s | 1 to 3 s |
+
+The memory levels in `mesh_edge/chat.py` belong to these settings. With the weights in the file cache, the kernel counts about 470 MiB of the loaded model as free memory. An answer therefore needs 576 MiB free (`MIN_FREE_MIB`), and `CHAT ON` needs 896 MiB to load the model (`MIN_FREE_MIB` plus `LOAD_MIB`: a load takes about 180 MiB, and the parked conversations up to 128 MiB more). If you run the model repacked or with a larger context, measure again and change both.
+
+Change the server before you install this worker, and take both back together. A server that keeps its one model loaded has no unload request and takes no notice of `?autoload=false`. People see the same behavior with it, because the worker stops asking 15 minutes after the last answer and waits for `CHAT ON`, but the memory stays in use and the levels above still apply. G3's earlier command line (repacked, 2,048 tokens) left about 510 MiB free with the board idle, which is below both levels: with that server this worker refuses every `CHAT ON` as low on memory. To go back to it, also go back to a worker release from before this change, or set `MIN_FREE_MIB` to 384 and `LOAD_MIB` to 0.
+
+`curl -s http://127.0.0.1:8080/models` lists each model as `unloaded`, `loading`, `loaded` or `sleeping`. `python3 -m mesh_edge linktest-status` shows the worker's view under `chat`: `model` is `asleep`, `waking`, `awake` or `failed`, next to counts of loads and unloads. `lost` counts the times the server said that it didn't hold a model the worker counted as loaded, or wasn't there at all. A `CHAT ON` whose request to a loaded model got no clear answer shows as `failed` and isn't counted there.
+
+`tools/evaluate_ai.py --local-model` names the model and may load it, so its first request does. Each of its requests gives up after 6 seconds, which a load can outlast, so the first case or two can count as fallbacks while the load goes on: run it twice and keep the second result. `meshdiag_prompt.py --url` sends a prompt of about 1,700 tokens and names no model. For that tool, add a second preset section with `c = 2048` and pass `--extra '{"model": "<section name>"}' --timeout 180`: the first call loads the model and reads the whole prompt, which took 95 seconds on G3, and the tool's own limit is 60. With `--models-max 1`, loading one model unloads the other, so a run by hand ends a chat that is under way. Its next question gets the line that asks for `CHAT ON`. The worker doesn't count a model you loaded by hand. Its `CHAT ON` then checks for the memory of a load that isn't needed and can be refused as low on memory, until you unload that model with `curl -X POST -d '{"model": "<section name>"}' http://127.0.0.1:8080/models/unload` or the server's 20 minutes are over.
 
 ## Visitor reply limits
 
