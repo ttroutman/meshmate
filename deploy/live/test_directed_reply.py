@@ -661,20 +661,20 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
         source = direct["request_id"]
         heard = grants.entries[source].route.first
         with self.at(heard):
-            self.assertEqual(grants.settle_wait(source), SETTLE_MIN)
+            self.assertAlmostEqual(grants.settle_wait(source), SETTLE_MIN)
         with self.at(heard + 3.5):
             # A later copy of the DM, and a repeater's copy of the station's own PATH return.
             grants.observe_copy(source, dict(route="relayed", hops=3, path_hashes=["a57e", "06be", "d0a0"]))
-            self.assertEqual(grants.settle_wait(source), SETTLE_QUIET)
+            self.assertAlmostEqual(grants.settle_wait(source), SETTLE_QUIET)
         with self.at(heard + 4.5):
             grants.heard_exchange()
-            self.assertEqual(grants.settle_wait(source), SETTLE_QUIET)
+            self.assertAlmostEqual(grants.settle_wait(source), SETTLE_QUIET)
         with self.at(heard + SETTLE_MAX - 0.5):
             grants.heard_exchange()
-            self.assertEqual(grants.settle_wait(source), 0.5)
+            self.assertAlmostEqual(grants.settle_wait(source), 0.5)
         with self.at(heard + SETTLE_MAX):
             grants.heard_exchange()
-            self.assertEqual(grants.settle_wait(source), 0)
+            self.assertAlmostEqual(grants.settle_wait(source), 0)
         # A DM that was not a flood waits for nothing.
         other = RequestGrants()
         self.assertTrue(other.offer("e7" * 32, dict(route="unknown", hops=1)))

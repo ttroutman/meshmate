@@ -7,7 +7,7 @@ ConditionPathIsSymbolicLink=/opt/mesh-edge/resume-commands
 [Service]
 Type=oneshot
 ExecStart=/opt/mesh-edge/boot-commands
-TimeoutStartSec=240
+TimeoutStartSec=900
 RemainAfterExit=yes
 UMask=0027
 
