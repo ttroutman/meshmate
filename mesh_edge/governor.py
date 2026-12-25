@@ -22,6 +22,7 @@ from .live_help import (
     load_reason,
     mark_reply_flood,
     flood_fallback_id,
+    flood_retry_id,
     reply_flood_allowed,
     quote_reason,
     release_reply_flood,
@@ -40,10 +41,13 @@ from .wywo import PAYLOAD_BYTES, Reply, printable
 # second, or when the sender's spacing ends, until this long after its request
 # arrived. The window is longer than the usual one-minute spacing, so a second
 # command sent within the minute is answered when the minute is up. Only a refusal
-# the station vouches came before any radio call is retried. A verified DM PING
-# has one separate, time-limited opportunity for a fixed encrypted Pong if the
-# direct route fails. The station's request grant
-# (GRANT_SECONDS in deploy/live/pilot_requests.py) outlasts this window and one quote.
+# the station vouches came before any radio call is retried. A private reply has
+# separate, time-limited opportunities to go out as a flood: after a directed reply
+# that got no receipt, or in place of the directed reply, and then, to a radio six or
+# more relays away, once more if that flood got no receipt. Each must be asked for
+# inside this window. The station's
+# request grant (GRANT_SECONDS in deploy/live/pilot_requests.py) outlasts this window
+# and one quote, and holds the same number as WORKER_HOLD.
 DEFER_SECONDS = 75.0
 RETRY_SECONDS = 1.0
 # A request first handled later than this after it arrived is dropped as stale.
@@ -72,6 +76,7 @@ class Governor:
         # no ledger row and lives in memory only.
         self.deferred = None
         # The reply just handed to the radio, kept to be flooded once if no receipt comes.
+        # What was handed over is a directed reply, or a flood that went out in its place.
         # It is no reply in waiting: a newer request, a receipt or a disconnect simply ends it.
         self.standby = None
         self.retries = {"deferred": 0, "sent_after_wait": 0, "gave_up": 0}
@@ -188,6 +193,29 @@ class Governor:
         """The ledger state of the reply to a request, or None when there is none."""
         row = self.db.execute("SELECT state FROM delivery_transactions WHERE request=?", (request,)).fetchone()
         return row[0] if row else None
+
+    def reply_requests(self, key, origin):
+        """The ledger names a reply to a message can go out under: its own, the flood that
+        follows it or takes its place, and the one flood more that can follow that flood
+        (_queue_flood_fallback, _queue_flood_retry)."""
+        return [request_digest(key, ident) for ident in (origin, flood_fallback_id(origin), flood_retry_id(origin))]
+
+    def reply_state(self, key, origin):
+        """How the reply to a message stands, over every transmission of it.
+
+        A reply goes out twice at most, each time under a name of its own. ACKNOWLEDGED when
+        either transmission got its receipt. IN_FLIGHT while one waits for its receipt, and
+        while the second one is kept to be sent. Otherwise the state of the last one that
+        went out, or None when none did.
+        """
+        requests = self.reply_requests(key, origin)
+        states = [self.delivery_state(request) for request in requests]
+        if "ACKNOWLEDGED" in states:
+            return "ACKNOWLEDGED"
+        if "IN_FLIGHT" in states or any(
+                job is not None and job["request"] in requests for job in (self.deferred, self.standby)):
+            return "IN_FLIGHT"
+        return next((state for state in reversed(states) if state is not None), None)
 
     def killed(self):
         row = self.db.execute("SELECT value FROM settings WHERE key='tx_kill'").fetchone()
@@ -411,10 +439,11 @@ class Governor:
         return job
 
     def cancel_flood_fallback(self, *, tag=None):
-        """A newer DM or even a late matching ACK ends the one pending flood."""
+        """A newer DM ends the pending flood. So does an ACK, even a late one, of the
+        transmission it follows."""
         for slot in ("deferred", "standby"):
             job = getattr(self, slot)
-            if job and job.get("flood_fallback") and (tag is None or tag == job["direct_tag"]):
+            if job and job.get("flood_fallback") and (tag is None or tag == job["follows"]):
                 setattr(self, slot, None)
 
     def _queue_flood_fallback(self, job, due, tag=None, stamp=None):
@@ -432,8 +461,10 @@ class Governor:
         # The flood is one more transmission, never the start of another tour.
         retry = {k: v for k, v in event.items() if k != "follow_ups"}
         retry["request_id"] = ident
+        # follows: the receipt tag of the transmission this flood comes after. None when it
+        # is the reply's first transmission.
         flood = dict(job, event=retry, request=request_digest(event["public_key"], ident),
-                     flood_fallback=True, direct_tag=tag, stamp=stamp,
+                     flood_fallback=True, follows=tag, stamp=stamp,
                      due=due, cause="flood fallback expired", tries=0)
         if tag is None:
             # No radio handoff yet. A PATH can still arrive before the fallback quote.
@@ -441,6 +472,36 @@ class Governor:
             self.deferred = flood
         else:
             self.standby = flood
+        return True
+
+    def _queue_flood_retry(self, job, due, tag, stamp):
+        """Keep a reply that was flooded in place of a directed packet to a far radio, to be
+        flooded once more if no receipt comes.
+
+        job is the flood that went out, with this tag and timestamp. Only a flood that was
+        the reply's first transmission is followed by another: one that followed a directed
+        reply, or another flood, is the second transmission already, and a reply goes out
+        twice at most. The station keeps one only for a radio six or more relays away, and
+        its quote says so (flood_again). The second flood carries the same words and
+        timestamp under its own request id. Like every transmission it is one more row for
+        the spacing and the limits. It is sent when its time comes or not at all: where the
+        spacing between replies to one radio is still running then, none is kept. A flood
+        held back for the spacing would keep every other reply waiting behind it, and where
+        a reply is not held to the spacing, a second flood would still take one more of the
+        person's few replies there for the same words.
+        """
+        event, first = job["event"], job.get("initial_ping")
+        # A rationed reply's own ration refuses every further transmission of it.
+        if (first is None or job["ration"] or due > event["received_at"] + DEFER_SECONDS
+                or job["generation"] != self.tx_generation or not reply_flood_allowed(self.db, self.clock())
+                or self._spacing_ends(event["public_key"], due) > due):
+            return False
+        ident = flood_retry_id(first["event"]["request_id"])
+        # It is the same reply again, never the first one: nothing to return to and no tour to start.
+        again = {k: v for k, v in job.items() if k != "initial_ping"}
+        again.update(event=dict(event, request_id=ident), request=request_digest(event["public_key"], ident),
+                     flood_retry=True, follows=tag, stamp=stamp, due=due, cause="flood fallback expired", tries=0)
+        self.standby = again
         return True
 
     def manual_advert(self, companion_key, transport, request_id, flood=False):
@@ -644,8 +705,10 @@ class Governor:
                              "forget_sender", "linktest", "ration"))
         now, key, full = self.clock(), event["public_key"], self.config.live_commands
         fallback = job.get("flood_fallback", False)
-        # Any private reply may be flooded once. A tour message, a route check and a public
-        # reply may not: the first follows a reply that arrived, and the others are floods.
+        # Any private reply may be flooded once after it went out as a directed packet, and
+        # one that was flooded in its place to a far radio once more (_queue_flood_retry). A
+        # tour message, a route check and a public reply may not: the first follows a reply
+        # that arrived, and the others are floods.
         ping = (full and not fallback and ration != "repath" and not job.get("follow_up")
                 and event.get("via", "dm") == "dm"
                 and not any(k in event for k in ("visitor", "shadow", "channel", "public_channel")))
@@ -681,11 +744,14 @@ class Governor:
             # An earlier reply is still waiting for its ACK.
             return self._defer(job, reason, now)
         if reason == "user cooldown":
+            if job.get("flood_retry"):
+                # A second flood is sent when its time comes or not at all (_queue_flood_retry).
+                return self.suppress(reason)
             # Answer when the spacing ends if that is soon enough, instead of never.
             return self._defer(job, reason, now, self._spacing_ends(key, now))
         if reason:
             return self.suppress(reason)
-        # A resend carries the directed reply's own timestamp, as the phone app's retry does.
+        # A resend carries the timestamp of the transmission it follows, as the phone app's retry does.
         timestamp = job["stamp"] if fallback and job.get("stamp") else int(now)
         scope = {"request_id": event["request_id"]} if full else {}
         if linktest:
@@ -804,9 +870,13 @@ class Governor:
                 self.ack_waits[token] = due - now
                 if ping:
                     self._queue_flood_fallback(job, due, tag, timestamp)
+                elif fallback and quote.get("flood_again") is True:
+                    self._queue_flood_retry(job, due, tag, timestamp)
             with self.db:
                 self.db.execute("INSERT INTO live_verified_handoffs VALUES(?)", (token,))
-                if reply.opens_channel_trial:
+                if reply.opens_channel_trial and job.get("follows") is None:
+                    # Only the reply's first transmission opens the practice trial. A copy of
+                    # the reply that follows it must not open a trial that was used meanwhile.
                     self.commands.wywo.trial_handoff(event)
             if job["tries"] > 1:
                 self.retries["sent_after_wait"] += 1

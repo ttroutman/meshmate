@@ -53,7 +53,7 @@ Every inbox has room for 20 posts. When full, it skips additional posts until sp
 ## Other visitor services
 
 - `Hi` gets a short greeting, even if you’ve already had the “Not sure what you asked” hint in the last ten minutes. The greeting uses one regular reply. Two tips may follow on your first visit.
-- `TOUR` asks for an introduction. A new message cancels remaining tour pages.
+- `TOUR` asks for an introduction. Its pages follow one at a time over a few minutes, each once your radio has confirmed the first sending of the message before it. A new message cancels remaining tour pages, and so does a page your radio doesn’t confirm. `HELP` works either way.
 - `PING` or `can you hear me?` checks the signal of your incoming message.
 - `PATH` asks which route information reached the station.
 - `MESH` asks how much activity the station has heard locally.
@@ -68,7 +68,7 @@ G3-Console counts incoming requests and outgoing replies separately. All limits 
 | Replies in the last ten minutes | 12 | 20 |
 | Replies in the last 24 hours | 40 | 120 |
 
-`REG` and `YES` each use one reply. Chat controls and AI answers count toward the same limits. A `PING` can use two replies in ten minutes if G3 tries a directed reply and then [one encrypted fallback](LINKTEST.md#repair-a-route). Each transmission counts in the ten-minute limits, even when a receipt gets lost. The fallback doesn’t count toward your daily limit, and G3 sends one radio at most half as many fallbacks in a day as that limit allows. Extra welcome pages count only against the shared pool.
+`REG` and `YES` each use one reply. Chat controls and AI answers count toward the same limits. A `PING` can use two replies in ten minutes if its reply gets no receipt and G3 [sends the same encrypted reply once more by flood](LINKTEST.md#repair-a-route). G3 does that after a directed reply, and after a reply it flooded first to a radio six or more repeaters away. Each transmission counts in the ten-minute limits, even when a receipt gets lost. The second transmission doesn’t count toward your daily limit, and G3 sends one radio at most half as many second transmissions in a day as that limit allows. Extra welcome pages count only against the shared pool.
 
 The last allowed directed reply can include a warning such as `Reply limit reached. Wait 7m.` If a reply to your radio went unconfirmed in the last ten minutes, the warning is added only when the whole reply stays within 43 bytes, so that the reply itself still gets through. The signup question and a page of held mentions always carry it, because a `YES` or `M` sent at once would get no answer. G3 rounds the longest wait up to the next minute, or to the next second for waits under a minute. If your radio can get another reply in two minutes but the shared pool needs seven, wait seven minutes. Another visitor can use that shared slot first. G3 sends no separate warning once a limit is full. The fixed `Pong.` sent by flood never carries a warning.
 

@@ -15,6 +15,10 @@ What keeps that bounded is held in code, here and at the station:
 - One at a time. The next message is sent only after the one before it was acknowledged,
   and no sooner than GAP_SECONDS later. An acknowledgement that does not come ends the tour:
   nothing more is sent to a handset that may not be hearing.
+- The first reply is a reply like any other, so it can go out a second time, as a flood,
+  when its first transmission got no receipt (mesh_edge/governor.py). The tour waits for
+  both. The receipt of either will do, and so will one that comes after its time was up.
+  A tour message itself goes out once.
 - A message from the person ends the tour, and so does a disconnect, the stop switch and
   re-arming. Whatever a person is waiting for goes first: the tour steps aside for a reply
   that is being decided or held for another try.
@@ -74,8 +78,9 @@ class FollowUps:
         if not pages:
             return False
         self.run = dict(key=key, origin=origin, pages=pages, sent=0, due=None, welcome=bool(welcome),
-                        # A first reply that went out as a flood is in the ledger under the flood's own request.
-                        waiting=event.get("first_reply") or request_digest(key, origin), started=governor.clock(),
+                        # What the tour waits for: the first reply, in whichever of its transmissions
+                        # (Governor.reply_state), and then each message in the ledger under its own request.
+                        waiting=request_digest(key, origin), heard=False, started=governor.clock(),
                         generation=governor.tx_generation)
         self.counts["started"] += 1
         if welcome and introduced:
@@ -86,6 +91,17 @@ class FollowUps:
         if self.run is not None and self.run["welcome"]:
             self.run["welcome"] = False
             self.governor.mark_welcomed()
+
+    def heard(self, request):
+        """A receipt came after its time was up, for the transmission in the ledger as REQUEST.
+
+        When that is the first reply, the person has it, and the tour goes on. The receipt of
+        a tour message that comes this late finds the tour ended.
+        """
+        run = self.run
+        if (run is not None and not run["sent"] and run["waiting"] is not None
+                and request in self.governor.reply_requests(run["key"], run["origin"])):
+            run["heard"] = True
 
     def cancel(self, reason):
         """Send nothing more. Returns True when a tour was under way."""
@@ -117,7 +133,11 @@ class FollowUps:
             self.cancel("out of time")
             return None
         if run["waiting"] is not None:
-            state = governor.delivery_state(run["waiting"])
+            if run["sent"]:
+                state = governor.delivery_state(run["waiting"])
+            else:
+                # The first reply. It may be on its way a second time, or kept to be sent again.
+                state = "ACKNOWLEDGED" if run["heard"] else governor.reply_state(run["key"], run["origin"])
             if state == "IN_FLIGHT":
                 return None
             if state != "ACKNOWLEDGED":

@@ -11,17 +11,21 @@ The tests state what two stock companions do, then hold the station to the same 
 """
 
 import asyncio
+import math
 import unittest
 from importlib.util import find_spec
+from unittest.mock import patch
 
 if not find_spec("repeater") or not find_spec("repeater.directed_reply"):
     raise unittest.SkipTest("requires staged openHop radio packages")
 
 from openhop_core.companion.models import Contact
-from openhop_core.protocol import LocalIdentity, Packet, PathUtils
-from openhop_core.protocol.constants import PAYLOAD_TYPE_PATH
+from openhop_core.protocol import CryptoUtils, Identity, LocalIdentity, Packet, PathUtils
+from openhop_core.protocol.constants import PAYLOAD_TYPE_ACK, PAYLOAD_TYPE_PATH
 from repeater.companion.bridge import RepeaterCompanionBridge
-from repeater.web.pilot_requests import FLOODS_PER_PEER, SETTLE_MIN
+from repeater.web.pilot_requests import (
+    ACK_FLOOR, FLOODS_PER_PEER, GRANT_SECONDS, ROUTE_GRACE, SETTLE_MIN, WORKER_HOLD,
+)
 
 from deploy.live.test_command_roundtrip import MemoryFrame, PingFallbackRoundTrip
 
@@ -156,6 +160,103 @@ class MultihopHarness(PingFallbackRoundTrip):
             self.settle([handset], 0.35)
             self.pump()
             self.session.drain()
+
+    def loses_the_phones_path_packets(self, handset):
+        """Nothing the phone sends as a PATH packet reaches the station: its receipt for a flood is one."""
+        carry = handset.transmit
+
+        async def transmit(packet, **kwargs):
+            if packet.get_payload_type() == 8:
+                handset.sent.append(packet)
+                return True
+            return await carry(packet, **kwargs)
+
+        handset.bridge._packet_injector = transmit
+        handset.bridge._protocol_response_handler.set_packet_injector(transmit)
+
+    def loses_the_stations_acks(self, handset):
+        """No ACK packet from the station reaches the phone: its receipt for a directed message is one."""
+        carry = handset.chain.carry
+
+        def lossy(packet, toward_station):
+            if not toward_station and packet.get_payload_type() == PAYLOAD_TYPE_ACK:
+                return None
+            return carry(packet, toward_station)
+
+        handset.chain.carry = lossy
+
+    def as_read(self, packet, handset):
+        """(timestamp, attempt number, words) of a text from the station, as that handset's radio opens it."""
+        secret = Identity(self.native.sender).calc_shared_secret(handset.bridge._identity.get_private_key())
+        plain = CryptoUtils.mac_then_decrypt(secret[:16], secret, bytes(packet.payload[2:]))
+        return int.from_bytes(plain[:4], "little"), plain[4] & 3, plain[5:].rstrip(b"\0").decode()
+
+    def receipt_wait(self, flood, relays):
+        """Seconds the receipt of that flooded reply is given to come back through so many relays.
+
+        The station's rule (flood_wait_ms in pilot_requests.py), written out here as it is
+        specified: half a second, and for every relay six times the reply's time on air and one
+        second more, 45 seconds at most, and never less than the firmware itself waits for a
+        flood. Neither the station nor the worker goes below ten seconds.
+        """
+        on_air = self.native.engine.airtime_mgr.calculate_airtime(len(flood.write_to()))
+        firmware = 500 + 16 * on_air
+        return max(ACK_FLOOR, int(max(firmware, min(45000, 500 + (6 * on_air + 1000) * relays))) / 1000)
+
+    def watches(self, handset, before, sent, seconds, step=1):
+        """Time passes. Each text the station transmits is added to `sent` with the moment it left."""
+        # Read from the radio itself: what the worker sends at the end of its turn is carried
+        # to the handset, and so into station_sent, only in the second after.
+        start = before + self.delivered - len(self.station_sent)
+        for _ in range(math.ceil(seconds / step)):
+            self.waits(handset, step, step)
+            texts = self.texts(start)
+            sent += [(self.now, packet) for packet in texts[len(sent):]]
+
+    def sent_twice_and_no_more(self, handset, before):
+        """No receipt comes for the reply to the message just written. Its two transmissions, each with its moment.
+
+        A reply goes out twice at most. The station's texts are watched second by second until
+        the second one has left and its own receipt has had as long as the first one's, and
+        then in longer steps until the request is over.
+        """
+        written, sent = self.now, []
+        # The worker gives a reply up WORKER_HOLD seconds after its message: the second one is out by then.
+        while len(sent) < 2 and self.now - written < WORKER_HOLD:
+            self.watches(handset, before, sent, 1)
+        self.assertEqual(len(sent), 2, sent)
+        (first_at, first), (second_at, second) = sent
+        stamp, attempt, words = self.as_read(first, handset)
+        self.assertEqual(attempt, 0)
+        # The same words under the same timestamp, numbered as the one retry of that message:
+        # its receipt is another, so the station can tell which of the two arrived.
+        self.assertTrue(second.is_route_flood())
+        self.assertEqual(self.as_read(second, handset), (stamp, 1, words))
+        self.assertGreaterEqual(second_at - first_at, ACK_FLOOR)
+        self.watches(handset, before, sent, second_at - first_at + 3)
+        self.watches(handset, before, sent, written + GRANT_SECONDS + 5 - self.now, step=5)
+        self.assertEqual([moment for moment, _ in sent], [first_at, second_at])
+        return sent
+
+    def flooded_once_and_no_more(self, handset, before):
+        """No receipt comes for the reply to the message just written, and it stays one flood. That flood.
+
+        For a reply flooded to a radio that nothing says is far away. The station's texts are
+        watched second by second until the flood has left and its receipt has had its time,
+        which is when one more would be due, and then in longer steps until the request is over.
+        """
+        written, sent = self.now, []
+        # The worker gives a reply up WORKER_HOLD seconds after its message: the flood is out by then.
+        while not sent and self.now - written < WORKER_HOLD:
+            self.watches(handset, before, sent, 1)
+        self.assertEqual(len(sent), 1, sent)
+        ((left, flood),) = sent
+        self.assertTrue(flood.is_route_flood())
+        self.assertEqual(self.as_read(flood, handset)[1], 0)
+        self.watches(handset, before, sent, math.ceil(self.receipt_wait(flood, 0)) + 3)
+        self.watches(handset, before, sent, written + GRANT_SECONDS + 5 - self.now, step=5)
+        self.assertEqual([moment for moment, _ in sent], [left])
+        return flood
 
 
 class StockCompanions(unittest.IsolatedAsyncioTestCase):
@@ -293,6 +394,23 @@ class VisitorBehindRepeaters(MultihopHarness):
         self.assertEqual(len(self.handset.inbox), 1, self.handset.inbox)
         self.assertEqual(self.station_route(self.handset), self.station_to_phone)
 
+    def test_a_reply_flooded_for_want_of_a_route_is_flooded_once_and_nothing_follows_when_no_receipt_comes(self):
+        # The station holds no route to this handset, and the phone, which has its receipts and
+        # sends directed packets, will never flood and so never teach it one. The reply is a
+        # flood from the start. When the phone's PATH return for it is lost too, the station
+        # cannot know that the reply arrived. It leaves the reply at that one flood, as it
+        # always did: nothing says that this radio is far away, and only a reply flooded first
+        # to a radio six or more repeaters away is flooded once more (HandsetsFarAway).
+        self.loses_the_phones_path_packets(self.handset)
+        self.set_routes(self.handset, station=UNKNOWN, phone=self.phone_to_station)
+        result, before = self.writes(self.handset, "HELP")
+        self.assertFalse(result.is_flood)
+        self.assertIn(result.expected_ack, self.handset.receipts)
+        flood = self.flooded_once_and_no_more(self.handset, before)
+        self.assertEqual(self.handset.inbox, [self.as_read(flood, self.handset)[2]])
+        self.assertEqual(self.station_route(self.handset), (UNKNOWN, b""))
+        self.assertEqual(len(self.native.worker.floods), 1)
+
     def test_a_flooded_message_is_answered_along_the_route_its_path_exchange_taught(self):
         # The phone gave up on its route and flooded. Each of the station's saved routes is
         # wrong. The station's PATH return reaches the phone and the phone's PATH comes back
@@ -321,19 +439,6 @@ class VisitorBehindRepeaters(MultihopHarness):
                 self.assertEqual(len(self.handset.inbox), inbox + 1 + len(later))
                 self.assertEqual(self.handset.chain.lost[lost:], [])
         self.assertNotIn("reply_floods", self.today())
-
-    def loses_the_phones_path_packets(self, handset):
-        """Nothing the phone sends as a PATH packet reaches the station: its receipt for a flood is one."""
-        carry = handset.transmit
-
-        async def transmit(packet, **kwargs):
-            if packet.get_payload_type() == 8:
-                handset.sent.append(packet)
-                return True
-            return await carry(packet, **kwargs)
-
-        handset.bridge._packet_injector = transmit
-        handset.bridge._protocol_response_handler.set_packet_injector(transmit)
 
     def test_a_flooded_message_is_answered_along_its_reversed_path_when_the_phones_path_is_lost(self):
         # December 14: the station heard no PATH from the handset at all. The reply goes back
@@ -440,9 +545,193 @@ class ApprovedHandsetBehindRepeaters(MultihopHarness):
         self.assertEqual(self.station_route(self.handset), (1, b"\xa3"))
 
 
+class HandsetsFarAway(MultihopHarness):
+    """Six repeaters or more between a handset and the station.
+
+    A directed packet arrives only when every repeater its path names passes it on, in order.
+    A flood needs any one way through. From December 14 to 23 no directed reply that had six
+    relays or more to cross was acknowledged, so a message that came by flood from that far
+    is answered as it came: by a flood, and by one more when no receipt comes. That is still
+    two transmissions at most, as for every reply. Only a flood that is a reply's first
+    transmission, to a radio known to be that far away, is followed by another: every other
+    flood goes out once, as it always did (VisitorBehindRepeaters).
+    """
+
+    def far(self, bridge, repeaters, *, receipts=True):
+        """That handset behind so many repeaters, neither end holding a route to the other.
+
+        The reply to a flooded message waits for the repeaters, as it does on the station.
+        """
+        self.settle_wait(True)
+        handset = self.behind(bridge, *relay_ids(*range(1, repeaters + 1)))
+        if not receipts:
+            self.loses_the_phones_path_packets(handset)
+        self.set_routes(handset, station=UNKNOWN, phone=UNKNOWN)
+        return handset
+
+    @staticmethod
+    def way_back(handset):
+        """The repeaters between the two, as a directed packet from the station has to name them."""
+        return [relay[:1] for relay in reversed(handset.chain.repeaters)]
+
+    def test_a_message_flooded_through_six_repeaters_is_answered_by_a_flood_and_no_directed_packet(self):
+        handset = self.far(self.visitor, 6)
+        back = self.way_back(handset)
+        result, before = self.writes(handset, "HELP")
+        self.assertTrue(result.is_flood)
+        self.assertEqual(self.station_texts(before), [])       # not before the repeaters are done
+        self.waits(handset, SETTLE_MIN + 3)
+        (reply,) = self.station_texts(before)
+        self.assertTrue(reply.is_route_flood())
+        self.assertEqual(self.as_read(reply, handset)[1], 0)
+        self.assertEqual(len(handset.inbox), 1, handset.inbox)
+        self.assertIn("HELP", handset.inbox[0])
+        # The handset's receipt ends the reply: there is no second flood when its time comes.
+        # What follows are the pages of a newcomer's welcome. Pages are never flooded: they go
+        # along the route that the handset's PATH taught the station, six repeaters long.
+        self.waits(handset, math.ceil(self.receipt_wait(reply, 6)) + 15)
+        self.assertEqual(self.station_route(handset), (6, b"".join(back)))
+        later = self.station_texts(before)[1:]
+        self.assertTrue(later)
+        for page in later:
+            self.assertTrue(page.is_route_direct())
+            self.assertEqual(page.get_path_hashes(), back)
+        self.assertEqual(len(handset.inbox), 1 + len(later), handset.inbox)
+        self.assertEqual(handset.chain.lost, [])
+        self.assertEqual(len(self.native.worker.floods), 1)
+
+    def test_a_far_reply_is_flooded_once_more_when_no_receipt_comes_and_nothing_follows_that(self):
+        # Both floods arrive here. What does not get back through six repeaters is the
+        # handset's receipt, so the station cannot know, and says the same words once more.
+        handset = self.far(self.visitor, 6, receipts=False)
+        result, before = self.writes(handset, "HELP")
+        self.assertTrue(result.is_flood)
+        written = self.now
+        (first_at, first), (second_at, second) = self.sent_twice_and_no_more(handset, before)
+        self.assertTrue(first.is_route_flood())
+        self.assertGreaterEqual(first_at - written, SETTLE_MIN)        # not before the repeaters are done
+        # The second flood is not sent while the first one's receipt may still be on its way,
+        # and that is longer the more repeaters there are between: here longer than the ten
+        # seconds a receipt is given at least.
+        self.assertGreater(self.receipt_wait(first, 6), ACK_FLOOR)
+        self.assertGreaterEqual(second_at - first_at, self.receipt_wait(first, 6))
+        self.assertEqual(handset.inbox, [self.as_read(first, handset)[2]] * 2)
+        # Not one directed packet was tried on the way, and nothing taught the station a route.
+        self.assertEqual(handset.chain.lost, [])
+        self.assertEqual(self.station_route(handset), (UNKNOWN, b""))
+        self.assertEqual(len(self.native.worker.floods), 2)
+
+    def test_a_message_flooded_through_five_repeaters_is_still_answered_by_a_directed_packet(self):
+        # Along the route the handset's own PATH taught while the reply waited.
+        handset = self.far(self.visitor, 5)
+        back = self.way_back(handset)
+        result, before = self.writes(handset, "HELP")
+        self.assertTrue(result.is_flood)
+        self.waits(handset, SETTLE_MIN + 3)
+        (reply,) = self.station_texts(before)
+        self.assertTrue(reply.is_route_direct())
+        self.assertEqual(reply.get_path_hashes(), back)
+        self.assertEqual(self.station_route(handset), (5, b"".join(back)))
+        self.assertEqual(len(handset.inbox), 1, handset.inbox)
+        self.assertEqual(handset.chain.lost, [])
+        self.assertEqual(self.native.worker.floods, [])
+
+    def test_a_message_flooded_through_five_repeaters_is_answered_the_way_it_came_when_no_path_is_heard(self):
+        # No PATH from the handset is heard, so all the station has is the relays that carried
+        # the message. Five of them are not too many for a directed packet.
+        handset = self.far(self.visitor, 5, receipts=False)
+        result, before = self.writes(handset, "HELP")
+        self.assertTrue(result.is_flood)
+        self.waits(handset, SETTLE_MIN + 3)
+        (reply,) = self.station_texts(before)
+        self.assertTrue(reply.is_route_direct())
+        self.assertEqual(reply.get_path_hashes(), self.way_back(handset))
+        self.assertEqual(self.station_route(handset), (UNKNOWN, b""))
+        self.assertEqual(len(handset.inbox), 1, handset.inbox)
+        self.assertEqual(handset.chain.lost, [])
+        self.assertEqual(self.native.worker.floods, [])
+
+    def test_the_operators_handset_eight_repeaters_away_gets_one_flood_when_its_receipt_comes_back(self):
+        handset = self.far(self.phone, 8)
+        back = self.way_back(handset)
+        result, before = self.writes(handset, "HELP")
+        self.assertTrue(result.is_flood)
+        self.waits(handset, SETTLE_MIN + 3)
+        (reply,) = self.station_texts(before)
+        self.assertTrue(reply.is_route_flood())
+        self.assertEqual(len(handset.inbox), 1, handset.inbox)
+        self.assertIn("HELP", handset.inbox[0])
+        # The receipt withdrew the second flood at both ends: its time comes and nothing is sent.
+        self.waits(handset, math.ceil(self.receipt_wait(reply, 8)) + 3)
+        status = self.responder.status()
+        self.assertEqual((status["attempts_24h"], status["acknowledged_24h"]), (1, 1))
+        self.assertEqual(len(self.station_texts(before)), 1)
+        self.assertEqual(len(self.native.worker.floods), 1)
+        self.assertEqual(handset.chain.lost, [])
+        # Both ends hold the route now. The handset's next message is a directed packet, and a
+        # message that came that way is answered that way, however many repeaters are between.
+        self.assertEqual(self.station_route(handset), (8, b"".join(back)))
+        result, before = self.writes(handset, "MESH")
+        self.assertFalse(result.is_flood)
+        self.waits(handset, 4)
+        (reply,) = self.station_texts(before)
+        self.assertTrue(reply.is_route_direct())
+        self.assertEqual(reply.get_path_hashes(), back)
+        self.assertEqual(len(handset.inbox), 2, handset.inbox)
+        self.assertEqual(len(self.native.worker.floods), 1)
+
+    def test_the_operators_flooded_retry_from_far_away_is_answered_by_the_flood_that_stood_by_for_want_of_a_route(self):
+        handset = self.far(self.phone, 8)
+        self.loses_the_stations_acks(handset)
+        # The phone holds a route, eight repeaters long, and sends a directed packet. The station
+        # holds none: the reply is refused, and its flood stands by for the PATH exchange.
+        way = b"".join(relay[:1] for relay in handset.chain.repeaters)
+        self.set_routes(handset, station=UNKNOWN, phone=(8, way))
+        result, before = self.writes(handset, "HELP")
+        stamp, sent = self.now, []
+        self.assertFalse(result.is_flood)
+        self.watches(handset, before, sent, 4)
+        # The station's reply opportunities for that message. It keeps the operator's plain
+        # commands and link tests in two tables.
+        (grants,) = [table for table in (self.sub.grants, self.sub.bot_dm_grants) if table.recovery is not None]
+        recovery = grants.recovery
+        self.assertIn(recovery.fallback, grants.entries)
+        self.assertFalse(recovery.mirror)
+        # Then the board is under load for some seconds, and the worker asks the station for
+        # nothing (mesh_edge/live_openhop.py). The flood could have been taken by now.
+        with patch("mesh_edge.live_openhop._resources_ok", return_value=False):
+            self.watches(handset, before, sent, 5)
+        self.assertGreater(self.now - stamp, ROUTE_GRACE)
+        self.assertEqual(sent, [])
+        # The phone has heard no receipt. It forgets its route and floods the message again.
+        self.assertNotIn(result.expected_ack, handset.receipts)
+        handset.bridge.reset_path(self.native.sender)
+        again = self.run_async(handset.bridge.send_text_message(
+            self.native.sender, "HELP", attempt=1, wait_for_ack=False, timestamp=stamp))
+        self.assertTrue(again.is_flood)
+        retried = self.now
+        self.settle([handset])
+        self.pump()
+        self.session.drain()
+        self.assertIs(grants.recovery, recovery)                 # the same request: nothing new was opened
+        # Eight repeaters: the reply to that is flooded, and the flood on offer is the one. Before,
+        # the station refused the reply for the flood, and the flood for the way back the retry
+        # had shown, each time the worker asked, until the worker gave the reply up.
+        self.watches(handset, before, sent, SETTLE_MIN + 3)
+        self.assertEqual(len(sent), 1, sent)
+        ((moment, reply),) = sent
+        self.assertTrue(reply.is_route_flood())
+        self.assertEqual(self.as_read(reply, handset)[1], 0)
+        self.assertGreaterEqual(moment - retried, SETTLE_MIN)    # not before the repeaters are done
+        self.assertEqual(len(handset.inbox), 1, handset.inbox)
+        self.assertIn("HELP", handset.inbox[0])
+        self.assertEqual(handset.chain.lost, [])
+        self.assertEqual(len(self.native.worker.floods), 1)
+
+
 def load_tests(loader, tests, pattern):
     suite = unittest.TestSuite()
-    for case in (StockCompanions, VisitorBehindRepeaters, ApprovedHandsetBehindRepeaters):
+    for case in (StockCompanions, VisitorBehindRepeaters, ApprovedHandsetBehindRepeaters, HandsetsFarAway):
         # The harness is a subclass of another suite's case. Run only what is written here.
         suite.addTests(case(name) for name in loader.getTestCaseNames(case) if name in vars(case))
     return suite

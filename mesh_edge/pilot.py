@@ -324,11 +324,9 @@ class PilotSession:
             return
         job, decision = outcome
         self.retrying = decision == DEFERRED
+        # A reply flooded in place of the directed one is still the first reply to its message.
+        # What follows it waits for the receipt of whichever transmission arrives (mesh_edge/tour.py).
         first = job.get("initial_ping", job)["event"]
-        if "initial_ping" in job:
-            # A reply flooded in place of the directed one is still the first reply to its
-            # message. What follows it waits for the flood's receipt.
-            first = dict(first, first_reply=job["request"])
         if not job["linktest"]:
             self.last_decision = decision
             self._follow(first, decision)
@@ -430,9 +428,16 @@ class PilotSession:
         follow = getattr(self.responder, "follow", None)
         touring = isinstance(follow, FollowUps) and follow.run is not None
         governor = self.responder.governor
+        if touring and generation and desk.busy():
+            # The tour may be waiting for a receipt whose time is over: it waits for its first
+            # reply in whichever transmission (mesh_edge/tour.py), so it is still under way while
+            # the second one waits. Settle that now, as the next tick would (_approved_in_flight),
+            # so that the tour ends in the session's next turn and a visitor is not held up to
+            # one more interval behind it, which can be longer than the visitor's reply may wait.
+            self._approved_in_flight(governor)
         if (generation and desk.busy() and self.pending_dm is None and self.pending_linktest is None
                 and not touring and not self.retrying
-                # A directed reply's flood stands by until its receipt time runs out.
+                # The flood that may follow a reply stands by until the receipt time runs out.
                 and not isinstance(getattr(governor, "standby", None), dict)
                 and not self._approved_in_flight(governor)):
             # step() expires outstanding replies before sending the next one.

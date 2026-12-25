@@ -19,7 +19,7 @@ from mesh_edge import chat, features, visitors
 from mesh_edge import live_openhop as client
 from mesh_edge.commands import Commands
 from mesh_edge.config import VISITOR_LIMITS, VISITOR_STAGES, Config
-from mesh_edge.governor import Governor
+from mesh_edge.governor import DEFER_SECONDS, Governor
 from mesh_edge.linktest import LinkTest
 from mesh_edge.linktest_shadow import Shadow
 from mesh_edge.live_help import ACK_WINDOW, BUSY, FLOODS_ALL, STRAINED, LiveHelp
@@ -27,7 +27,7 @@ from mesh_edge.pilot import REQUEST_GRACE_SECONDS, PilotSession
 from mesh_edge.storage import connect
 from mesh_edge.tour import GAP_SECONDS, follow_up_id
 from mesh_edge.visitors import MAX_WAITING, WAIT, WAIT_SECONDS, VisitorDesk
-from tests.test_live_commands import RequestTransport
+from tests.test_live_commands import FloodingTransport, RequestTransport
 from tests.test_live_help import CONSOLE, HANDSET, OTHER
 from tests.test_tour import CAPITALS, REAL
 
@@ -47,7 +47,12 @@ def config(**changes):
 
 
 class VisitorTransport(RequestTransport):
-    """Quotes and hands over like the station: the approved handset as before, a visitor by its own key."""
+    """Quotes and hands over like the station: the approved handset as before, a visitor by its own key.
+
+    far: the visitor's radio is six or more relays away. As at the station, the quote for a flood
+    that is a reply's first transmission then says that one more may follow it (flood_again),
+    and no other quote says so.
+    """
 
     def __init__(self, clock):
         super().__init__(clock)
@@ -58,6 +63,8 @@ class VisitorTransport(RequestTransport):
         self.sent = []
         self.stamps = []
         self.tag = 5000
+        self.far = False
+        self.later = set()                       # flood ids that are a reply's second transmission
 
     def answers_visitor(self, key):
         return self.visitors_negotiated == "open" or (
@@ -67,16 +74,22 @@ class VisitorTransport(RequestTransport):
         if not visitor:
             return super().quote(key, text, timestamp, request_id=request_id)
         self.asked.append((key, text, request_id))
+        if not flood_fallback:
+            self.later.add(pilot_requests.flood_retry_id(request_id))
         if self.refusals:
             return {"learned_directed": False, "refusal": self.refusals.pop(0)}
         self.tag += 1
+        again = {"flood_again": True} if flood_fallback and self.far and request_id not in self.later else {}
         return {"estimated_ms": 460, "local_tx_pct": 3.0, "learned_directed": not flood_fallback, "resources_ok": True,
                 "is_flood": flood_fallback, "flood_fallback": flood_fallback,
-                "queue_clear": True, "expected_ack": self.tag, "observed_at": self.clock(), **self.overrides}
+                "queue_clear": True, "expected_ack": self.tag, "observed_at": self.clock(), **self.overrides, **again}
 
     def send_directed(self, key, text, timestamp, quote, *, request_id, visitor=False, flood_fallback=False):
         if not visitor:
             return super().send_directed(key, text, timestamp, quote, request_id=request_id)
+        if not flood_fallback:
+            # A flood that follows this directed reply is the reply's second transmission.
+            self.later.add(pilot_requests.flood_fallback_id(request_id))
         self.sent.append((key, text, request_id, quote["expected_ack"]))
         self.stamps.append(timestamp)
         return {"sent": True, "expected_ack": quote["expected_ack"], "is_flood": flood_fallback,
@@ -154,6 +167,9 @@ class Settings(unittest.TestCase):
         self.assertLess(visitors.TOUR_SECONDS, pilot_requests.FOLLOW_UP_SECONDS)
         self.assertEqual(visitors.GRACE_SECONDS, REQUEST_GRACE_SECONDS)
         self.assertEqual(features.VISITOR_UNSURE_LEAD, prompt.UNSURE_LEAD)
+        # The station offers a reply's second flood only while the desk would still ask for it,
+        # so it holds the desk's number (tests/test_tour.py compares the approved handset's).
+        self.assertEqual(pilot_requests.WORKER_HOLD, WAIT_SECONDS)
 
 
 class Commissioning(unittest.TestCase):
@@ -393,6 +409,25 @@ class DeskCase(unittest.TestCase):
         self.assertTrue(self.ack())
         return reply
 
+    def flooded(self, text="LLM PING", key=VISITOR, far=True, **fields):
+        """A message whose reply goes out as a flood in place of the directed packet, with no
+        receipt yet. The station refuses the directed quote and offers the flood, as it does
+        with no way back to the person or with one of six relays or more (FAR_RELAYS in
+        deploy/live/pilot_requests.py). far: the person is that far away, so the station says
+        that this flood may be followed by one more. Returns the message's request id and the reply."""
+        asked = len(self.transport.asked)
+        self.transport.refusals, self.transport.far = [visitors.NO_ROUTE], far
+        decision, reply = self.say(text, key, **fields)
+        self.assertEqual(decision, "IN_FLIGHT", text or fields.get("question"))
+        original = self.transport.asked[asked][2]
+        self.assertEqual(self.transport.sent[-1][:3], (key, reply, pilot_requests.flood_fallback_id(original)))
+        return original, reply
+
+    def transmissions(self, key=VISITOR):
+        """What the ledger holds of one person, oldest first: the kind and the state of each transmission."""
+        return [tuple(row) for row in self.db.execute(
+            "SELECT kind, state FROM visitor_replies WHERE ref=? ORDER BY created", (self.desk._ref(key),))]
+
     def counts(self):
         return self.desk.status()["today"]
 
@@ -456,6 +491,22 @@ class GuestChatDesk(DeskCase):
         for secret in (VISITOR, "purple horse", "dances on the moon"):
             self.assertNotIn(secret, self.stored())
             self.assertNotIn(secret, json.dumps(self.desk.status()))
+
+    def test_a_model_answer_flooded_first_is_flooded_again_without_asking_the_model_again(self):
+        self.answered(question="chat on")
+        future = self.model.submit.return_value = Future()
+        self.assertEqual(self.say(question="Imagine a purple horse"), (None, None))
+        future.set_result("It dances on the moon.")
+        self.transport.refusals, self.transport.far = [visitors.NO_ROUTE], True
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        original = self.transport.asked[-2][2]
+        self.now += ACK_WINDOW
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        # The second flood carries the words the model gave for the first.
+        self.assertEqual([sent[1:3] for sent in self.transport.sent[-2:]],
+                         [("AI: It dances on the moon.", pilot_requests.flood_fallback_id(original)),
+                          ("AI: It dances on the moon.", pilot_requests.flood_retry_id(original))])
+        self.assertEqual(self.model.submit.call_count, 1)
 
     def test_privacy_and_station_commands_bypass_the_model(self):
         self.answered(question="chat on")
@@ -902,6 +953,592 @@ class Desk(DeskCase):
         self.now += ACK_WINDOW + 1
         self.assertIsNone(self.desk.step())
         self.assertNotIn("reply_floods", self.counts())
+
+    def test_a_directed_reply_and_its_one_flood_are_followed_by_nothing(self):
+        """A reply goes out twice at most. For a directed reply the second time is its one flood,
+        and nothing follows that. It was so before a flooded reply could be flooded again."""
+        self.assertEqual(self.say("LLM PING")[0], "IN_FLIGHT")
+        text, original = self.transport.sent[-1][1:3]
+        flood = pilot_requests.flood_fallback_id(original)
+        self.now += ACK_WINDOW
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertEqual(self.transport.sent[-1][:3], (VISITOR, text, flood))
+        self.assertEqual(self.transmissions(), [("reply", "UNKNOWN_DELIVERY"), ("resend", "IN_FLIGHT")])
+        # Nothing stands behind a flood that followed another transmission.
+        self.assertFalse(self.desk.busy())
+        # Its receipt never comes either. Nothing more is sent, or even asked for, in the time
+        # the message has or after it.
+        for _ in range(WAIT_SECONDS + ACK_WINDOW):
+            self.now += 1
+            self.assertIsNone(self.desk.step())
+        self.assertEqual(self.transmissions(), [("reply", "UNKNOWN_DELIVERY"), ("resend", "UNKNOWN_DELIVERY")])
+        self.assertEqual([call[2] for call in self.transport.asked], [original, flood])
+        self.assertEqual((len(self.transport.sent), self.floods(), self.counts()["reply_floods"]), (2, 1, 1))
+
+    def test_a_reply_flooded_first_is_flooded_once_more_with_the_same_words_and_then_left(self):
+        """A flood that went out in place of the directed packet is the reply's first
+        transmission. With no receipt it gets the second one, as a flood too, and that is all."""
+        original, text = self.flooded()
+        first, again = pilot_requests.flood_fallback_id(original), pilot_requests.flood_retry_id(original)
+        # The first flood is the answer itself, as the directed reply would have been.
+        self.assertEqual(self.transmissions(), [("reply", "IN_FLIGHT")])
+        # While its receipt may still come, nothing more goes out.
+        self.now += ACK_WINDOW - 1
+        self.assertIsNone(self.desk.step())
+        self.now += 1
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        # The same words and the same timestamp, under the second flood's own request id.
+        self.assertEqual(self.transport.sent[-1][:3], (VISITOR, text, again))
+        self.assertEqual(self.transport.stamps, [self.transport.stamps[0]] * 2)
+        self.assertEqual(self.transport.asked,
+                         [(VISITOR, text, original), (VISITOR, text, first), (VISITOR, text, again)])
+        # It is the answer sent again, no second answer, and the first flood stays unconfirmed.
+        self.assertEqual(self.transmissions(), [("reply", "UNKNOWN_DELIVERY"), ("resend", "IN_FLIGHT")])
+        # Nothing ever follows a second transmission. Nothing stands behind this flood, and
+        # with no receipt for it either nothing more is sent or asked for.
+        self.assertFalse(self.desk.busy())
+        for _ in range(WAIT_SECONDS + ACK_WINDOW):
+            self.now += 1
+            self.assertIsNone(self.desk.step())
+        self.assertEqual(self.transmissions(), [("reply", "UNKNOWN_DELIVERY"), ("resend", "UNKNOWN_DELIVERY")])
+        self.assertEqual((len(self.transport.sent), len(self.transport.asked)), (2, 3))
+        self.assertEqual((self.floods(), self.counts()["reply_floods"]), (2, 2))
+
+
+    def test_a_reply_flooded_first_is_flooded_once_more_only_when_the_stations_quote_says_so(self):
+        """The station keeps a second flood only for a radio six or more relays away, and says so
+        in its quote for the first flood (flood_again). Without exactly that the desk keeps none:
+        the reply is one transmission against the person's limits, as it was before."""
+        for key, said, kept in ((VISITOR, True, True), (SECOND, None, False), (OTHER, False, False),
+                                ("f6" * 32, 1, False), ("07" * 32, "true", False)):
+            with self.subTest(flood_again=said):
+                self.transport.overrides = {} if said is None else {"flood_again": said}
+                original, text = self.flooded(key=key, far=False)
+                self.assertEqual(self.desk.busy(), kept)
+                self.now += ACK_WINDOW
+                self.assertEqual(self.desk.step(), "IN_FLIGHT" if kept else None)
+                kinds = [("reply", "UNKNOWN_DELIVERY")] + [("resend", "IN_FLIGHT")] * kept
+                self.assertEqual(self.transmissions(key), kinds)
+                self.assertEqual([sent[2] for sent in self.transport.sent if sent[0] == key],
+                                 [pilot_requests.flood_fallback_id(original)]
+                                 + [pilot_requests.flood_retry_id(original)] * kept)
+                # Nothing stands behind a second transmission, whatever its quote said.
+                self.assertFalse(self.desk.busy())
+                self.now += WAIT_SECONDS
+                self.assertIsNone(self.desk.step())
+
+    def test_a_visitors_second_flood_is_not_held_to_the_spacing_between_replies_to_the_approved_handset(self):
+        """The spacing between replies is the approved handset's rule. A visitor's reply was
+        never held to it, and the flood that follows a visitor's flooded reply is not either:
+        with the shipped minute it goes out at its time, as it does with no spacing."""
+        self.cfg.dm_cooldown_seconds = None
+        self.assertEqual(self.cfg.effective_dm_cooldown, 60)
+        original, text = self.flooded()
+        self.now += ACK_WINDOW - 1
+        self.assertIsNone(self.desk.step())
+        self.now += 1
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertEqual(self.transport.sent[-1][:3], (VISITOR, text, pilot_requests.flood_retry_id(original)))
+        self.assertEqual(self.transmissions(), [("reply", "UNKNOWN_DELIVERY"), ("resend", "IN_FLIGHT")])
+        self.assertEqual((len(self.transport.sent), self.floods(), self.counts()["reply_floods"]), (2, 2, 2))
+
+    def test_the_welcome_behind_a_flooded_reply_ends_when_its_second_flood_goes_out(self):
+        original, text = self.flooded(follow_ups=2)
+        # It is the first reply to the message, and the welcome waits for its receipt.
+        self.assertEqual(self.desk.status()["welcomes_under_way"], 1)
+        self.now += ACK_WINDOW
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertEqual(self.transport.sent[-1][:3], (VISITOR, text, pilot_requests.flood_retry_id(original)))
+        # That receipt did not come. Nothing more than the reply itself is sent to a handset
+        # that may not be hearing.
+        self.assertEqual(self.desk.status()["welcomes_under_way"], 0)
+        # The second flood is the same reply again: its receipt confirms it and starts nothing.
+        self.assertTrue(self.ack())
+        for _ in range(WAIT_SECONDS):
+            self.now += 1
+            self.assertIsNone(self.desk.step())
+        self.assertEqual(len(self.transport.sent), 2)
+        self.assertEqual(self.transmissions(), [("reply", "UNKNOWN_DELIVERY"), ("resend", "ACKNOWLEDGED")])
+        # The welcome was not given, so it is still owed to that person.
+        self.assertIsNone(self.desk.ledger.welcomed(self.desk._ref(VISITOR)))
+        counts = self.counts()
+        self.assertEqual((counts["welcomes"], counts["welcomes_stopped"]), (1, 1))
+        self.assertNotIn("welcome_messages", counts)
+
+    def test_a_receipt_in_time_for_the_first_flood_leaves_nothing_to_flood_again(self):
+        original, _ = self.flooded()
+        self.now += ACK_WINDOW - 1
+        self.assertTrue(self.ack())
+        # The reply arrived. Nothing stands by for it any longer, and nothing more is asked for or sent.
+        self.assertFalse(self.desk.busy())
+        for _ in range(WAIT_SECONDS):
+            self.now += 1
+            self.assertIsNone(self.desk.step())
+        self.assertEqual(self.transmissions(), [("reply", "ACKNOWLEDGED")])
+        self.assertEqual([call[2] for call in self.transport.asked],
+                         [original, pilot_requests.flood_fallback_id(original)])
+        self.assertEqual((self.floods(), self.counts()["reply_floods"]), (1, 1))
+
+    def test_a_late_receipt_for_the_first_flood_withdraws_the_second_and_confirms_nothing(self):
+        self.flooded()
+        tag = self.transport.sent[-1][3]
+        # The radio is busy when the second flood comes due, so it stands by a little longer.
+        self.now += ACK_WINDOW + 2
+        self.transport.refusals = [BUSY]
+        self.assertEqual(self.desk.step(), WAIT)
+        self.assertTrue(self.desk.busy())
+        # Now the first flood's receipt comes, after its time. The reply did arrive, so it is
+        # not flooded again. What was recorded stays as it was: unconfirmed.
+        self.assertFalse(self.desk.acknowledge(tag))
+        self.assertFalse(self.desk.busy())
+        for _ in range(WAIT_SECONDS):
+            self.now += 1
+            self.assertIsNone(self.desk.step())
+        self.assertEqual(self.transmissions(), [("reply", "UNKNOWN_DELIVERY")])
+        self.assertEqual(len(self.transport.sent), 1)
+        self.assertNotIn("acknowledged", self.counts())
+        # A receipt that comes when the second flood has gone out changes nothing either. The
+        # second flood's own receipt confirms the second flood, and only that.
+        self.now += 700
+        self.flooded("MESH", SECOND)
+        tag = self.transport.sent[-1][3]
+        self.now += ACK_WINDOW
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertFalse(self.desk.acknowledge(tag))
+        self.assertEqual(self.transmissions(SECOND), [("reply", "UNKNOWN_DELIVERY"), ("resend", "IN_FLIGHT")])
+        self.assertTrue(self.ack())
+        self.assertEqual(self.transmissions(SECOND), [("reply", "UNKNOWN_DELIVERY"), ("resend", "ACKNOWLEDGED")])
+        self.assertEqual(self.counts()["acknowledged"], 1)
+
+    def test_a_receipt_from_before_the_first_flood_went_out_withdraws_nothing(self):
+        original, _ = self.flooded()
+        tag = self.transport.sent[-1][3]
+        # The same tag heard before this flood was reserved is an older packet's receipt. One
+        # with an arrival time later than now, or with none that can be read, is nobody's.
+        for arrival in (self.now - 0.1, self.now + 0.1, True, "now", float("nan"), float("inf")):
+            self.assertFalse(self.desk.acknowledge(tag, arrival))
+        self.assertEqual(self.transmissions(), [("reply", "IN_FLIGHT")])
+        self.now += ACK_WINDOW
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertEqual(self.transport.sent[-1][2], pilot_requests.flood_retry_id(original))
+        self.assertEqual(self.counts()["reply_floods"], 2)
+
+    def test_a_newer_message_or_a_leave_ends_that_persons_second_flood_and_nobody_elses(self):
+        """Anything new from a person takes the place of what waited for them. A second flood is
+        one of those things. It is over when the message arrives, not when its answer goes out."""
+        answers = (("HELP", features.visitor_help(self.cfg)), ("LEAVE", features.VISITOR_LEFT))
+        for number, (text, answer) in enumerate(answers):
+            writer, other = (f"{n:02x}" * 32 for n in (0xc4 + 2 * number, 0xc5 + 2 * number))
+            mine, _ = self.flooded("LLM PING", writer)
+            theirs, words = self.flooded("MESH", other)
+            # The person writes again while their flooded reply waits for its receipt. The radio
+            # is busy, so the new answer is still waiting when the second flood would be due.
+            self.transport.refusals = [BUSY]
+            self.assertEqual(self.say(text, writer), (WAIT, None))
+            self.assertEqual(list(self.desk.fallbacks), [other])
+            self.now += ACK_WINDOW
+            self.transport.refusals = [BUSY]
+            self.assertEqual(self.desk.step(), WAIT)
+            # The other person's second flood is not touched, and goes out as it would have.
+            self.assertEqual(self.desk.step(), "IN_FLIGHT")
+            self.assertEqual(self.transport.sent[-1][:3], (other, words, pilot_requests.flood_retry_id(theirs)))
+            self.assertIsNone(self.desk.step())
+            # The new message gets its answer when the radio is free. Nothing else goes to its sender.
+            self.now += visitors.RETRY_SECONDS
+            self.assertEqual(self.desk.step(), "IN_FLIGHT")
+            self.assertEqual(self.transport.sent[-1][:2], (writer, answer))
+            self.assertTrue(self.ack())
+            self.assertIsNone(self.desk.step())
+            self.assertNotIn(pilot_requests.flood_retry_id(mine), [call[2] for call in self.transport.asked])
+            self.now += 700
+
+    def test_a_leave_that_came_too_late_to_answer_and_the_operators_deletion_end_a_second_flood_too(self):
+        """What is kept about a person goes at once, and with it what waits for them. A second
+        flood sent afterwards would be written down under that person again."""
+        endings = (lambda key: self.desk.stale(self.message("LEAVE", key)), self.desk.forget)
+        for number, forget in enumerate(endings):
+            key = f"{0xe0 + number:02x}" * 32
+            self.flooded("MESH", key)
+            sent = len(self.transport.sent)
+            forget(key)
+            self.assertFalse(self.desk.busy())
+            for _ in range(WAIT_SECONDS):
+                self.now += 1
+                self.assertIsNone(self.desk.step())
+            self.assertEqual(len(self.transport.sent), sent)
+            # The one flood that went out is kept as a time and its airtime, with nobody to it.
+            self.assertEqual(self.transmissions(key), [])
+            self.assertNotIn(self.desk._ref(key), self.stored())
+            self.now += 700
+        self.assertEqual((self.counts()["forgotten"], self.counts()["reply_floods"]), (2, 2))
+
+    def test_a_leave_confirmation_flooded_first_is_flooded_once_more_and_stays_without_the_person(self):
+        """The line that confirms a LEAVE is a reply like any other, and goes out twice at most.
+        Each time it is recorded without the person, as it always was."""
+        self.answered("HELP")
+        ref = self.desk._ref(VISITOR)
+        self.transport.refusals, self.transport.far = [visitors.NO_ROUTE], True
+        self.assertEqual(self.say("LEAVE"), ("IN_FLIGHT", features.VISITOR_LEFT))
+        original = self.transport.asked[-2][2]
+        self.assertEqual(self.transport.sent[-1][2], pilot_requests.flood_fallback_id(original))
+        self.now += ACK_WINDOW
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertEqual(self.transport.sent[-1][:3],
+                         (VISITOR, features.VISITOR_LEFT, pilot_requests.flood_retry_id(original)))
+        # Twice at most, like any reply.
+        for _ in range(WAIT_SECONDS):
+            self.now += 1
+            self.assertIsNone(self.desk.step())
+        self.assertEqual(len(self.transport.sent), 3)
+        # A time and its airtime, twice. Nothing on disk says whose they were.
+        self.assertEqual([tuple(row) for row in self.db.execute(
+            "SELECT ref, kind, state FROM visitor_replies WHERE kind='leave' ORDER BY created")],
+            [(None, "leave", "UNKNOWN_DELIVERY")] * 2)
+        self.assertNotIn(ref, self.stored())
+        # With the answer before the LEAVE that is three transmissions for all visitors. Two were floods.
+        self.assertEqual((self.desk.ledger.pool(self.now)[:3], self.floods()), ((3, 3, 1380), 2))
+
+    def test_a_disconnect_the_stop_switch_and_the_pause_end_every_second_flood(self):
+        def rearm():
+            # Stopped and armed again while they stood by: arming does not revive them.
+            self.gov.kill()
+            self.live.arm()
+
+        def pause():
+            self.desk.pause(True)
+            self.desk.pause(False)
+
+        for number, ending in enumerate((self.desk.disconnected, rearm, pause)):
+            first, second = (f"{n:02x}" * 32 for n in (0xd0 + 2 * number, 0xd1 + 2 * number))
+            self.flooded("LLM PING", first)
+            self.flooded("MESH", second)
+            self.assertTrue(self.desk.busy())
+            ending()
+            # The station would still quote and hand over a second flood that was left standing.
+            sent, asked = len(self.transport.sent), len(self.transport.asked)
+            for _ in range(WAIT_SECONDS):
+                self.now += 1
+                self.assertIsNone(self.desk.step())
+            self.assertEqual((len(self.transport.sent), len(self.transport.asked)), (sent, asked))
+            self.assertFalse(self.desk.busy())
+            self.now += 700
+        self.assertEqual(self.counts()["reply_floods"], 6)
+
+    def test_both_floods_of_one_reply_are_two_transmissions_and_one_answer(self):
+        ref = self.desk._ref(VISITOR)
+        self.flooded("MESH")
+        self.now += ACK_WINDOW
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        # Two transmissions, for the person's ten minutes, the limits for all visitors and
+        # the airtime. One message answered, for the person's day, and one answer sent again.
+        self.assertEqual(self.desk.ledger.own(ref, self.now), (2, 1))
+        self.assertEqual(self.desk.ledger.sent(ref, self.now), (2, 2))
+        self.assertEqual(self.desk.ledger.resent(ref, self.now), (1, 1))
+        self.assertEqual(self.desk.ledger.pool(self.now)[:3], (2, 2, 920))
+        # Both are floods, in the count the worker keeps of everybody's flooded replies.
+        self.assertEqual((self.floods(), self.counts()["reply_floods"]), (2, 2))
+        # Each of these limits is held to. With room for two transmissions to all visitors in
+        # ten minutes, or in a day, or with airtime for two, the next person gets nothing.
+        self.set_limits(all_per_10m=2)
+        self.assertEqual(self.say("HELP", SECOND), ("all visitors limit", None))
+        self.now += 601
+        self.set_limits(all_per_day=2)
+        self.assertEqual(self.say("HELP", SECOND), ("all visitors limit", None))
+        self.set_limits()
+        self.cfg = self.gov.config = self.cfg.updated({"airtime_budget_ms": 1000})
+        self.assertEqual(self.say("HELP", SECOND), ("airtime budget", None))
+        self.assertEqual(len(self.transport.sent), 2)
+
+    def test_a_second_flood_is_an_answer_sent_again_for_a_guests_day(self):
+        """A guest gets half as many answers sent again in a day as answers (Ledger.refusal).
+        A reply's second flood is one of those. Its first flood is the answer."""
+        self.set_limits(per_10m=4, per_day=4, all_per_10m=20)
+        ref = self.desk._ref(VISITOR)
+
+        def unconfirmed():
+            """One message whose reply is flooded first and never confirmed: what became of
+            the second flood when its time came."""
+            self.flooded()
+            self.now += ACK_WINDOW
+            again = self.desk.step()
+            self.now += ACK_WINDOW
+            self.assertIsNone(self.desk.step())
+            # The next message comes when the ten minutes have passed, so only the day counts.
+            self.now += 700
+            return again
+
+        # A day's four answers get two second floods.
+        self.assertEqual([unconfirmed() for _ in range(4)],
+                         ["IN_FLIGHT", "IN_FLIGHT", "visitor limit", "visitor limit"])
+        self.assertEqual((self.desk.ledger.own(ref, self.now)[1], self.desk.ledger.resent(ref, self.now)[1]), (4, 2))
+        # The second floods took none of the day's answers, and the fifth message is one too many.
+        self.assertEqual(self.say("LLM PING"), ("visitor limit", None))
+        counts = self.counts()
+        self.assertEqual((counts["reply_floods"], counts["refused:visitor limit"]), (6, 3))
+
+    def test_a_second_flood_is_not_sent_past_the_persons_ten_minutes_or_a_full_count_of_floods(self):
+        # The third transmission to one radio in ten minutes is the last, flooded or not, and says so.
+        self.answered("LLM PING")
+        self.answered("LLM PING")
+        _, text = self.flooded()
+        self.assertTrue(text.endswith(" Reply limit reached. Wait 10m."), text)
+        asked = len(self.transport.asked)
+        self.now += ACK_WINDOW
+        self.assertEqual(self.desk.step(), "visitor limit")
+        self.assertFalse(self.desk.busy())
+        # The worker counts everybody's flooded replies together (FLOODS_ALL). Other people's
+        # fill that count while this reply's first flood waits for its receipt.
+        self.flooded("MESH", SECOND)
+        self.assertEqual(self.floods(FLOODS_ALL - 2), FLOODS_ALL)
+        self.now += ACK_WINDOW
+        self.assertEqual(self.desk.step(), "flood limit")
+        self.assertFalse(self.desk.busy())
+        # Neither second flood was asked of the station: the two questions since are the
+        # second person's reply and its first flood.
+        self.assertEqual(len(self.transport.asked), asked + 2)
+        # A first flood that is itself the last one the count allows has nothing standing behind it.
+        self.now += 700
+        self.assertEqual(self.floods(FLOODS_ALL - 1), FLOODS_ALL - 1)
+        self.flooded("HELP", OTHER)
+        self.assertFalse(self.desk.busy())
+        self.now += ACK_WINDOW
+        self.assertIsNone(self.desk.step())
+        counts = self.counts()
+        self.assertEqual((counts["reply_floods"], counts["refused:visitor limit"], counts["refused:flood limit"]),
+                         (3, 1, 1))
+
+    def test_a_second_flood_needs_room_with_all_visitors_and_in_the_airtime_like_any_transmission(self):
+        # Three transmissions to all visitors in ten minutes: a flooded reply, and two other
+        # people's answers while its receipt is awaited.
+        self.set_limits(all_per_10m=3)
+        self.flooded()
+        self.answered("HELP", SECOND)
+        self.answered("HELP", OTHER)
+        self.now += ACK_WINDOW
+        self.assertEqual(self.desk.step(), "all visitors limit")
+        self.assertFalse(self.desk.busy())
+        # A day's airtime for five transmissions, of which those three are spent. The fourth is
+        # a flooded reply and the fifth somebody else's answer, so none is left for the second flood.
+        self.now += 700
+        self.set_limits()
+        self.cfg = self.gov.config = self.cfg.updated({"airtime_budget_ms": 5 * 460})
+        self.flooded("MESH", "d9" * 32)
+        self.answered("HELP", "da" * 32)
+        self.now += ACK_WINDOW
+        self.assertEqual(self.desk.step(), "airtime budget")
+        self.assertFalse(self.desk.busy())
+        # Neither reply was flooded again, and nothing waits to be: five transmissions, two of them floods.
+        for _ in range(WAIT_SECONDS):
+            self.now += 1
+            self.assertIsNone(self.desk.step())
+        self.assertEqual((len(self.transport.sent), self.counts()["reply_floods"]), (5, 2))
+
+    def test_with_the_default_limits_a_reply_flooded_twice_leaves_room_for_one_more(self):
+        """Three transmissions to one radio in ten minutes. A reply and its second flood are two
+        of them, as a directed reply and its flood are, so the next message is still answered."""
+        ref = self.desk._ref(VISITOR)
+        self.assertEqual(self.cfg.visitor_limit("per_10m"), 3)
+        self.flooded()
+        self.now += ACK_WINDOW
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.now += ACK_WINDOW
+        self.assertIsNone(self.desk.step())
+        self.assertEqual(self.desk.ledger.own(ref, self.now), (2, 1))
+        # The answer to the next message is the last transmission of these ten minutes, and the
+        # one that can say so. (After an unconfirmed reply the warning is added only where it
+        # fits 43 bytes or the reply is a signup question or a page of mentions, as before:
+        # tests/test_visitor_inboxes.py reads it off the air.)
+        self.assertEqual(self.desk.ledger.limit_wait(ref, "reply", self.now, self.cfg, (), 0), ("Reply", 600))
+        self.assertEqual(self.say("HELP")[0], "IN_FLIGHT")
+        self.assertTrue(self.ack())
+        # A third message would be a fourth transmission. It costs no airtime.
+        self.assertEqual(self.say("HELP"), ("visitor limit", None))
+        self.assertEqual(len(self.transport.sent), 3)
+
+    def test_no_second_flood_stands_by_that_would_come_due_after_the_75_seconds(self):
+        """The desk asks for nothing later than 75 s after the message (WAIT_SECONDS), and the
+        station offers no second flood that could only be asked for later (WORKER_HOLD)."""
+        # The longest wait the station quotes a flood for its distance.
+        wait = pilot_requests.FLOOD_WAIT_MAX_MS // 1000
+        self.transport.overrides["timeout_ms"] = pilot_requests.FLOOD_WAIT_MAX_MS
+
+        def flooded_after(seconds, key):
+            """A reply the radio could not take until so long after its message, and then flooded."""
+            received = self.now
+            self.transport.refusals = [BUSY]
+            self.assertEqual(self.say("MESH", key), (WAIT, None))
+            self.now = received + seconds
+            self.transport.refusals, self.transport.far = [visitors.NO_ROUTE], True
+            self.assertEqual(self.desk.step(), "IN_FLIGHT")
+            return received
+
+        last = WAIT_SECONDS - wait
+        for key, seconds, due in ((VISITOR, 5, 5 + wait), (SECOND, last, WAIT_SECONDS), (OTHER, last + 1, None)):
+            received = flooded_after(seconds, key)
+            # A second flood stands by only if its time comes while it may still be asked for.
+            self.assertEqual(self.desk.busy(), due is not None, seconds)
+            sent, went = len(self.transport.sent), []
+            for second in range(seconds + 1, WAIT_SECONDS + wait):
+                self.now = received + second
+                if self.desk.step() is not None:
+                    went.append(second)
+            self.assertEqual(went, [due] if due else [], seconds)
+            self.assertEqual(len(self.transport.sent) - sent, len(went), seconds)
+            self.now += 700
+
+    def test_a_second_flood_the_station_is_not_ready_for_waits_and_then_goes(self):
+        original, text = self.flooded()
+        again = pilot_requests.flood_retry_id(original)
+        self.now += ACK_WINDOW
+        # By the station's clock the first flood's receipt may still come, or the handset's own
+        # later attempt of the message is still being repeated.
+        self.transport.refusals = ["receipt pending", "receipt pending"]
+        self.assertEqual(self.desk.step(), WAIT)
+        self.assertIsNone(self.desk.step())            # not due yet
+        self.now += visitors.RETRY_SECONDS
+        self.assertEqual(self.desk.step(), WAIT)
+        self.now += visitors.RETRY_SECONDS
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        # Asked for three times, each time as the second flood, and sent once.
+        self.assertEqual([call[1:] for call in self.transport.asked[2:]], [(text, again)] * 3)
+        self.assertEqual(self.transport.sent[1:], [(VISITOR, text, again, self.transport.sent[-1][3])])
+        self.assertEqual(len(set(self.transport.stamps)), 1)
+        self.assertEqual(self.transmissions(), [("reply", "UNKNOWN_DELIVERY"), ("resend", "IN_FLIGHT")])
+        self.assertEqual({name for name in self.counts() if name.startswith("refused")}, set())
+
+    def test_a_second_flood_the_station_keeps_putting_off_is_given_up_when_the_75_seconds_are_over(self):
+        start = self.now
+        original, _ = self.flooded()
+        self.transport.refusals = ["receipt pending"] * WAIT_SECONDS
+        asked = {}
+        for second in range(2, WAIT_SECONDS + 2 * ACK_WINDOW):
+            self.now = start + second
+            self.desk.step()
+            asked[second] = len(self.transport.asked)
+        # While the message had time it was asked for again and again, always as the second flood.
+        self.assertGreater(asked[WAIT_SECONDS], asked[2 * ACK_WINDOW])
+        self.assertEqual({call[2] for call in self.transport.asked[2:]}, {pilot_requests.flood_retry_id(original)})
+        # After that the station is not asked once more, and the reply stays at its one flood.
+        self.assertEqual(asked[WAIT_SECONDS + 2 * ACK_WINDOW - 1], asked[WAIT_SECONDS])
+        self.assertEqual(len(self.transport.sent), 1)
+        self.assertFalse(self.desk.busy())
+
+    def test_a_second_flood_the_station_will_not_give_is_asked_for_once(self):
+        for number, refusal in enumerate(("flood fallback unavailable", "authenticated command consumed or expired")):
+            key = f"{0xd8 + number:02x}" * 32
+            original, _ = self.flooded("MESH", key)
+            self.now += ACK_WINDOW
+            self.transport.refusals = [refusal]
+            asked = len(self.transport.asked)
+            self.assertEqual(self.desk.step(), refusal)
+            # It follows a reply that went out, so there is nothing to go back to and wait for.
+            self.assertFalse(self.desk.busy())
+            for _ in range(WAIT_SECONDS):
+                self.now += 1
+                self.assertIsNone(self.desk.step())
+            self.assertEqual([call[2] for call in self.transport.asked[asked:]],
+                             [pilot_requests.flood_retry_id(original)])
+            self.assertEqual(self.transmissions(key), [("reply", "UNKNOWN_DELIVERY")])
+            self.assertEqual(self.counts()["refused:" + refusal], 1)
+            self.now += 700
+        # A first flood the station cannot give is another matter. The reply has not gone out
+        # yet, and the directed packet is tried after all.
+        asked = len(self.transport.asked)
+        self.transport.refusals = [visitors.NO_ROUTE, "flood fallback unavailable"]
+        self.assertEqual(self.say("MESH"), (WAIT, None))
+        self.now += visitors.RETRY_SECONDS
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        original = self.transport.asked[asked][2]
+        self.assertEqual([call[2] for call in self.transport.asked[asked:]],
+                         [original, pilot_requests.flood_fallback_id(original), original])
+        self.assertEqual(self.transport.sent[-1][2], original)
+        self.assertEqual(self.transmissions(), [("reply", "IN_FLIGHT")])
+        self.assertEqual(self.counts()["reply_floods"], 2)
+
+    def test_a_second_flood_the_station_took_back_is_asked_for_again_and_an_uncertain_one_is_not(self):
+        original, text = self.flooded()
+        first, again = pilot_requests.flood_fallback_id(original), pilot_requests.flood_retry_id(original)
+        self.now += ACK_WINDOW
+        self.transport.result = {"sent": False, "untransmitted": True, "reason": "local airtime changed"}
+        self.assertEqual(self.desk.step(), WAIT)
+        # Nothing was transmitted: its debit and its place in the count of floods are given back.
+        self.assertEqual((self.transmissions(), self.floods()), ([("reply", "UNKNOWN_DELIVERY")], 1))
+        self.transport.result = {}
+        self.now += visitors.RETRY_SECONDS
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        # It is the second flood that is asked for again. The reply itself is never started over.
+        self.assertEqual([call[1:] for call in self.transport.asked],
+                         [(text, original), (text, first), (text, again), (text, again)])
+        self.assertEqual(len(set(self.transport.stamps)), 1)
+        self.assertEqual((self.transmissions(), self.floods()),
+                         ([("reply", "UNKNOWN_DELIVERY"), ("resend", "IN_FLIGHT")], 2))
+        self.now += ACK_WINDOW
+        self.assertIsNone(self.desk.step())
+        self.assertFalse(self.desk.busy())
+        # An uncertain handoff may have been transmitted. It stays charged and is not repeated.
+        self.now += 700
+        self.flooded("MESH", SECOND)
+        self.now += ACK_WINDOW
+        self.transport.result = {"sent": False, "reason": "handoff unconfirmed"}
+        self.assertEqual(self.desk.step(), "UNKNOWN_DELIVERY")
+        self.transport.result = {}
+        sent = len(self.transport.sent)
+        for _ in range(WAIT_SECONDS):
+            self.now += 1
+            self.assertIsNone(self.desk.step())
+        self.assertEqual(len(self.transport.sent), sent)
+        self.assertEqual(self.transmissions(SECOND), [("reply", "UNKNOWN_DELIVERY"), ("resend", "UNKNOWN_DELIVERY")])
+        # And nothing stands behind a first flood whose own handoff was uncertain.
+        self.now += 700
+        self.transport.refusals = [visitors.NO_ROUTE]
+        self.transport.result = {"sent": False, "reason": "handoff unconfirmed"}
+        self.assertEqual(self.say("MESH", OTHER)[0], "UNKNOWN_DELIVERY")
+        self.transport.result = {}
+        self.assertFalse(self.desk.busy())
+        for _ in range(WAIT_SECONDS):
+            self.now += 1
+            self.assertIsNone(self.desk.step())
+        self.assertEqual(len(self.transport.sent), sent + 1)
+        self.assertEqual(self.transmissions(OTHER), [("reply", "UNKNOWN_DELIVERY")])
+
+    def test_a_flooded_reply_and_its_second_flood_wait_as_long_as_the_stations_quote_says(self):
+        """The station quotes a flood the time its receipt needs over the relays between the two
+        radios (flood_wait_ms in deploy/live/pilot_requests.py). The desk waits that long."""
+        self.set_limits(all_per_10m=12)
+        self.transport.overrides["timeout_ms"] = 30000
+        original, _ = self.flooded()
+        handed = self.now
+        # Ten seconds, the wait without a quote, mean nothing here: the reply is still awaited.
+        for seconds in (ACK_WINDOW, 2 * ACK_WINDOW, 29):
+            self.now = handed + seconds
+            self.assertIsNone(self.desk.step())
+            self.assertEqual(self.transmissions(), [("reply", "IN_FLIGHT")])
+        self.now = handed + 30
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertEqual(self.transport.sent[-1][2], pilot_requests.flood_retry_id(original))
+        # The second flood has the same time. A receipt 25 s after it went out is in time.
+        self.now += 25
+        self.assertIsNone(self.desk.step())
+        self.assertTrue(self.ack())
+        self.assertEqual(self.transmissions(), [("reply", "UNKNOWN_DELIVERY"), ("resend", "ACKNOWLEDGED")])
+        # The flood that follows a directed reply waits by its own quote as well.
+        self.transport.overrides.clear()
+        self.assertEqual(self.say("LLM PING", OTHER)[0], "IN_FLIGHT")
+        self.transport.overrides["timeout_ms"] = 30000
+        self.now += ACK_WINDOW
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.now += 25
+        self.assertIsNone(self.desk.step())
+        self.assertTrue(self.ack())
+        self.assertEqual(self.transmissions(OTHER), [("reply", "UNKNOWN_DELIVERY"), ("resend", "ACKNOWLEDGED")])
+        # And a receipt 25 s after a first flood confirms the reply. Nothing is flooded again,
+        # and the welcome follows as it follows any receipt in time.
+        original, _ = self.flooded("LLM PING", SECOND, follow_ups=2)
+        self.now += 25
+        self.assertIsNone(self.desk.step())
+        decision, sent = self.follow()
+        self.assertEqual((decision, sent[0][2]), ("IN_FLIGHT", follow_up_id(original, 1)))
+        self.assertEqual(self.transmissions(SECOND), [("reply", "ACKNOWLEDGED"), ("welcome", "IN_FLIGHT")])
 
     def test_a_relayed_reading_is_as_long_as_delivery_to_that_radio_allows(self):
         """LINKTEST.md: short until a reply is confirmed, shortest for ten minutes after one is not."""
@@ -1856,6 +2493,66 @@ class Session(DeskCase):
         return dict(type="dm", public_key=HANDSET, recipient_key=CONSOLE, verified=True,
                     request_id=f"{self.sequence:064x}", text=text, received_at=self.now)
 
+    # What the approved handset's station is asked for one message whose reply it floods in
+    # place of the directed packet, and then for the flood that follows without a receipt.
+    FLOODED = [("quote", "directed"), ("quote", "flood"), ("send", "flood")]
+    AGAIN = [("quote", "second flood"), ("send", "second flood")]
+    # And at a station that has a directed way back: for the directed reply, and then for the
+    # flood that follows that one without a receipt.
+    DIRECTED = [("quote", "directed"), ("send", "directed")]
+    AFTER = [("quote", "flood"), ("send", "flood")]
+
+    def far_handset(self, spacing, **flood):
+        """The same session at a station that has no directed way back to the approved handset,
+        which is six or more relays away: it refuses the directed quote for a reply to it,
+        floods the reply in its place and says that one more flood may follow
+        (tests.test_live_commands.FloodingTransport). Visitors are quoted as before.
+
+        spacing: the seconds between replies to one radio, None for the shipped minute.
+        flood: what the station's flood quotes carry besides, as they carry timeout_ms.
+        Returns the station that the handset's replies are asked of.
+        """
+        self.cfg.dm_cooldown_seconds = spacing
+        station = FloodingTransport(self.clock)
+        station.overrides, station.flood, station.far = {"refusal": "unknown route"}, flood, True
+        self.live = LiveHelp(self.gov, station, CONSOLE, mesh_summary=lambda: MESH)
+        self.session = PilotSession(self.transport, self.live, visitors=self.desk)
+        self.session.connected, self.session.generation = True, 1
+        self.session.drain()
+        return station
+
+    def far_reply(self, station):
+        """The approved handset writes, and its reply is flooded in the same pass (approved_writes)."""
+        return self.approved_writes(station, self.FLOODED)
+
+    def approved_writes(self, station, first):
+        """The approved handset writes, and its reply goes out in the same pass. first: what the
+        station is asked for that. Returns the message, and a function that tells what the
+        station has been asked for it so far, in order: the operation, and which transmission
+        of the reply it was for."""
+        event = self.approved("MESH")
+        # Its grace second is over (REQUEST_GRACE_SECONDS).
+        self.session.events.put_nowait((1, time.monotonic() - 1, event))
+        self.session.drain()
+        origin = event["request_id"]
+        names = {origin: "directed", pilot_requests.flood_fallback_id(origin): "flood",
+                 pilot_requests.flood_retry_id(origin): "second flood"}
+
+        def asked():
+            return [(operation, names[ident]) for operation, ident, _ in station.asked]
+
+        self.assertEqual((self.session.last_decision, asked()), ("IN_FLIGHT", first))
+        return event, asked
+
+    def approved_replies(self, start):
+        """The approved handset's ledger: the state of each transmission, and when it went out."""
+        rows = self.db.execute("SELECT state, created FROM delivery_transactions ORDER BY created").fetchall()
+        return [(state, created - start) for state, created in rows]
+
+    def refused(self):
+        """What was refused of the approved handset's replies: how often, by reason."""
+        return dict(self.db.execute("SELECT reason,n FROM suppression_counts"))
+
     def test_receipt_deadline_is_independent_of_the_five_second_dm_queue_age(self):
         self.session.drain()
         self.assertEqual(self.live.handle(self.approved()), "IN_FLIGHT")
@@ -1969,6 +2666,195 @@ class Session(DeskCase):
                          [("UNKNOWN_DELIVERY", 0), ("UNKNOWN_DELIVERY", ACK_WINDOW)])
         self.assertEqual(self.now - start, 2 * ACK_WINDOW)
         self.assertEqual([sent[:2] for sent in self.transport.sent], [(VISITOR, features.visitor_help(self.cfg))])
+
+    def held_for_one_receipt_time(self, wait, **flood):
+        """With a minute between replies to one radio, as shipped: a reply to the approved
+        handset is flooded first and gets no receipt. A visitor who wrote a second later is
+        answered when that flood's receipt time is over, and not later."""
+        station = self.far_handset(None, **flood)
+        self.assertEqual(self.cfg.effective_dm_cooldown, 60)
+        start = self.now
+        _, asked = self.far_reply(station)
+        # Nothing stands by behind the flood, and nothing is held for another try.
+        self.assertIsNone(self.gov.standby)
+        self.assertIsNone(self.gov.deferred)
+        self.assertFalse(self.session.retrying)
+        self.now += 1
+        self.deliver(self.message("HELP"))
+        while self.now < start + wait - 1:
+            self.now += 1
+            self.session.drain()
+            self.assertFalse(self.session.retrying)
+        self.assertEqual((self.transport.sent, self.desk.status()["waiting"]), ([], 1))
+        # The receipt time ends without a receipt, and the visitor is answered in that pass.
+        self.now += 1
+        self.session.drain()
+        self.assertEqual([sent[:2] for sent in self.transport.sent], [(VISITOR, features.visitor_help(self.cfg))])
+        answered = [row[0] - start for row in self.db.execute("SELECT created FROM visitor_replies")]
+        self.assertEqual(answered, [wait])
+        self.session.queue_receipt(dict(type="visitor_ack", tag=self.transport.sent[0][3], received_at=self.now))
+        # However long it is left, the station is asked for nothing more of the approved
+        # reply. Nothing was refused either: a second flood was never kept.
+        for _ in range(2 * int(DEFER_SECONDS)):
+            self.now += 1
+            self.session.drain()
+            self.assertFalse(self.session.retrying)
+        self.assertEqual((asked(), len(self.transport.sent)), (self.FLOODED, 1))
+        self.assertEqual((self.approved_replies(start), self.refused()), ([("UNKNOWN_DELIVERY", 0)], {}))
+        # What the operator reads is how the reply ended, not a refusal of a flood nobody was owed.
+        self.assertEqual(self.session.status()["last_decision"], "UNKNOWN_DELIVERY")
+        self.assertEqual(self.counts()["acknowledged"], 1)
+        self.assertIsNone(self.session.last_visitor_error)
+
+    def test_at_the_shipped_spacing_a_far_approved_reply_holds_a_visitor_for_one_receipt_time_and_no_longer(self):
+        # The station quoted no time for the flood: the worker waits its own ten seconds.
+        self.held_for_one_receipt_time(ACK_WINDOW)
+
+    def test_at_the_shipped_spacing_a_visitor_is_answered_behind_the_longest_wait_of_a_far_approved_reply(self):
+        # The longest receipt time the station quotes by distance, 45 s. The visitor wrote a
+        # second after the approved handset and is answered inside the 75 s a visitor's reply
+        # has. Behind a second flood held for the spacing, a minute after the first, and then
+        # awaited as long again, those 75 s would have run out.
+        longest = pilot_requests.FLOOD_WAIT_MAX_MS
+        self.assertLess(longest // 1000, WAIT_SECONDS - 1)
+        self.held_for_one_receipt_time(longest // 1000, timeout_ms=longest)
+
+    def test_with_no_spacing_a_far_approved_replys_second_flood_stands_by_and_a_visitor_waits_behind_it(self):
+        """As at the station the far radios were measured at: a reply that was flooded first
+        is flooded once more when no receipt comes, and a visitor waits for both receipt times."""
+        station = self.far_handset(0)
+        start = self.now
+        event, asked = self.far_reply(station)
+        # The second flood stands by. That is not a reply held for another try.
+        self.assertIsInstance(self.gov.standby, dict)
+        self.assertEqual(self.gov.standby["event"]["request_id"], pilot_requests.flood_retry_id(event["request_id"]))
+        self.assertIsNone(self.gov.deferred)
+        self.assertFalse(self.session.retrying)
+        self.now += 1
+        self.deliver(self.message("HELP"))
+        for second in range(2, 2 * ACK_WINDOW):
+            self.now = start + second
+            self.session.drain()
+            # The second flood goes out when the first one's receipt time is over. The visitor
+            # waits for the receipt time of that flood as well.
+            self.assertEqual((asked(), self.transport.sent),
+                             (self.FLOODED if second < ACK_WINDOW else self.FLOODED + self.AGAIN, []), second)
+        self.assertIsNone(self.gov.standby)
+        self.now = start + 2 * ACK_WINDOW
+        self.session.drain()
+        self.assertEqual([sent[:2] for sent in self.transport.sent], [(VISITOR, features.visitor_help(self.cfg))])
+        self.assertEqual(self.approved_replies(start), [("UNKNOWN_DELIVERY", 0), ("UNKNOWN_DELIVERY", ACK_WINDOW)])
+        self.assertEqual((asked(), self.refused()), (self.FLOODED + self.AGAIN, {}))
+
+    def test_a_far_approved_replys_second_flood_that_the_spacing_stops_is_dropped_and_the_visitor_goes_at_once(self):
+        """The operator sets a spacing while the second flood stands by. At its time the flood
+        is dropped and counted. It is not held for the spacing, so the visitor behind it is
+        answered in that pass and not a minute later."""
+        station = self.far_handset(0)
+        start = self.now
+        _, asked = self.far_reply(station)
+        self.assertIsInstance(self.gov.standby, dict)
+        self.now += 1
+        self.deliver(self.message("HELP"))
+        # As the service applies a change: a new configuration in place of the old one.
+        self.cfg = self.gov.config = self.cfg.updated({"dm_cooldown_seconds": 60})
+        for second in range(2, ACK_WINDOW):
+            self.now = start + second
+            self.session.drain()
+        self.assertEqual((self.transport.sent, self.desk.status()["waiting"]), ([], 1))
+        self.now = start + ACK_WINDOW
+        self.session.drain()
+        # Dropped: nothing stands by, nothing is held, and the session waits for no other try.
+        self.assertIsNone(self.gov.standby)
+        self.assertIsNone(self.gov.deferred)
+        self.assertFalse(self.session.retrying)
+        self.assertEqual((asked(), self.refused()), (self.FLOODED, {"user cooldown": 1}))
+        self.assertEqual([sent[:2] for sent in self.transport.sent], [(VISITOR, features.visitor_help(self.cfg))])
+        self.session.queue_receipt(dict(type="visitor_ack", tag=self.transport.sent[0][3], received_at=self.now))
+        for _ in range(2 * int(DEFER_SECONDS)):
+            self.now += 1
+            self.session.drain()
+        # Counted once, and the station was never asked for it.
+        self.assertEqual((asked(), self.refused(), len(self.transport.sent)), (self.FLOODED, {"user cooldown": 1}, 1))
+        self.assertEqual(self.approved_replies(start), [("UNKNOWN_DELIVERY", 0)])
+
+    def test_at_the_shipped_spacing_a_directed_approved_replys_flood_still_holds_a_visitor_for_the_minute(self):
+        """Unchanged for a near handset. This station has a directed way back to the approved
+        handset. The reply goes out directed and gets no receipt, and the flood that follows
+        it waits in the deferred slot until the minute between replies is over. A visitor who
+        wrote a second after the approved handset waits behind that flood and its receipt
+        time, and is still answered inside the 75 s that a visitor's reply has."""
+        station = self.far_handset(None)
+        station.overrides = {}                              # not far: it quotes the directed reply
+        minute = self.cfg.effective_dm_cooldown
+        self.assertEqual(minute, 60)
+        start = self.now
+        _, asked = self.approved_writes(station, self.DIRECTED)
+        self.now += 1
+        self.deliver(self.message("HELP"))
+        held = []
+        for second in range(2, minute + ACK_WINDOW):
+            self.now = start + second
+            self.session.drain()
+            if self.session.retrying:
+                held.append(second)
+                waiting = self.gov.deferred
+                self.assertEqual((waiting["cause"], waiting["due"] - start), ("user cooldown", minute))
+            self.assertEqual((asked(), self.transport.sent),
+                             (self.DIRECTED if second < minute else self.DIRECTED + self.AFTER, []), second)
+        # From the end of the directed reply's receipt time the flood was held for the spacing,
+        # and it went out when the minute was over.
+        self.assertEqual(held, list(range(ACK_WINDOW, minute)))
+        self.now = start + minute + ACK_WINDOW
+        self.session.drain()
+        self.assertEqual([sent[:2] for sent in self.transport.sent], [(VISITOR, features.visitor_help(self.cfg))])
+        self.assertLess(self.now - (start + 1), WAIT_SECONDS)
+        self.assertEqual(self.approved_replies(start), [("UNKNOWN_DELIVERY", 0), ("UNKNOWN_DELIVERY", minute)])
+        self.assertEqual((asked(), self.refused()), (self.DIRECTED + self.AFTER, {}))
+
+    def test_a_visitors_second_flood_stands_aside_for_the_approved_handset_and_then_goes(self):
+        """The flood that stands behind a flooded reply is a visitor's transmission like any
+        other: it is not offered to the radio while the approved handset waits for a receipt."""
+        self.session.drain()
+        start = self.now
+        self.transport.refusals, self.transport.far = [visitors.NO_ROUTE], True
+        self.deliver(self.message("HELP"))
+        self.now += 1.1
+        self.session.drain()
+        original = self.transport.asked[0][2]
+        self.assertEqual([sent[2] for sent in self.transport.sent], [pilot_requests.flood_fallback_id(original)])
+        # The approved handset writes while the visitor's flood is still awaited.
+        self.now = start + ACK_WINDOW - 1
+        self.assertEqual(self.live.handle(self.approved()), "IN_FLIGHT")
+        tag = self.transport.handoffs[-1][2]
+        # The visitor's receipt time runs out two seconds later. The second flood is due, and stands aside.
+        for seconds in (2, 3, 4):
+            self.now = start + ACK_WINDOW + seconds
+            self.session.drain()
+            self.assertEqual(len(self.transport.sent), 1)
+        self.session.events.put_nowait((1, time.monotonic(), {"type": "ack", "tag": tag}))
+        self.session.drain()
+        self.assertEqual(self.session.status()["last_delivery_state"], "ACKNOWLEDGED")
+        # The approved handset waits for nothing now, and the second flood goes out under its own request id.
+        self.assertEqual([sent[2] for sent in self.transport.sent[1:]], [pilot_requests.flood_retry_id(original)])
+        self.assertIsNone(self.session.last_visitor_error)
+
+    def test_a_receipt_queued_in_time_ends_the_second_flood_however_late_the_loop_gets_to_it(self):
+        self.session.drain()
+        self.transport.refusals, self.transport.far = [visitors.NO_ROUTE], True
+        self.deliver(self.message("HELP"))
+        self.now += 1.1
+        self.session.drain()
+        self.assertTrue(self.desk.busy())
+        # The listener notes when the receipt arrived: a second after the flood went out.
+        self.session.queue_receipt(dict(type="visitor_ack", tag=self.transport.sent[0][3], received_at=self.now + 1))
+        # The loop is held up until long after the flood's receipt time. Receipts are settled
+        # before the desk steps, so no second flood goes out on what the ledger said before.
+        self.now += 25
+        self.session.drain()
+        self.assertEqual([row[0] for row in self.db.execute("SELECT state FROM visitor_replies")], ["ACKNOWLEDGED"])
+        self.assertEqual(len(self.transport.sent), 1)
+        self.assertFalse(self.desk.busy())
 
     def test_a_visitor_waits_while_the_approved_handsets_tour_is_under_way(self):
         from mesh_edge.tour import FollowUps

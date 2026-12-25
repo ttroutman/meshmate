@@ -19,15 +19,17 @@ What bounds it, all in code:
 
 - The approved handset comes first. A visitor's reply is offered to the radio only while
   the approved handset is waiting for nothing (mesh_edge/pilot.py). Each has its own
-  reply limits. A reply with no route, or with no receipt, is flooded once, as a companion
-  radio floods a DM. Flooded replies share a rolling limit across everyone.
+  reply limits. A reply with no route, to a radio six or more relays away, or with no
+  receipt, is flooded, as a companion radio floods a DM. A reply flooded first to a radio
+  that far away and left without a receipt is flooded once more, so a reply goes out twice
+  at most. Flooded replies share a rolling limit across everyone.
 - The limits (VISITOR_LIMITS in mesh_edge/config.py): per visitor in ten minutes and a day,
   all visitors together in ten minutes and a day, people answered for the first time in an
   hour and a day, welcomes started in an hour and a day. The last directed reply can give
   the wait time. Over a limit there is no extra transmission.
 - The station leaves at least a quarter of the repeater's transmit allowance unused for an
   initial reply and half for follow-ups (deploy/live/directed_reply.py). A relayed DM
-  can supply its own return path. Only a PING can get one fixed fallback flood.
+  can supply its own return path. A welcome's follow-ups are never flooded.
 - One reply waits per visitor, and one is in flight per visitor. A reply that cannot go out
   yet is tried again for WAIT_SECONDS and then dropped.
 - The stop switch, re-arming and a disconnect end everything that waits. `visitors pause`
@@ -74,7 +76,8 @@ from .linkiq import correlate
 from .linktest_facts import COMPACT_LIMIT, delivery
 from .live_help import (
     ACK_WINDOW, BUSY, STRAINED, ack_received_in_time, ack_wait, fresh, mark_reply_flood,
-    flood_fallback_id, reply_flood_allowed, quote_reason, release_reply_flood, send_reason, valid_tag,
+    flood_fallback_id, flood_retry_id, reply_flood_allowed, quote_reason, release_reply_flood, send_reason,
+    valid_tag,
 )
 from .storage import immediate
 from .tour import GAP_SECONDS, TOUR_SECONDS, follow_up_id
@@ -407,7 +410,7 @@ class VisitorDesk:
         self.linktest, self.context, self.mesh_summary, self.reference = linktest, context, mesh_summary, reference
         self.chat = GuestChat(chat) if chat is not None else None
         self.jobs = OrderedDict()       # visitor key -> the one reply waiting for them
-        self.fallbacks = {}                # confirmed directed handoffs eligible for one fallback
+        self.fallbacks = {}                # confirmed first handoffs that one flood may follow
         self.runs = OrderedDict()       # visitor key -> their welcome under way
         if visitor_wywo is None:
             visitor_wywo = self.config.visitor_wywo
@@ -1089,10 +1092,15 @@ class VisitorDesk:
         return decision
 
     @staticmethod
-    def _resend_job(job, due, text, stamp):
-        """The reply just handed off, to be flooded with the same words and timestamp if no receipt comes."""
+    def _resend_job(job, due, text, stamp, retry=False):
+        """The reply just handed off, to be flooded with the same words and timestamp if no receipt comes.
+
+        retry: what was handed off was a flood, sent in place of the directed reply. This is
+        the one more flood that may follow it.
+        """
         resend = {k: v for k, v in job.items() if k not in ("inference", "question", "deferred_consent")}
-        resend.update(request_id=flood_fallback_id(job["request_id"]), due=due, text=text, stamp=stamp, pages=[],
+        ident = (flood_retry_id if retry else flood_fallback_id)(job["request_id"])
+        resend.update(request_id=ident, due=due, text=text, stamp=stamp, pages=[],
                       recover=False, flood_fallback=True, cause=None)
         return resend
 
@@ -1174,7 +1182,7 @@ class VisitorDesk:
             text = self._with_limit_notice(ref, kind, now, holder, text, caps)
             if not text:
                 return self._note("no_reply"), None
-        # A resend keeps the directed reply's timestamp, as the phone app's retry does.
+        # A resend keeps the timestamp of the transmission it follows, as the phone app's retry does.
         timestamp = holder["stamp"] if resend else int(now)
         try:
             quote = transport.quote(key, text, timestamp, **scope)
@@ -1244,8 +1252,17 @@ class VisitorDesk:
                 handed = self.clock()
                 due = handed + self.waits[token]
                 self.waits[token] = due - now
-                if holder.get("recover") and not fallback and due <= deadline and reply_flood_allowed(db, handed):
-                    self.fallbacks[key] = dict(self._resend_job(holder, due, text, timestamp),
+                # A reply goes out twice at most. The first time it is a directed packet, or
+                # a flood in its place. The second time it is a flood, if no receipt comes: after
+                # a directed packet always, after a flood where the station keeps one, which is
+                # for a radio six or more relays away (flood_again in its quote). A flood that
+                # is itself the second time carries the first one's token.
+                if fallback:
+                    again = "token" not in holder and quote.get("flood_again") is True
+                else:
+                    again = bool(holder.get("recover"))
+                if again and due <= deadline and reply_flood_allowed(db, handed):
+                    self.fallbacks[key] = dict(self._resend_job(holder, due, text, timestamp, retry=fallback),
                                                token=token, tag=tag, reserved_at=now)
             if fallback:
                 self._count("reply_floods")

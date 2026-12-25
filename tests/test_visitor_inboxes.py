@@ -1,9 +1,11 @@
 """Exercise the live WYWO visitor queue without submitting anything to a radio."""
 
+import re
 import unittest
 from unittest.mock import patch
 
-from mesh_edge import features
+from deploy.live import pilot_requests
+from mesh_edge import features, visitors
 from mesh_edge.live_help import ACK_WINDOW
 from mesh_edge.live_openhop import OpenHopPilot
 from tests.test_visitors import CONSOLE, HANDSET, REVIEW, SECOND, VISITOR, DeskCase, config
@@ -34,6 +36,17 @@ class VisitorMail(DeskCase):
                      visitor_alias="Lake", sender="Neighbor", timestamp=self.now, packet_id="ef" * 32,
                      text="@[Lake] " + text)
         return self.desk.collect(event)
+
+    def pair(self):
+        """Make VISITOR the approved handset's second radio, as WYWO PAIR on both radios does."""
+        with self.db:
+            self.cmd.wywo.register_mentions(HANDSET, self.cfg.users[HANDSET], self.now, initial_channels=("Public",))
+        invitation = self.desk.pair_command(
+            self.message(None, HANDSET, question="WYWO PAIR") | dict(type="linktest_live", via="dm"))
+        code = re.search(r"\bWYWO PAIR [0-9a-fA-F]{12}\b", invitation).group()
+        self.assertIn("YES", self.answered(question=code))
+        self.assertIn("Paired", self.answered("YES"))
+        self.assertEqual(self.desk._caps(VISITOR), visitors.owner_caps(self.cfg))
 
     def test_access_depends_on_station_policy_and_negotiation(self):
         self.assertFalse(config().visitor_wywo)
@@ -234,6 +247,156 @@ class VisitorMail(DeskCase):
         self.assertFalse(self.desk.jobs)
         self.assertFalse(self.desk.watches())
         self.assertNotIn("meet at seven", str(self.transport.sent))
+
+    def test_a_receipt_inside_a_flooded_replys_quoted_wait_opens_consent_and_advances_mail(self):
+        """The station quotes a far radio's flooded reply a longer wait for its receipt
+        (flood_wait_ms in deploy/live/pilot_requests.py). A receipt inside it is in time."""
+        self.set_limits(per_10m=6)
+        self.transport.overrides["timeout_ms"] = 30000
+        _, question = self.flooded("REG")
+        self.assertIn("YES in 10 min.", question)
+        # Past the ten seconds a reply waits without a quote, this one is still awaited.
+        self.now += 25
+        self.assertIsNone(self.desk.step())
+        self.assertEqual(self.transmissions(), [("reply", "IN_FLIGHT")])
+        self.assertTrue(self.ack())
+        # The question was delivered, so YES signs up.
+        self.assertIn("mentions only", self.answered("YES"))
+        self.assertEqual(self.desk.watches()[VISITOR], ["Public"])
+        # A page of mentions advances by such a receipt too.
+        self.assertEqual(self.post("a" * 120), "held")
+        page = self.cmd.wywo.retrieve(VISITOR, self.now)
+        self.assertIsNotNone(page.next_offset)
+        _, reply = self.flooded("?")
+        self.assertEqual(reply, page.text)
+        self.now += 25
+        self.assertIsNone(self.desk.step())
+        self.assertEqual(self.cmd.wywo.retrieve(VISITOR, self.now), page)
+        self.assertTrue(self.ack())
+        self.assertEqual(self.cmd.wywo.retrieve(VISITOR, self.now).held_offset, page.next_offset)
+        # Neither reply was flooded a second time.
+        self.assertEqual((len(self.transport.sent), self.counts()["reply_floods"]), (3, 2))
+
+    def test_a_receipt_after_a_flooded_replys_wait_withdraws_the_second_flood_and_delivers_nothing(self):
+        """A receipt later than the wait says the reply arrived, so it is not flooded again.
+        Nothing is confirmed after the fact: no consent, and no page of mentions read."""
+        self.set_limits(per_10m=6, all_per_10m=12)
+        self.transport.overrides["timeout_ms"] = 30000
+        self.flooded("REG")
+        # The approved handset holds the radio, so the second flood has not gone out yet when
+        # the receipt comes, a second late.
+        self.now += 31
+        self.assertFalse(self.ack())
+        self.assertFalse(self.desk.busy())
+        self.assertIsNone(self.desk.step())
+        self.assertEqual(self.transmissions(), [("reply", "UNKNOWN_DELIVERY")])
+        self.assertFalse(self.desk.receipts)
+        self.assertIn("No confirmed", self.answered("YES"))
+        self.assertFalse(self.desk.watches())
+        # The same for a page: it is not sent a second time, and it is still the page to read.
+        self.enroll()
+        self.assertEqual(self.post("a" * 120), "held")
+        page = self.cmd.wywo.retrieve(VISITOR, self.now)
+        self.flooded("?")
+        self.now += 31
+        self.assertFalse(self.ack())
+        self.assertIsNone(self.desk.step())
+        self.assertFalse(self.desk.busy())
+        self.assertEqual(self.cmd.wywo.retrieve(VISITOR, self.now), page)
+        self.assertEqual(self.counts()["reply_floods"], 2)
+
+    def test_a_question_or_a_page_that_needed_its_second_flood_counts_by_that_floods_receipt(self):
+        self.set_limits(per_10m=6)
+        _, question = self.flooded("REG")
+        self.now += ACK_WINDOW
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertEqual(self.transport.sent[-1][1], question)
+        # The same question again. Only its receipt is new, and that is the one that opens YES.
+        self.now += 3
+        self.assertTrue(self.ack())
+        self.assertEqual(self.transmissions(), [("reply", "UNKNOWN_DELIVERY"), ("resend", "ACKNOWLEDGED")])
+        self.assertIn("mentions only", self.answered("YES"))
+        self.assertEqual(self.desk.watches()[VISITOR], ["Public"])
+        # A page that went out twice advances once: by the second flood's receipt, and not by
+        # a late one for the first flood or by a second copy.
+        self.assertEqual(self.post("a" * 120), "held")
+        page = self.cmd.wywo.retrieve(VISITOR, self.now)
+        self.assertIsNotNone(page.next_offset)
+        self.flooded("?")
+        first = self.transport.sent[-1][3]
+        self.now += ACK_WINDOW
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.assertFalse(self.desk.acknowledge(first))
+        self.assertEqual(self.cmd.wywo.retrieve(VISITOR, self.now), page)
+        self.assertTrue(self.ack())
+        self.assertFalse(self.ack())
+        self.assertEqual(self.cmd.wywo.retrieve(VISITOR, self.now).held_offset, page.next_offset)
+
+    def test_a_second_flood_says_what_the_first_said_also_as_the_last_reply_of_the_ten_minutes(self):
+        """The station takes a second flood only with the words and the timestamp of the first.
+        The wait a last reply states is worked out for an answer, never for one sent again."""
+        self.assertEqual(self.cfg.visitor_limit("per_10m"), 3)
+        self.answered("HELP")
+        _, question = self.flooded("REG")
+        self.assertTrue(question.endswith("YES in 10 min."), question)
+        self.now += ACK_WINDOW
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        # The third transmission to this radio in ten minutes. A question first asked as the
+        # last reply of the ten minutes is put off (test_rounded_wait_must_leave_time_for_yes).
+        # This one is the same question again.
+        self.assertEqual(self.desk.ledger.own(self.desk._ref(VISITOR), self.now)[0], 3)
+        self.assertEqual(self.transport.sent[-1][1], question)
+        self.assertEqual(self.transport.stamps[-1], self.transport.stamps[-2])
+
+    def test_a_reply_flooded_twice_leaves_room_for_one_more_which_says_how_long_to_wait(self):
+        """Three transmissions to one radio in ten minutes by default. A reply flooded first and
+        its second flood are two, so the next reply is the last and carries the wait, as before."""
+        self.assertEqual(self.cfg.visitor_limit("per_10m"), 3)
+        self.flooded("LLM PING")
+        # Neither flood is confirmed.
+        self.now += ACK_WINDOW
+        self.assertEqual(self.desk.step(), "IN_FLIGHT")
+        self.now += ACK_WINDOW + 1
+        self.assertIsNone(self.desk.step())
+        self.now += 280
+        question = self.answered("REG")
+        self.assertIn("YES in 10 min.", question)
+        self.assertTrue(question.endswith(" Reply limit. Wait 5m."), question)
+        self.assertEqual(self.say("YES"), ("visitor limit", None))
+        self.now += 300
+        self.assertIn("mentions only", self.answered("YES"))
+
+    def test_the_owners_second_radio_gets_the_second_flood_under_the_owners_limits(self):
+        # A guest's numbers would end this at once: three transmissions in ten minutes, six for
+        # all visitors, and one answer sent again in a day.
+        self.set_limits(per_10m=3, per_day=2, all_per_10m=6)
+        self.cfg = self.gov.config = self.cfg.updated({"user_per_10m": 30, "global_per_10m": 7})
+        self.pair()
+        ledger, ref = self.desk.ledger, self.desk._ref(VISITOR)
+        # The pairing took two replies. What goes to the radio from here on is counted apart.
+        guests = ledger.pool(self.now)[:2]
+        self.assertEqual(ledger.sent(ref, self.now), (2, 2))
+        for sent in (4, 6):
+            original, words = self.flooded("MESH")
+            self.now += ACK_WINDOW
+            self.assertEqual(self.desk.step(), "IN_FLIGHT")
+            # The same second flood as anybody's: the same words and timestamp under its own id.
+            self.assertEqual(self.transport.sent[-1][:3], (VISITOR, words, pilot_requests.flood_retry_id(original)))
+            self.assertEqual(self.transport.stamps[-1], self.transport.stamps[-2])
+            self.now += ACK_WINDOW
+            self.assertIsNone(self.desk.step())
+            self.assertEqual((ledger.sent(ref, self.now), ledger.pool(self.now)[:2]), ((sent, sent), guests))
+        self.assertEqual(self.transmissions()[2:], [("reply", "UNKNOWN_DELIVERY"), ("resend", "UNKNOWN_DELIVERY")] * 2)
+        # The owner's ten minutes hold seven transmissions to this radio (global_per_10m). The
+        # seventh is a reply flooded first, and its second flood would be the eighth.
+        self.flooded("MESH")
+        self.now += ACK_WINDOW
+        self.assertEqual(self.desk.step(), "owner limit")
+        self.assertFalse(self.desk.busy())
+        self.assertEqual(ledger.sent(ref, self.now), (7, 7))
+        # None of it used the guests' limits. Its airtime counts for everyone, as all airtime does.
+        self.assertEqual(ledger.pool(self.now)[:3], (*guests, 7 * 460))
+        self.assertEqual((self.counts()["reply_floods"], self.counts()["refused:owner limit"]), (5, 1))
 
 
 class VisitorScope(unittest.TestCase):

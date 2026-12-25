@@ -10,7 +10,7 @@ from mesh_edge.governor import Governor
 from mesh_edge.live_help import ACK_WINDOW, BUSY, LiveHelp
 from mesh_edge.pilot import PilotSession
 from mesh_edge.storage import connect
-from tests.test_live_commands import RequestTransport
+from tests.test_live_commands import FloodingTransport, RequestTransport
 from tests.test_live_help import CONSOLE, HANDSET
 
 SWITCHED_OFF = "switched off on this station"
@@ -72,6 +72,39 @@ class ConsentDeliveryTests(unittest.TestCase):
 
     def links(self):
         return self.db.execute("SELECT count(*) FROM live_consent_prompts").fetchone()[0]
+
+    def flooding(self, **conf):
+        """The same bench at a station that also floods a reply when it is asked to, with no
+        spacing between replies, as where the far radios were measured. The person's radio is
+        six or more relays away, so a reply flooded first may be flooded once more."""
+        self.bench(dm_cooldown_seconds=0, **conf)
+        self.transport = FloodingTransport(self.clock)
+        self.transport.far = True
+        self.live = LiveHelp(self.gov, self.transport, CONSOLE, mesh_summary=lambda: "Local RX 6/min.")
+
+    def ask(self, text, *, flooded):
+        """Put one question, which has just gone out for the first time: directed, or as a flood in
+        its place because the station holds no way back. Returns the receipt tag of that copy."""
+        self.transport.overrides = {"refusal": "unknown route"} if flooded else {}
+        decision = self.live.handle(self.event(text))
+        if flooded:
+            self.assertEqual(decision, "DEFERRED")
+            decision = self.live.resume()[1]
+        self.assertEqual(decision, "IN_FLIGHT")
+        self.assertIn("YES", self.transport.handoffs[-1][1])
+        return self.transport.tag()
+
+    def linked(self):
+        """The receipt tags of the copies an answer is checked against. There is one at most."""
+        return [row[0] for row in self.db.execute(
+            "SELECT r.ack_tag FROM live_consent_prompts p JOIN live_help_receipts r USING(token)")]
+
+    def answer(self, wait):
+        """YES, sent `wait` seconds on, when the station has a way back. Returns what it is told."""
+        self.transport.overrides = {}
+        decision, sent = self.dm("YES", wait=wait)
+        self.assertEqual(decision, "IN_FLIGHT")
+        return sent
 
     def test_only_a_consent_question_is_marked_as_one(self):
         with self.cmd.atomic():
@@ -257,6 +290,102 @@ class ConsentDeliveryTests(unittest.TestCase):
         decision, sent = self.dm("YES", wait=25)
         self.assertIn(UNCONFIRMED, sent)
         self.assertEqual(self.stored(), (0, 0))
+
+    def test_a_flooded_question_counts_when_its_receipt_comes_inside_the_wait_the_station_quoted(self):
+        # Over six relays or more the receipt of a flood takes longer than ten seconds, and the
+        # station quotes the time it allows. A YES is still checked against when the receipt came.
+        for yes_after_receipt in (False, True):
+            with self.subTest(yes_after_receipt=yes_after_receipt):
+                self.flooding()
+                self.transport.flood = {"timeout_ms": 30_000}
+                tag, handed = self.ask("REG", flooded=True), self.now
+                self.now = handed + (26 if yes_after_receipt else 24)
+                answer = self.event("YES")
+                self.now = handed + 27
+                self.gov.prune()
+                self.assertEqual(self.linked(), [tag])
+                self.assertTrue(self.live.acknowledge(tag, handed + 25))
+                self.assertEqual(self.gov.prompt_ack_at, handed + 25)
+                self.transport.overrides = {}
+                self.assertEqual(self.live.handle(answer), "IN_FLIGHT")
+                self.assertEqual(self.stored(), (int(yes_after_receipt), 0))
+                self.assertIn("signed up" if yes_after_receipt else UNCONFIRMED, self.transport.handoffs[-1][1])
+                # The question arrived, so it is not flooded again.
+                self.assertTrue(self.live.acknowledge(self.transport.tag()))
+                self.now += 60
+                self.assertIsNone(self.live.resume())
+                self.assertEqual(len(self.transport.handoffs), 2)
+
+    def test_a_question_sent_twice_is_checked_against_its_newest_copy_however_it_first_went_out(self):
+        # The second transmission of a question is a flood: after the directed packet, or after
+        # the flood that went out in its place. Either way an answer is checked against that copy.
+        for flooded in (False, True):
+            for receipt, counts in (("for the second copy", True), ("for the first copy, too late", False),
+                                    ("for neither", False)):
+                with self.subTest(flooded=flooded, receipt=receipt):
+                    self.flooding()
+                    first = self.ask("LINK ON", flooded=flooded)
+                    self.assertEqual(self.linked(), [first])
+                    self.now += ACK_WINDOW
+                    self.assertEqual(self.live.resume()[1], "IN_FLIGHT")       # no receipt: the same words again
+                    second = self.transport.tag()
+                    self.assertEqual(self.transport.handoffs[-1][1:3], self.transport.handoffs[-2][1:3])
+                    self.assertEqual(self.linked(), [second])
+                    if receipt == "for the second copy":
+                        self.assertTrue(self.live.acknowledge(second))
+                    elif receipt == "for the first copy, too late":
+                        # It shows the question arrived, and still confirms nothing after the fact.
+                        self.assertFalse(self.live.acknowledge(first))
+                        self.assertEqual(self.linked(), [second])
+                    sent = self.answer(wait=ACK_WINDOW + 1)
+                    self.assertIn("Link history is on" if counts else UNCONFIRMED, sent)
+                    self.assertEqual(self.stored(), (0, int(counts)))
+                    # Two copies of the question and the reply to the answer: nothing else went out.
+                    self.now += 120
+                    self.assertIsNone(self.live.resume())
+                    self.assertEqual(len(self.transport.handoffs), 3)
+
+    def test_the_second_copy_of_a_question_is_not_sent_once_the_question_changed_while_it_stood_by(self):
+        def terms():
+            self.cfg.retention_hours = 48                       # the operator changes what REG asks
+
+        def replaced():
+            # Two LINK ONs handled without a reply, as when each is overtaken within its first
+            # second, cancel the WYWO question and put the link question in its place.
+            with self.cmd.atomic():
+                self.cmd.request_consent(HANDSET, "linkiq", self.now)
+                self.cmd.request_consent(HANDSET, "linkiq", self.now)
+
+        # A YES to the old wording could not count, so the old wording is not sent again:
+        # neither as the flood after a directed question nor as the second flood.
+        for flooded in (False, True):
+            for change, reason in ((terms, "consent terms changed"), (replaced, "superseded by a newer request")):
+                with self.subTest(flooded=flooded, reason=reason):
+                    self.flooding()
+                    self.ask("REG", flooded=flooded)
+                    change()
+                    self.now += ACK_WINDOW
+                    self.assertEqual(self.live.resume()[1], reason)
+                    self.now += 60
+                    self.assertIsNone(self.live.resume())
+                    self.assertEqual(len(self.transport.handoffs), 1)
+
+    def test_a_copy_flooded_twice_without_a_receipt_does_not_undo_an_earlier_delivery(self):
+        # Each flood is one of the person's replies for the ten minutes, and this takes four.
+        self.flooding(user_per_10m=4)
+        first = self.ask("REG", flooded=False)
+        self.assertTrue(self.live.acknowledge(first))                   # delivered and acknowledged
+        # Typed again a minute later, when the station has lost the way back: this copy is
+        # flooded, and flooded once more, and neither flood gets a receipt.
+        self.now += 61
+        self.ask("REG", flooded=True)
+        self.assertEqual(self.linked(), [first])
+        self.now += ACK_WINDOW
+        self.assertEqual(self.live.resume()[1], "IN_FLIGHT")
+        self.assertEqual(self.linked(), [first])
+        self.assertIn("You are signed up.", self.answer(wait=ACK_WINDOW + 1))
+        self.assertEqual(self.stored(), (1, 0))
+        self.assertEqual(len(self.transport.handoffs), 4)
 
     def test_asking_again_restarts_the_ten_minutes_and_an_expired_question_is_gone(self):
         self.dm("REG")

@@ -16,7 +16,8 @@ from .wywo import PAYLOAD_BYTES
 
 # The most messages a tour has after its introduction. The station grants four follow-up
 # replies to one message (FOLLOW_UPS in mesh_edge/tour.py), so one message is answered
-# with five transmissions at most.
+# with five messages at most. Only the first of them can go out a second time, as a flood,
+# when it got no receipt (deploy/live/pilot_requests.py).
 TOUR_PAGES = 4
 
 
@@ -86,10 +87,11 @@ def tour_pages(config, limit_phrase="", welcome=False):
         marked = " with !hold" if config.hold_policy == "EXPLICIT_HOLD" else ""
         kept = kept_for(config.retention_hours)
         pages.append((
+            # REG only asks. The signup happens on YES (mesh_edge/commands.py), so REG starts it.
             f"Away from your radio? I hold channel replies that @mention you{marked}, up to {kept}. "
-            "REG signs you up, ? reads them.",
-            f"I hold channel replies that @mention you{marked}, up to {kept}. REG signs you up, ? reads them.",
-            "I hold channel replies that @mention you. REG signs you up, ? reads them.",
+            "REG starts signup, ? reads them.",
+            f"I hold channel replies that @mention you{marked}, up to {kept}. REG starts signup, ? reads them.",
+            "I hold channel replies that @mention you. REG starts signup, ? reads them.",
         ))
     if on["mesh"] and on["chat"]:
         pages.append(("MESH shows how busy the mesh is around me. CHAT ON lets you talk with my small on-board AI. "
@@ -503,7 +505,13 @@ def visitor_pages(config, welcome=False):
         tests = "PING checks signal. PATH shows your route. CHAT ON starts AI chat."
         pages = ((f"I'm {name}. {tests}", tests), pages[1])
     if config.visitor_wywo and on["wywo"]:
-        pages = (pages[0], (f"{brief}REG starts WYWO signup. ? reads mentions. LEAVE deletes your data. {limit}.",))
+        # What a person can always do: find the commands, and have what is kept deleted. LEAVE
+        # cannot delete copies outside the worker (PRIVACY.md), so the line does not say "your data".
+        # "? reads mentions" gives way first: the reply to YES and HELP WYWO both teach it.
+        pages = (pages[0], (
+            f"{brief}REG starts WYWO signup. ? reads mentions. HELP lists more. LEAVE deletes what I keep. {limit}.",
+            f"{brief}REG starts WYWO signup. HELP lists more. LEAVE deletes what I keep. {limit}.",
+            f"{brief}REG starts WYWO signup. HELP lists more. LEAVE deletes what I keep."))
     texts = []
     for number, wordings in enumerate(pages, 1):
         lead = f"{number}/{len(pages)}: "
@@ -521,26 +529,35 @@ def visitor_intro(config):
     if not count:
         return None
     name = config.pilot_companion_name or "this station's bot"
+    # The tips wait for receipts and for transmit time to spare, and a missing receipt ends
+    # them (mesh_edge/visitors.py). So the line says that they take a while, and what to do
+    # when none comes.
+    following = f"{count} tips follow over a few minutes. If not, send HELP. Any message stops them."
     return _fits(
-        f"Hi, I'm {name}, a bot on this repeater. {count} messages follow with what you can use here. "
-        "Any message stops them.",
-        f"Hi, I'm {name}. {count} messages follow with what you can use here. Any message stops them.",
-        f"{count} messages follow with what you can use here. Any message stops them.",
+        f"Hi, I'm {name}, a bot on this repeater. {following}",
+        f"Hi, I'm {name}, a bot. {following}",
+        f"Hi, I'm {name}. {following}",
+        following,
     )
 
 
 def visitor_overview(config):
     """One line on what a visitor can use, for "what can you do?" and for TOUR when none can be given."""
     on = _visitor_services(config)
-    parts = [text for text, enabled in (("test your signal (PING)", on["ping"]), ("show your route (PATH)", on["ping"]),
-                                        ("show mesh traffic (MESH)", on["mesh"])) if enabled]
-    if config.visitor_wywo and on["wywo"]:
-        parts.append("save mentions (REG)")
-    if on["chat"]:
-        parts.append("chat (CHAT ON)")
-    if not parts:
+    wywo = bool(config.visitor_wywo and on["wywo"])
+    offered = [(text, short) for text, short, enabled in (
+        ("test your signal (PING)", "PING (signal)", on["ping"]),
+        ("show your route (PATH)", "PATH (route)", on["ping"]),
+        ("show mesh traffic (MESH)", "MESH (traffic)", on["mesh"]),
+        ("save mentions (REG)", "REG (saved mentions)", wywo),
+        ("chat (CHAT ON)", "CHAT ON (AI chat)", on["chat"])) if enabled]
+    if not offered:
         return "Nothing is switched on for visitors at this station right now."
-    return _fits(f"I can {_named(parts)}. Send HELP for more.", f"I can {_named(parts)}.")
+    parts = [text for text, _ in offered]
+    # The pointer to HELP stays when the sentence is too long for it: the same things, named shortly.
+    return _fits(f"I can {_named(parts)}. Send HELP for more.",
+                 f"Try {', '.join(short for _, short in offered)}. Send HELP for more.",
+                 f"I can {_named(parts)}.")
 
 
 def visitor_approval(config):

@@ -8,11 +8,13 @@ from concurrent.futures import Future
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import meshdiag_prompt as prompt
 from mesh_edge.commands import Commands
 from mesh_edge.config import Config
-from mesh_edge.governor import Governor
+from mesh_edge.governor import DEFER_SECONDS, Governor
 from mesh_edge.live_help import (
-    ACK_WINDOW, FLOODS_ALL, LiveHelp, mark_reply_flood, flood_fallback_id, reply_flood_allowed, release_reply_flood,
+    ACK_WINDOW, FLOODS_ALL, LiveHelp, mark_reply_flood, flood_fallback_id, flood_retry_id, reply_flood_allowed,
+    release_reply_flood,
 )
 from mesh_edge.live_openhop import BOT_REPLY, DIRECTED, OpenHopPilot
 from mesh_edge.pilot import PilotSession
@@ -90,16 +92,33 @@ class LinkTestEgress(unittest.TestCase):
         self.tick += seconds
         self.transport._last_event = self.tick
 
-    def ping(self, *, refusal=None, timeout_ms=5000, verb="LLM PING", pending=0):
+    def ping(self, *, refusal=None, timeout_ms=5000, verb="LLM PING", pending=0, flood_ms=None, again=(), far=False,
+             **extra):
+        """A private link-test request, and a station that answers what is asked for it.
+
+        refusal: its answer to the directed quote. pending: how many times it puts the flood
+        off first. flood_ms: the receipt wait it quotes for a flood. again: what it answers the
+        quotes for the second flood first, one each. far: the radio is six or more relays away,
+        so the station says with a flood that is the reply's first transmission that one more
+        may follow it.
+        """
         self.cfg.dm_cooldown_seconds = 0
-        event = self.transport._event(self.raw("dm", verb))
-        fallback = flood_fallback_id(event["request_id"])
-        said, waits = [], [pending]
+        event = self.transport._event(self.raw("dm", verb, **extra))
+        fallback, retry = flood_fallback_id(event["request_id"]), flood_retry_id(event["request_id"])
+        said, flooded, waits, refusals = [], [], [pending], list(again)
+        wait = {"timeout_ms": flood_ms} if flood_ms else {}
+        first = {"flood_again": True} if far and refusal else {}
 
         def post(body, endpoint=DIRECTED):
             self.assertEqual(endpoint, DIRECTED)
             self.assertNotIn("flood_fallback", body)
             reply = self.post(body, endpoint)
+            if body["request_id"] == retry:
+                # The second flood carries the words and the timestamp of the flood it follows.
+                self.assertEqual((body["text"], body["timestamp"]), flooded[-1])
+                if refusals:
+                    return {"sent": False, "reason": refusals.pop(0)}
+                return reply | {"is_flood": True, "flood_fallback": True} | wait
             if body["request_id"] == fallback:
                 # The flood carries the words of the directed reply, and after a handoff its timestamp.
                 self.assertEqual(body["text"], said[-1][0])
@@ -108,7 +127,9 @@ class LinkTestEgress(unittest.TestCase):
                 if waits[0]:
                     waits[0] -= 1
                     return {"sent": False, "reason": "receipt pending"}
-                return reply | {"is_flood": True, "flood_fallback": True}
+                if body["operation"] == "send":
+                    flooded.append((body["text"], body["timestamp"]))
+                return reply | {"is_flood": True, "flood_fallback": True} | wait | first
             self.assertEqual(body["request_id"], event["request_id"])
             said.append((body["text"], body["timestamp"]))
             if refusal:
@@ -117,6 +138,43 @@ class LinkTestEgress(unittest.TestCase):
 
         self.transport._post = post
         return event
+
+    def asked(self, event):
+        """What the station was asked for this request, in order: the operation, and 0 for the
+        directed reply, 1 for the flood, 2 for the second flood."""
+        ids = [event["request_id"], flood_fallback_id(event["request_id"]), flood_retry_id(event["request_id"])]
+        return [(body["operation"], ids.index(body["request_id"])) for _, body in self.calls]
+
+    def ledger(self):
+        """The state of every reply that was handed over, once each receipt wait that is over is settled."""
+        self.g.prune()
+        return [row[0] for row in self.db.execute("SELECT state FROM delivery_transactions ORDER BY created")]
+
+    def floods(self):
+        """How many floods count against the station's limit for ten minutes right now."""
+        row = self.db.execute("SELECT value FROM settings WHERE key='reply_floods'").fetchone()
+        return sum(self.now - at < 600 for at, _ in json.loads(row[0])) if row else 0
+
+    def suppressed(self):
+        return dict(self.db.execute("SELECT reason,n FROM suppression_counts"))
+
+    def flooded_first(self, admitted=None, far=True, **station):
+        """A private link test whose reply was flooded in place of the directed packet, since the
+        station held no way back to its radio, six or more relays away (far). Returns the session,
+        the worker's help desk and the request."""
+        self.calls.clear()
+        event = self.ping(refusal="unknown route", far=far, **station)
+        live = LiveHelp(self.g, self.transport, STATION)
+        session = PilotSession(self.transport, live, linktest_live=lambda e: "Pong. SNR -4 dB.",
+                               linktest_admitted=admitted)
+        session.connected, session.generation = True, 1
+        session.events.put((1, self.tick, event))
+        session.drain()
+        self.advance(1)
+        session.drain()
+        self.assertEqual(session.status()["last_linktest_decision"], "IN_FLIGHT")
+        self.assertEqual(self.asked(event), [("quote", 0), ("quote", 1), ("send", 1)])
+        return session, live, event
 
     def test_private_reply_without_a_route_is_flooded_once_after_the_route_grace(self):
         for verb in ("LLM PING", "LLM PATH"):
@@ -158,6 +216,308 @@ class LinkTestEgress(unittest.TestCase):
                 mark_reply_flood(self.db, self.now, f"other{n}")
         self.assertFalse(reply_flood_allowed(self.db, self.now))
         self.assertTrue(reply_flood_allowed(self.db, self.now + 600))
+
+    def test_private_reply_flooded_first_is_flooded_once_more_without_a_receipt_and_never_a_third_time(self):
+        admitted = Mock()
+        session, live, event = self.flooded_first(admitted)
+        first = self.now                                    # the flood's receipt tag
+        self.advance(ACK_WINDOW - 1)
+        session.drain()
+        self.assertEqual(len(self.calls), 3)                # its receipt still has a second to come
+        self.advance(1)
+        with patch.object(self.transport, "quote", wraps=self.transport.quote) as quoted, \
+                patch.object(self.transport, "send_directed", wraps=self.transport.send_directed) as handed:
+            session.drain()
+        self.assertEqual(self.asked(event), [("quote", 0), ("quote", 1), ("send", 1), ("quote", 2), ("send", 2)])
+        second = self.now
+        # Asked for as a flood, under the request id that names this reply's second flood.
+        scope = dict(request_id=flood_retry_id(event["request_id"]), linktest=True, flood_fallback=True)
+        self.assertEqual((quoted.call_args.kwargs, handed.call_args.kwargs), (scope, scope))
+        # The same words with the same timestamp, as a companion radio sends a message again.
+        sent = [(body["text"], body["timestamp"]) for _, body in self.calls if body["operation"] == "send"]
+        self.assertEqual((len(sent), len(set(sent)), sent[0][0]), (2, 1, "Pong. SNR -4 dB."))
+        self.assertEqual(session.status()["last_linktest_decision"], "IN_FLIGHT")
+        # It is the reply's second transmission: nothing stands by behind it, and nothing is held.
+        self.assertIsNone(self.g.standby)
+        self.assertIsNone(self.g.deferred)
+        self.assertEqual(self.send(event), "duplicate request")
+        for _ in range(4 * int(DEFER_SECONDS)):
+            self.advance(1)
+            session.drain()
+        # Receipts that come after their time confirm nothing and set nothing off.
+        for tag in (first, second):
+            self.assertFalse(live.acknowledge(tag))
+            session.drain()
+        self.assertEqual(len(self.calls), 5)
+        self.assertFalse(session.retrying)
+        self.assertEqual(session.status()["last_linktest_decision"], "UNKNOWN_DELIVERY")
+        self.assertIsNone(session.status()["linktest_live_error"])
+        # Each flood is a reply in the ledger and one of the station's floods for ten minutes.
+        self.assertEqual((self.ledger(), self.floods()), (["UNKNOWN_DELIVERY"] * 2, 2))
+        self.assertEqual(self.g.reply_budget()["used"], 2)
+        # The request was answered once, whichever copy of the answer arrives: one welcome at most.
+        admitted.assert_called_once()
+        request, words = admitted.call_args.args
+        self.assertEqual((request["request_id"], words), (event["request_id"], "Pong. SNR -4 dB."))
+
+    def test_private_reply_flooded_twice_is_confirmed_by_the_receipt_of_its_second_flood(self):
+        admitted = Mock()
+        session, live, event = self.flooded_first(admitted)
+        self.advance(ACK_WINDOW)
+        session.drain()
+        self.assertEqual(self.asked(event)[3:], [("quote", 2), ("send", 2)])
+        second = self.now                                   # the second flood's receipt tag
+        self.advance(ACK_WINDOW - 1)
+        self.assertTrue(live.acknowledge(second))
+        self.assertEqual(session.status()["last_linktest_decision"], "ACKNOWLEDGED")
+        self.assertEqual(self.ledger(), ["UNKNOWN_DELIVERY", "ACKNOWLEDGED"])
+        for _ in range(2 * int(DEFER_SECONDS)):
+            self.advance(1)
+            session.drain()
+        self.assertEqual(len(self.calls), 5)
+        admitted.assert_called_once()
+        self.assertIsNone(session.status()["linktest_live_error"])
+
+    def test_at_the_shipped_spacing_a_private_reply_flooded_first_is_not_flooded_again(self):
+        # A link-test reply is held to the spacing between replies like any other. With the
+        # shipped minute a second flood of it would be due long before the minute is over, so
+        # none is kept: the reply goes out once, and the session holds nothing back for it.
+        self.calls.clear()
+        event = self.ping(refusal="unknown route", far=True)
+        self.cfg.dm_cooldown_seconds = None                 # ping() takes the spacing away: put the shipped one back
+        self.assertEqual(self.cfg.effective_dm_cooldown, 60)
+        admitted = Mock()
+        live = LiveHelp(self.g, self.transport, STATION)
+        session = PilotSession(self.transport, live, linktest_live=lambda e: "Pong. SNR -4 dB.",
+                               linktest_admitted=admitted)
+        session.connected, session.generation = True, 1
+        session.events.put((1, self.tick, event))
+        session.drain()
+        self.advance(1)
+        session.drain()
+        self.assertEqual(session.status()["last_linktest_decision"], "IN_FLIGHT")
+        self.assertEqual(self.asked(event), [("quote", 0), ("quote", 1), ("send", 1)])
+        self.assertIsNone(self.g.standby)
+        self.assertIsNone(self.g.deferred)
+        self.assertFalse(session.retrying)
+        for _ in range(2 * int(DEFER_SECONDS)):
+            self.advance(1)
+            session.drain()
+            self.assertFalse(session.retrying)
+        # The station was asked for nothing more, and nothing was refused: there was no
+        # second flood to refuse. Once the flood's receipt time is settled, as the service's
+        # tick settles it, the operator reads how that one flood ended.
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual((self.ledger(), self.floods(), self.suppressed()), (["UNKNOWN_DELIVERY"], 1, {}))
+        self.assertEqual(session.status()["last_linktest_decision"], "UNKNOWN_DELIVERY")
+        self.assertIsNone(session.status()["linktest_live_error"])
+        admitted.assert_called_once()
+
+    def test_private_reply_sent_directed_and_then_flooded_without_a_receipt_is_never_sent_a_third_time(self):
+        # As it was before a reply could be flooded first: the flood after a directed reply is the last.
+        self.calls.clear()
+        event = self.ping()
+        admitted = Mock()
+        live = LiveHelp(self.g, self.transport, STATION)
+        session = PilotSession(self.transport, live, linktest_live=lambda e: "Pong. SNR -4 dB.",
+                               linktest_admitted=admitted)
+        session.connected, session.generation = True, 1
+        session.events.put((1, self.tick, event))
+        session.drain()
+        self.advance(1)
+        session.drain()
+        directed = self.now
+        self.assertEqual(self.asked(event), [("quote", 0), ("send", 0)])
+        self.advance(ACK_WINDOW)
+        session.drain()
+        flood = self.now
+        self.assertEqual(self.asked(event), [("quote", 0), ("send", 0), ("quote", 1), ("send", 1)])
+        self.assertIsNone(self.g.standby)
+        self.assertIsNone(self.g.deferred)
+        for _ in range(4 * int(DEFER_SECONDS)):
+            self.advance(1)
+            session.drain()
+        for tag in (directed, flood):
+            self.assertFalse(live.acknowledge(tag))
+            session.drain()
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(session.status()["last_linktest_decision"], "UNKNOWN_DELIVERY")
+        self.assertIsNone(session.status()["linktest_live_error"])
+        self.assertEqual((self.ledger(), self.floods()), (["UNKNOWN_DELIVERY"] * 2, 1))
+        admitted.assert_called_once_with(event, "Pong. SNR -4 dB.")
+
+    def test_a_newer_private_message_ends_the_second_flood_even_when_it_gets_no_reply_itself(self):
+        # The person sent something new, so the old reply is no longer what they wait for.
+        # A request that is given no answer, or one the main loop came to too late, while the
+        # second flood stands by. Then one that comes while the station is putting the flood off.
+        for put_off, late in ((False, False), (False, True), (True, False)):
+            with self.subTest(put_off=put_off, late=late):
+                self.advance(601)
+                session, live, event = self.flooded_first(again=["receipt pending"] * 30 if put_off else ())
+                asked = [("quote", 0), ("quote", 1), ("send", 1)]
+                if put_off:
+                    self.advance(ACK_WINDOW)
+                    session.drain()
+                    asked.append(("quote", 2))
+                    self.assertEqual(self.g.deferred["event"]["request_id"], flood_retry_id(event["request_id"]))
+                else:
+                    self.assertIsNotNone(self.g.standby)
+                session.linktest_live = lambda e: None
+                newer = self.transport._event(self.raw("dm", "LLM PATH"))
+                session.events.put((1, self.tick - (6 if late else 0), newer))
+                session.drain()
+                self.assertIsNone(self.g.standby)
+                self.assertIsNone(self.g.deferred)
+                for _ in range(2 * ACK_WINDOW):
+                    self.advance(1)
+                    session.drain()
+                self.assertEqual(self.asked(event), asked)
+                self.assertFalse(session.retrying)
+                self.assertIsNone(session.status()["linktest_live_error"])
+        self.assertEqual(self.ledger(), ["UNKNOWN_DELIVERY"] * 3)
+
+    def test_the_second_flood_obeys_budget_disconnect_and_change_of_generation(self):
+        def flooded():
+            self.advance(601)
+            self.calls.clear()
+            event = self.ping(refusal="unknown route", far=True)
+            self.assertEqual(self.send(event, "Pong."), "DEFERRED")
+            self.assertEqual(self.g.resume()[1], "IN_FLIGHT")
+            self.assertEqual(self.g.standby["event"]["request_id"], flood_retry_id(event["request_id"]))
+            self.advance(ACK_WINDOW)
+            return event
+
+        # The first flood was the day's last reply: the second is one more reply, and is refused.
+        self.cfg.global_per_day = 1
+        flooded()
+        self.assertEqual(self.g.resume()[1], "response quota")
+        self.cfg.global_per_day = 10
+        # No airtime is left for it.
+        flooded()
+        self.cfg.airtime_budget_ms = 500
+        self.assertEqual(self.g.resume()[1], "airtime budget")
+        self.cfg.airtime_budget_ms = 30_000
+        # Stopped, and armed again, while it stood by.
+        flooded()
+        self.g.kill()
+        self.g.arm_help(STATION)
+        self.assertEqual(self.g.resume()[1], "kill switch")
+        # The connection the request came over is gone.
+        event = flooded()
+        session, self.transport._session = self.transport._session, object()
+        self.assertEqual(self.g.resume()[1], "disconnected before reply")
+        self.transport._session = session
+        # Each time the station was asked for the first flood only, and nothing waits for another try.
+        self.assertEqual(self.asked(event), [("quote", 0), ("quote", 1), ("send", 1)])
+        self.advance(ACK_WINDOW)
+        self.assertIsNone(self.g.resume())
+        self.assertIsNone(self.g.deferred)
+        # Four replies were charged, one for each first flood, and the last of them is the
+        # only flood of these ten minutes.
+        self.assertEqual((self.ledger(), self.floods()), (["UNKNOWN_DELIVERY"] * 4, 1))
+        self.assertEqual(self.suppressed(), {"response quota": 1, "airtime budget": 1, "kill switch": 1,
+                                             "disconnected before reply": 1})
+
+    def test_a_second_flood_the_station_puts_off_is_asked_for_again_and_sent(self):
+        # The station counts the receipt time from its own handoff, a moment after the worker's.
+        session, live, event = self.flooded_first(again=["receipt pending"])
+        self.advance(ACK_WINDOW)
+        session.drain()
+        self.assertEqual(self.asked(event)[3:], [("quote", 2)])
+        self.assertTrue(session.retrying)
+        self.assertEqual(session.status()["last_linktest_decision"], "DEFERRED")
+        self.advance(1)
+        session.drain()
+        self.assertEqual(self.asked(event)[3:], [("quote", 2), ("quote", 2), ("send", 2)])
+        self.assertFalse(session.retrying)
+        self.assertTrue(live.acknowledge(self.now))
+        self.assertEqual(session.status()["last_linktest_decision"], "ACKNOWLEDGED")
+        self.advance(60)
+        session.drain()
+        self.assertEqual(len(self.calls), 6)
+        self.assertIsNone(session.status()["linktest_live_error"])
+
+    def test_a_second_flood_the_station_refuses_outright_is_dropped_and_not_asked_for_again(self):
+        for refusal in ("flood fallback unavailable", "authenticated command consumed or expired"):
+            with self.subTest(refusal=refusal):
+                self.advance(601)
+                session, live, event = self.flooded_first(again=[refusal])
+                self.advance(ACK_WINDOW)
+                session.drain()
+                self.assertEqual(self.asked(event)[3:], [("quote", 2)])
+                self.assertFalse(session.retrying)
+                for _ in range(2 * int(DEFER_SECONDS)):
+                    self.advance(1)
+                    session.drain()
+                self.assertEqual(len(self.calls), 4)
+                self.assertEqual(self.suppressed()[refusal], 1)
+                self.assertIsNone(session.status()["linktest_live_error"])
+                # Nothing was charged or counted for the flood that did not go out.
+                self.assertEqual((self.ledger()[-1], self.floods()), ("UNKNOWN_DELIVERY", 1))
+        self.assertEqual(len(self.ledger()), 2)
+
+    def test_a_flooded_link_test_reply_waits_for_its_receipt_as_long_as_the_station_quotes(self):
+        # The second flood is due when the quoted wait ends, counted from the handoff.
+        session, live, event = self.flooded_first(flood_ms=30_000)
+        handed = self.now
+        for second in range(1, 30):
+            self.advance(1)
+            session.drain()
+            self.assertEqual((len(self.calls), self.ledger()), (3, ["IN_FLIGHT"]), second)
+        self.advance(1)
+        session.drain()
+        self.assertEqual(self.now, handed + 30)
+        self.assertEqual(self.asked(event)[3:], [("quote", 2), ("send", 2)])
+        # A receipt for the second flood counts for as long.
+        self.advance(25)
+        session.drain()
+        self.assertTrue(live.acknowledge(handed + 30))
+        self.assertEqual(self.ledger(), ["UNKNOWN_DELIVERY", "ACKNOWLEDGED"])
+        # And one that arrives inside the quoted wait of the first flood confirms it: no second flood.
+        self.advance(601)
+        session, live, event = self.flooded_first(flood_ms=30_000)
+        handed = self.now
+        self.advance(25)
+        session.drain()
+        self.assertTrue(live.acknowledge(handed))
+        self.assertIsNone(self.g.standby)
+        self.advance(60)
+        session.drain()
+        self.assertEqual(self.asked(event), [("quote", 0), ("quote", 1), ("send", 1)])
+        self.assertEqual(session.status()["last_linktest_decision"], "ACKNOWLEDGED")
+
+    def test_a_rationed_pointer_goes_out_once_however_it_goes_out(self):
+        # A question that could not be placed gets its pointer once in ten minutes. A second
+        # flood would be the same pointer again, so none is kept to follow the flood.
+        event = self.ping(refusal="unknown route", far=True, verb="LLM ASK", question="is the east ridge open")
+        self.assertEqual(self.send(event, prompt.UNSURE), "DEFERRED")
+        self.assertEqual(self.g.resume()[1], "IN_FLIGHT")
+        self.assertIsNone(self.g.standby)
+        self.advance(ACK_WINDOW)
+        self.assertIsNone(self.g.resume())
+        self.assertEqual(self.asked(event), [("quote", 0), ("quote", 1), ("send", 1)])
+        # An answer to a question that could be placed is an ordinary reply, and is flooded once more.
+        self.advance(1)
+        self.calls.clear()
+        event = self.ping(refusal="unknown route", far=True, verb="LLM ASK", question="what does SNR tell me")
+        self.assertEqual(self.send(event, "SNR is how far the signal stands above the noise."), "DEFERRED")
+        self.assertEqual(self.g.resume()[1], "IN_FLIGHT")
+        self.assertEqual(self.g.standby["event"]["request_id"], flood_retry_id(event["request_id"]))
+        self.advance(ACK_WINDOW)
+        self.assertEqual(self.g.resume()[1], "IN_FLIGHT")
+        self.assertEqual(self.asked(event), [("quote", 0), ("quote", 1), ("send", 1), ("quote", 2), ("send", 2)])
+        self.assertEqual(self.suppressed(), {})
+        # As before: the pointer that went out directed is not flooded either. Its own ration
+        # refuses the copy when the receipt wait is over.
+        self.advance(601)
+        self.calls.clear()
+        event = self.ping(verb="LLM ASK", question="is the west ridge open")
+        self.assertEqual(self.send(event, prompt.UNSURE), "IN_FLIGHT")
+        self.advance(ACK_WINDOW)
+        self.assertEqual(self.g.resume()[1], "command cooldown")
+        self.assertEqual(self.asked(event), [("quote", 0), ("send", 0)])
+        self.advance(ACK_WINDOW)
+        self.assertIsNone(self.g.resume())
 
     def test_private_reply_gets_its_whole_ack_timeout_before_the_same_words_are_flooded(self):
         event = self.ping(timeout_ms=31_000)

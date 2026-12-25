@@ -15,6 +15,7 @@ if __name__ != "__main__" and (
     raise unittest.SkipTest("requires staged openHop repeater with directed-reply patch")
 
 from openhop_core.companion.models import Contact
+from openhop_core.companion.timing import calc_direct_timeout_ms_for_hops, calc_flood_timeout_ms
 from openhop_core.node.dispatcher import Dispatcher
 from openhop_core.protocol import CryptoUtils, Identity, LocalIdentity, Packet, PacketBuilder
 from openhop_core.protocol.constants import (
@@ -25,8 +26,9 @@ from repeater.companion.bridge import RepeaterCompanionBridge
 from repeater.directed_reply import BUSY, FOLLOW_UP_SHARE, VISITOR_REPLY_SHARE, DirectedReplies
 from repeater.web import pilot_events
 from repeater.web.pilot_requests import (
-    ACK_FLOOR, ESCALATE_SECONDS, FLOOD_WINDOW, FLOODS_ALL, FLOODS_PER_PEER, GRANT_SECONDS, REPATH_REPLY, ROUTE_GRACE,
-    RequestGrants, SETTLE_MAX, SETTLE_MIN, SETTLE_QUIET, flood_fallback_id,
+    ACK_FLOOR, ESCALATE_SECONDS, FAR_RELAYS, FLOOD_HOP_MS, FLOOD_WAIT_MAX_MS, FLOOD_WINDOW, FLOODS_ALL,
+    FLOODS_PER_PEER, GRANT_SECONDS, HOLD_SECONDS, MIRROR_PATIENCE, REPATH_REPLY, RETRY_PATIENCE, ROUTE_GRACE,
+    RequestGrants, SETTLE_MAX, SETTLE_MIN, SETTLE_QUIET, WORKER_HOLD, flood_fallback_id, flood_retry_id,
 )
 
 
@@ -112,9 +114,10 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
     def set_route(self, length, path):
         self.bridge.contacts.update(Contact(public_key=self.peer, out_path_len=length, out_path=path))
 
-    def repath_request(self):
+    def repath_request(self, saved=None):
+        """saved: the contact's saved route when the REPATH arrived, where a test needs it."""
         request_id, grants = "a3"*32, RequestGrants()
-        self.assertTrue(grants.offer(request_id, repath=True, observation=dict(
+        self.assertTrue(grants.offer(request_id, repath=True, saved=saved, observation=dict(
             route="relayed", hops=2, path_hashes=["1234", "5678"])))
         self.enterContext(patch("repeater.web.pilot_events.request_grants", return_value=grants))
         self.engine.tx_delay_factor = 0
@@ -130,6 +133,9 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
         sent = await self.request("send", quote_token=q["quote_token"], **args)
         self.assertTrue(sent["sent"] and sent["is_flood"] and sent["repath"], sent)
         self.assertIn(q["expected_ack"], self.bridge._pending_ack_crcs)
+        # Nothing follows a route check's reply, and its table waits for no receipt (awaiting).
+        self.assertIsNone(grants.recovery)
+        self.assertFalse(grants.unsettled(args["request_id"]))
         self.assertFalse((await self.request("send", quote_token=q["quote_token"], **args))["sent"])
         self.assertNotIn("quote_token", await self.request("quote", **args))
         self.assertFalse(grants.offer("a4"*32, repath=True))
@@ -220,12 +226,12 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(grants.offer("a6"*32, repath=True))
         self.assertEqual(len(self.radio.wires), 1)
 
-    def ping_request(self, observation=None, *, waited=True, saved=None):
+    def ping_request(self, observation=None, *, waited=True, saved=None, **borrowed):
         request_id, grants = "e1" * 32, RequestGrants()
         if waited:
-            self.assertTrue(settled(grants, request_id, observation, saved=saved))
+            self.assertTrue(settled(grants, request_id, observation, saved=saved, **borrowed))
         else:
-            self.assertTrue(grants.offer(request_id, observation, saved=saved))
+            self.assertTrue(grants.offer(request_id, observation, saved=saved, **borrowed))
         self.enterContext(patch("repeater.web.pilot_events.request_grants", return_value=grants))
         self.engine.tx_delay_factor = 0
         direct = dict(request_bound=True, linktest=True, request_id=request_id, text="Pong, relayed.")
@@ -336,7 +342,7 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.radio.wires or self.worker.floods)
         return heard + SETTLE_MIN
 
-    async def flooded_dm_is_answered_by_one_flood(self, observation, timestamp=1900000000, saved=None):
+    async def flooded_dm_is_answered_by_one_flood(self, observation, timestamp=1900000000, saved=None, far=False):
         grants, direct, fallback = self.ping_request(observation, waited=False, saved=saved)
         direct["timestamp"] = fallback["timestamp"] = timestamp
         source = direct["request_id"]
@@ -365,6 +371,21 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse((await self.request("send", quote_token=quote["quote_token"], **fallback))["sent"])
             for args in (direct, fallback):
                 self.assertNotIn("quote_token", await self.request("quote", **args))
+            again = dict(direct, request_id=flood_retry_id(source))
+            if far:
+                # Six relays or more away. The station tells the worker that the same words may
+                # go out once more, and has them ready for when no receipt has come (the
+                # far-radio tests below).
+                self.assertIs(quote.get("flood_again"), True)
+                self.assertEqual(await self.request("quote", **again), {"sent": False, "reason": "receipt pending"})
+                self.assertEqual(grants.recovery.retry_ready, ready + max(ACK_FLOOR, quote["timeout_ms"] / 1000))
+            else:
+                # Nothing says that this radio is that far away. The station does not tell the
+                # worker that another flood may follow, and has none to give.
+                self.assertNotIn("flood_again", quote)
+                self.assertNotIn("flood_again", sent)
+                self.assertEqual(await self.request("quote", **again),
+                                 {"sent": False, "reason": "authenticated command consumed or expired"})
         (packet,) = self.packets()
         self.assertEqual((packet.get_route_type(), packet.get_payload_type()), (ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_TXT_MSG))
         self.assertEqual(packet.get_path_hash_count(), 0)
@@ -814,6 +835,1459 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(grants.offer("ef" * 32))
             self.assertFalse((await self.request("send", **fallback, quote_token=q["quote_token"]))["sent"])
         self.assertFalse(self.radio.wires or self.worker.floods)
+
+    # ------------------------------------------------------------------ the reply to a far radio
+
+    @staticmethod
+    def through(relays, width=1):
+        """What the station saw of a flooded DM whose first copy crossed this many relays."""
+        return dict(route="relayed", hops=relays, snr_db=9.5, rssi_dbm=-88,
+                    path_hashes=[bytes([0x30 + n] * width).hex() for n in range(relays)])
+
+    @staticmethod
+    def way_back(observation):
+        """The relay hashes of a directed reply that goes back the way this DM came."""
+        return [bytes.fromhex(relay) for relay in reversed(observation["path_hashes"])]
+
+    def opened(self, packet, reader=None):
+        """(timestamp, attempt number, words) of a reply, as the handset it is addressed to reads it."""
+        reader = reader or LocalIdentity(bytes(range(32, 64)))
+        secret = Identity(self.sender).calc_shared_secret(reader.get_private_key())
+        plain = CryptoUtils.mac_then_decrypt(secret[:16], secret, bytes(packet.payload[2:]))
+        return int.from_bytes(plain[:4], "little"), plain[4] & 3, plain[5:].rstrip(b"\0").decode()
+
+    def flood_wait(self, quote, relays):
+        """How long this quoted flood is to wait for its receipt over that many relays, in ms.
+
+        The rule in pilot_requests.py (FLOOD_HOP_MS), worked out here from the quote's own airtime.
+        """
+        airtime = quote["estimated_ms"]
+        firmware = calc_flood_timeout_ms(airtime)
+        if not relays:
+            return firmware
+        return max(firmware, int(min(FLOOD_WAIT_MAX_MS, 500 + (6 * airtime + FLOOD_HOP_MS) * relays)))
+
+    def far_request(self, relays=FAR_RELAYS, *, saved=(-1, b""), timestamp=1900000000):
+        """A DM that has just come by flood through this many relays, from a radio with this saved route.
+
+        Returns the table and the three requests its reply may be asked under: the directed
+        packet, the flood, and the second flood.
+        """
+        self.set_route(*saved)
+        grants, direct, fallback = self.ping_request(self.through(relays), waited=False, saved=saved)
+        direct["timestamp"] = fallback["timestamp"] = timestamp
+        return grants, direct, fallback, dict(direct, request_id=flood_retry_id(direct["request_id"]))
+
+    def request_on_the_subscription(self, observation, *, saved=(-1, b""), number=0):
+        """A flooded DM in the subscription's own table, where a receipt from the radio is looked up (on_ack).
+
+        Returns what far_request returns.
+        """
+        grants = self.subscription().grants
+        self.sub.full = True
+        self.assertIs(pilot_events.request_grants(self.bridge, self.peer.hex()), grants)
+        self.set_route(*saved)
+        self.engine.tx_delay_factor = 0
+        request_id = "%02x" % (0xc1 + number) * 32
+        self.assertTrue(grants.offer(request_id, observation, saved=saved))
+        direct = dict(request_bound=True, request_id=request_id, text="Pong, relayed.", timestamp=1900000000 + number)
+        return (grants, direct, dict(direct, request_id=flood_fallback_id(request_id)),
+                dict(direct, request_id=flood_retry_id(request_id)))
+
+    async def reply_is_flooded_first(self, grants, direct, fallback):
+        """The reply goes out as a flood in place of the directed packet, as soon as the DM has settled.
+
+        Returns that flood's quote and the moment it was handed to the radio.
+        """
+        ready = await self.waits_for_the_flood_to_settle(grants, direct, fallback)
+        with self.at(ready):
+            with patch.object(PacketBuilder, "create_text_message", side_effect=AssertionError):
+                self.assertEqual(await self.request("quote", **direct), {"sent": False, "reason": "unknown route"})
+            quote = await self.request("quote", **fallback)
+            self.assertTrue(quote.get("is_flood") and quote.get("flood_fallback"), quote)
+            sent = await self.request("send", quote_token=quote["quote_token"], **fallback)
+            self.assertTrue(sent["sent"], sent)
+            await self.settled()
+        return quote, ready
+
+    async def nothing_follows(self, grants, direct, fallback, again):
+        """The reply has had its transmissions. Whenever the worker asks, under any of its three ids, the
+        answer is final: not 'receipt pending', which would have it ask again."""
+        wires, floods = len(self.radio.wires), len(self.worker.floods)
+        last = self.worker.floods[-1][0]
+        expiry = grants.entries[direct["request_id"]].deadline
+        for moment in sorted((last, last + ACK_FLOOR, last + FLOOD_WAIT_MAX_MS / 1000, expiry - 1)):
+            with self.at(moment):
+                for args in (direct, fallback, again):
+                    self.assertEqual(await self.request("quote", **args),
+                                     {"sent": False, "reason": "authenticated command consumed or expired"},
+                                     (moment - last, args["request_id"]))
+        self.assertEqual((len(self.radio.wires), len(self.worker.floods)), (wires, floods))
+
+    async def test_flooded_dm_that_came_through_six_or_more_relays_is_answered_by_a_flood_and_no_directed_packet(self):
+        # December 14 to 23: none of fifteen directed replies over six or more relays got its
+        # receipt, and each was flooded afterwards anyway. Whatever route is saved for the radio
+        # is from before this DM, and the way the DM came is too long for a packet that is sent once.
+        for number, (relays, saved) in enumerate(((6, (-1, b"")), (7, (0, b"")), (12, (2, b"KL")), (63, (-1, b"")))):
+            with self.subTest(relays=relays, saved_route=saved[0]):
+                self.radio.wires.clear()
+                self.worker = DirectedReplies()
+                self.set_route(*saved)
+                observation = self.through(relays)
+                grants = await self.flooded_dm_is_answered_by_one_flood(observation, 1900000000 + number, saved=saved,
+                                                                        far=True)
+                # The DM showed a complete way back, and no directed packet was sent along it.
+                self.assertEqual(list(grants.entries["e1" * 32].route.path), self.way_back(observation))
+                (packet,) = self.packets()
+                self.assertEqual(self.opened(packet), (1900000000 + number, 0, "Pong, relayed."))
+                saved_now = self.bridge.contacts.get_by_key(self.peer)
+                self.assertEqual((saved_now.out_path_len, bytes(saved_now.out_path)), saved)
+
+    async def test_flooded_dm_that_came_through_five_relays_is_still_answered_by_a_directed_packet_first(self):
+        grants, direct, fallback, again = self.far_request(FAR_RELAYS - 1)
+        hashes = self.way_back(self.through(FAR_RELAYS - 1))
+        self.assertEqual(len(hashes), 5)
+        await self.flooded_dm_is_answered_directed_and_then_by_one_flood(grants, direct, fallback, hashes)
+        directed, flood = self.packets()
+        self.assertEqual([self.opened(packet)[:2] for packet in (directed, flood)],
+                         [(1900000000, 0), (1900000000, 1)])
+        await self.nothing_follows(grants, direct, fallback, again)
+
+    async def test_flooded_dm_is_answered_by_a_flood_first_when_the_route_its_radio_taught_is_six_relays_long(self):
+        # The PATH exchange got through before the reply was due. The route it taught is too long
+        # for a packet that is sent once, however short the way was that the DM itself came.
+        for number, (came, taught) in enumerate(((2, (6, b"KLMNOP")), (9, (0x46, b"KkLlMmNnOoPp")),
+                                                 (2, (12, b"KLMNOPQRSTUV")))):
+            with self.subTest(came_through=came, taught_route=taught[0]):
+                self.radio.wires.clear()
+                self.worker = DirectedReplies()
+                grants, direct, fallback, again = self.far_request(came, timestamp=1900000000 + number)
+                self.set_route(*taught)
+                self.assertTrue(grants.taught(direct["request_id"], *taught))
+                quote, _ = await self.reply_is_flooded_first(grants, direct, fallback)
+                (packet,) = self.packets()
+                self.assertEqual((packet.get_route_type(), packet.get_path_hash_count()), (ROUTE_TYPE_FLOOD, 0))
+                self.assertEqual(self.opened(packet)[:2], (1900000000 + number, 0))
+                # Its receipt is awaited for the longer of the two distances.
+                self.assertEqual(quote["timeout_ms"], self.flood_wait(quote, max(came, taught[0] & 63)))
+                # The taught route is kept as it is.
+                saved_now = self.bridge.contacts.get_by_key(self.peer)
+                self.assertEqual((saved_now.out_path_len, bytes(saved_now.out_path)), taught)
+
+    async def test_flooded_dm_is_answered_along_a_taught_route_of_fewer_than_six_relays_however_far_it_came(self):
+        for number, (came, taught, hashes) in enumerate((
+                (2, (5, b"KLMNO"), [b"K", b"L", b"M", b"N", b"O"]),
+                (9, (2, b"KL"), [b"K", b"L"]),
+                (9, (0x45, b"KkLlMmNnOo"), [b"Kk", b"Ll", b"Mm", b"Nn", b"Oo"]))):
+            with self.subTest(came_through=came, taught_route=taught[0]):
+                self.radio.wires.clear()
+                self.worker = DirectedReplies()
+                grants, direct, fallback, again = self.far_request(came, timestamp=1900000000 + number)
+                self.set_route(*taught)
+                self.assertTrue(grants.taught(direct["request_id"], *taught))
+                await self.flooded_dm_is_answered_directed_and_then_by_one_flood(grants, direct, fallback, hashes)
+                await self.nothing_follows(grants, direct, fallback, again)
+
+    async def test_far_reply_goes_out_as_a_directed_packet_when_no_flood_is_left_for_that_radio_or_for_anyone(self):
+        hashes = self.way_back(self.through(6))
+        others = [bytes([number]) * 32 for number in (0x51, 0x52)]       # two more radios that drew floods
+        for number, used in enumerate(([self.peer] * FLOODS_PER_PEER,
+                                       [key for key in others for _ in range(FLOODS_ALL // 2)])):
+            with self.subTest(floods_drawn_by="everyone" if number else "that radio"):
+                self.radio.wires.clear()
+                self.worker = DirectedReplies()
+                grants, direct, fallback, again = self.far_request(6, timestamp=1900000000 + number)
+                ready = await self.waits_for_the_flood_to_settle(grants, direct, fallback)
+                with self.at(ready):
+                    self.worker.floods = [(ready - 1, key) for key in used]
+                    self.assertFalse(self.worker.flood_room(self.peer))
+                    quote = await self.request("quote", **direct)
+                    self.assertEqual((quote["is_flood"], quote["route_hops"]), (False, 6), quote)
+                    self.assertNotIn("flood_fallback", quote)
+                    self.assertFalse(grants.recovery.mirror)
+                    self.assertNotIn(fallback["request_id"], grants.entries)
+                    self.assertTrue((await self.request("send", quote_token=quote["quote_token"], **direct))["sent"])
+                    await self.settled()
+                (packet,) = self.packets()
+                self.assertEqual((packet.get_route_type(), packet.get_path_hashes()), (ROUTE_TYPE_DIRECT, hashes))
+                self.assertEqual(self.opened(packet)[:2], (1900000000 + number, 0))
+                self.assertEqual(len(self.worker.floods), len(used))
+
+    async def test_far_reply_goes_out_as_a_directed_packet_from_a_repeater_that_can_send_no_single_flood(self):
+        # A repeater whose engine lacks the single flood attempt quotes no flood for a reply
+        # ("invalid route check"). The far reply is not held back for one it could never send.
+        grants, direct, fallback, again = self.far_request(6)
+        hashes = self.way_back(self.through(6))
+        ready = await self.waits_for_the_flood_to_settle(grants, direct, fallback)
+        with self.at(ready), patch.object(self.engine, "repath_single_attempt", False):
+            quote = await self.request("quote", **direct)
+            self.assertEqual((quote["is_flood"], quote["route_hops"]), (False, 6), quote)
+            self.assertFalse(grants.recovery.mirror)
+            self.assertNotIn(fallback["request_id"], grants.entries)
+            self.assertTrue((await self.request("send", quote_token=quote["quote_token"], **direct))["sent"])
+            await self.settled()
+        with self.at(grants.recovery.ready), patch.object(self.engine, "repath_single_attempt", False):
+            for args in (fallback, again):
+                self.assertNotIn("quote_token", await self.request("quote", **args))
+        (packet,) = self.packets()
+        self.assertEqual((packet.get_route_type(), packet.get_path_hashes()), (ROUTE_TYPE_DIRECT, hashes))
+        self.assertEqual(self.opened(packet)[:2], (1900000000, 0))
+        self.assertFalse(self.worker.floods)
+
+    async def test_far_reply_goes_out_as_a_directed_packet_after_all_when_the_worker_does_not_take_the_flood(self):
+        # The worker's own count of floods can be full when the station's is not (after a
+        # repeater restart). The message is not left unanswered for that.
+        grants, direct, fallback, again = self.far_request(6)
+        hashes = self.way_back(self.through(6))
+        ready = await self.waits_for_the_flood_to_settle(grants, direct, fallback)
+        with patch.object(PacketBuilder, "create_text_message", side_effect=AssertionError):
+            for moment in (ready, ready + 1, ready + MIRROR_PATIENCE):
+                with self.at(moment):
+                    self.assertEqual(await self.request("quote", **direct), {"sent": False, "reason": "unknown route"})
+        self.assertTrue(grants.recovery.mirror)
+        self.assertEqual(grants.recovery.ready, ready)                 # asking again does not renew the offer
+        handed = ready + MIRROR_PATIENCE + 0.01
+        with self.at(handed):
+            quote = await self.request("quote", **direct)
+            self.assertEqual((quote["is_flood"], quote["route_hops"]), (False, 6), quote)
+            # The flood that stood in its place is withdrawn. A directed reply has its flood after it.
+            self.assertNotIn(fallback["request_id"], grants.entries)
+            self.assertTrue((await self.request("send", quote_token=quote["quote_token"], **direct))["sent"])
+            await self.settled()
+            self.assertEqual((await self.request("quote", **fallback))["reason"], "receipt pending")
+        self.assertEqual(grants.recovery.ready, handed + max(ACK_FLOOR, quote["timeout_ms"] / 1000))
+        with self.at(grants.recovery.ready):
+            resend = await self.request("quote", **fallback)
+            self.assertTrue(resend["is_flood"] and resend["flood_fallback"], resend)
+            self.assertTrue((await self.request("send", quote_token=resend["quote_token"], **fallback))["sent"])
+            await self.settled()
+        directed, flood = self.packets()
+        self.assertEqual((directed.get_route_type(), directed.get_path_hashes()), (ROUTE_TYPE_DIRECT, hashes))
+        self.assertEqual((flood.get_route_type(), flood.get_path_hash_count()), (ROUTE_TYPE_FLOOD, 0))
+        self.assertEqual([self.opened(packet)[:2] for packet in (directed, flood)],
+                         [(1900000000, 0), (1900000000, 1)])
+        await self.nothing_follows(grants, direct, fallback, again)
+
+    async def test_dm_that_arrived_as_a_directed_packet_is_answered_by_a_directed_packet_however_long_the_route(self):
+        # Its distance is not known when it arrives, and REPATH's route check depends on a
+        # directed answer (a known limit of the far-radio rule).
+        far = b"KLMNOPQRS"
+        for number, (observation, saved, recent) in enumerate((
+                (None, (9, far), ()),
+                (dict(route="unknown", hops=0), (9, far), ()),
+                (dict(route="unknown", hops=0), (0x47, b"KkLlMmNnOoPpQq"), ()),
+                # No saved route: the reply borrows the relays of an earlier flood from this radio.
+                (dict(route="unknown", hops=0), (-1, b""), tuple(bytes([relay]) for relay in far)))):
+            with self.subTest(observation=observation, saved_route=saved[0], borrowed=len(recent)):
+                self.radio.wires.clear()
+                self.worker = DirectedReplies()
+                self.set_route(*saved)
+                grants, request_id = RequestGrants(), "e1" * 32
+                self.assertTrue(grants.offer(request_id, observation, saved=saved, recent_path=recent))
+                self.enterContext(patch("repeater.web.pilot_events.request_grants", return_value=grants))
+                self.engine.tx_delay_factor = 0
+                direct = dict(request_bound=True, linktest=True, request_id=request_id, text="Pong, relayed.",
+                              timestamp=1900000000 + number)
+                self.assertTrue(self.worker.flood_room(self.peer))
+                self.assertFalse(grants.mirrors_flood(request_id))
+                hops = len(recent) if saved[0] == -1 else saved[0] & 63
+                quote = await self.request("quote", **direct)
+                self.assertEqual((quote["is_flood"], quote["route_hops"]), (False, hops), quote)
+                self.assertGreaterEqual(hops, FAR_RELAYS)
+                self.assertFalse(grants.recovery.mirror)
+                self.assertNotIn(flood_fallback_id(request_id), grants.entries)
+                self.assertTrue((await self.request("send", quote_token=quote["quote_token"], **direct))["sent"])
+                await self.settled()
+                (packet,) = self.packets()
+                self.assertEqual((packet.get_route_type(), packet.get_path_hash_count()), (ROUTE_TYPE_DIRECT, hops))
+                self.assertFalse(self.worker.floods)
+
+    async def test_a_flood_waits_for_its_receipt_by_the_distance_of_the_radio_it_is_for(self):
+        weak = dict(route="direct", hops=0, snr_db=1.0, rssi_dbm=-101)
+        # The message came by flood each time, so its own copies tell the distance. A route
+        # saved before it is as old as the one the radio gave up when it flooded: shorter or
+        # longer, it does not count. One that the radio's own PATH has taught since does.
+        # (What the message showed, the saved route when it arrived, the saved route now, relays.)
+        for observation, saved, now, relays in (
+                (weak, (0, b""), None, 0),                  # no relay between: the firmware's own time
+                (weak, (3, b"KLM"), None, 0),               # heard with no relay, whatever was saved
+                (weak, (8, b"KLMNOPQR"), None, 0),
+                (self.through(6), (-1, b""), None, 6),
+                (self.through(7), (2, b"KL"), None, 7),
+                (self.through(6), (8, b"KLMNOPQR"), None, 6),
+                (self.through(2), (-1, b""), (7, b"KLMNOPQ"), 7),       # taught since, and longer
+                (self.through(8), (-1, b""), (6, b"KLMNOP"), 8),        # taught since, and shorter
+                (self.through(12), (-1, b""), None, 12),
+                (self.through(63), (-1, b""), None, 63)):
+            with self.subTest(relays=relays, saved_route=saved[0], taught=now):
+                self.worker = DirectedReplies()
+                self.set_route(*saved)
+                grants, direct, fallback = self.ping_request(observation, saved=saved)
+                if now:
+                    self.set_route(*now)
+                self.assertEqual((await self.request("quote", **direct))["reason"], "unknown route")
+                quote = await self.request("quote", **fallback)
+                self.assertTrue(quote["is_flood"] and quote["flood_fallback"], quote)
+                firmware = calc_flood_timeout_ms(quote["estimated_ms"])
+                self.assertEqual(quote["timeout_ms"], self.flood_wait(quote, relays))
+                if relays:
+                    self.assertGreater(quote["timeout_ms"], firmware)
+                else:
+                    self.assertEqual(quote["timeout_ms"], firmware)
+                if relays == 63:
+                    self.assertEqual(quote["timeout_ms"], FLOOD_WAIT_MAX_MS)
+                self.worker.quote.abandon()
+                self.worker.quote = None
+        self.assertFalse(self.radio.wires)
+
+    async def test_a_directed_replys_receipt_wait_is_the_firmwares_and_the_flood_after_it_waits_by_distance(self):
+        for number, relays in enumerate((2, 5)):
+            with self.subTest(relays=relays):
+                self.radio.wires.clear()
+                self.worker = DirectedReplies()
+                self.set_route(-1, b"")
+                grants, direct, fallback = self.ping_request(self.through(relays), saved=(-1, b""))
+                direct["timestamp"] = fallback["timestamp"] = 1900000000 + number
+                quote = await self.request("quote", **direct)
+                self.assertEqual((quote["is_flood"], quote["route_hops"]), (False, relays), quote)
+                self.assertEqual(quote["timeout_ms"], calc_direct_timeout_ms_for_hops(quote["estimated_ms"], relays))
+                self.assertTrue((await self.request("send", quote_token=quote["quote_token"], **direct))["sent"])
+                await self.settled()
+                with self.at(grants.recovery.ready):
+                    resend = await self.request("quote", **fallback)
+                    self.assertTrue(resend["is_flood"] and resend["flood_fallback"], resend)
+                    self.assertEqual(resend["timeout_ms"], self.flood_wait(resend, relays))
+                    self.assertGreater(resend["timeout_ms"], calc_flood_timeout_ms(resend["estimated_ms"]))
+        # A reply along a saved route to a message that opened nothing here: as it always was.
+        self.worker = DirectedReplies()
+        for route, hops in (((0, b""), 0), ((0x42, b"\x12\x34\x56\x78"), 2), ((7, b"KLMNOPQ"), 7)):
+            self.set_route(*route)
+            quote = await self.request("quote")
+            self.assertEqual((quote["is_flood"], quote["route_hops"]), (False, hops), quote)
+            self.assertEqual(quote["timeout_ms"], calc_direct_timeout_ms_for_hops(quote["estimated_ms"], hops))
+            self.worker.quote = None
+
+    async def test_the_route_checks_flood_waits_for_its_receipt_by_distance_as_every_flood_does(self):
+        # repath_request offers a REPATH that came by flood through two relays.
+        grants, args = self.repath_request()
+        self.set_route(-1, b"")
+        quote = await self.request("quote", **args)
+        self.assertTrue(quote["is_flood"] and quote["repath"], quote)
+        self.assertEqual(quote["timeout_ms"], self.flood_wait(quote, 2))
+        self.assertGreater(quote["timeout_ms"], calc_flood_timeout_ms(quote["estimated_ms"]))
+        self.worker.quote.abandon()
+        self.worker.quote = None
+        # The REPATH came by flood, so a longer route that was saved before it does not count:
+        # the two relays it came through are the distance.
+        self.worker = DirectedReplies()
+        grants, args = self.repath_request(saved=(8, b"KLMNOPQR"))
+        self.set_route(8, b"KLMNOPQR")
+        quote = await self.request("quote", **args)
+        self.assertTrue(quote["is_flood"] and quote["repath"], quote)
+        self.assertEqual(quote["timeout_ms"], self.flood_wait(quote, 2))
+        self.worker.quote.abandon()
+        self.worker.quote = None
+        # A longer route that the radio's own PATH has taught since the REPATH arrived does.
+        self.worker = DirectedReplies()
+        grants, args = self.repath_request(saved=(-1, b""))
+        self.set_route(8, b"KLMNOPQR")
+        quote = await self.request("quote", **args)
+        self.assertTrue(quote["is_flood"] and quote["repath"], quote)
+        self.assertEqual(quote["timeout_ms"], self.flood_wait(quote, 8))
+        self.assertFalse(self.radio.wires)
+
+    async def test_a_reply_flooded_first_is_flooded_once_more_when_no_receipt_comes_and_then_nothing_follows(self):
+        for number, relays in enumerate((6, 12)):
+            with self.subTest(relays=relays):
+                self.radio.wires.clear()
+                self.worker = DirectedReplies()
+                stamp = 1900000000 + number
+                grants, direct, fallback, again = self.far_request(relays, timestamp=stamp)
+                source = direct["request_id"]
+                first, handed = await self.reply_is_flooded_first(grants, direct, fallback)
+                # The same words stand by as one more flood, for as long as the station told
+                # the worker to wait for the first one's receipt, and ten seconds at least. The
+                # quote says so, which is how the worker knows to keep the words.
+                self.assertIs(first.get("flood_again"), True)
+                self.assertIn(again["request_id"], grants.entries)
+                self.assertEqual(first["timeout_ms"], self.flood_wait(first, relays))
+                due = handed + max(ACK_FLOOR, first["timeout_ms"] / 1000)
+                self.assertEqual(grants.recovery.retry_ready, due)
+                if relays == 12:
+                    self.assertGreater(due, handed + ACK_FLOOR + 5)
+                with patch.object(PacketBuilder, "create_text_message", side_effect=AssertionError):
+                    for moment in (handed, handed + ACK_FLOOR - 0.01, due - 0.01):
+                        with self.at(moment):
+                            self.assertEqual(await self.request("quote", **again),
+                                             {"sent": False, "reason": "receipt pending"})
+                with self.at(due):
+                    # It says what the first flood said, with its timestamp, or nothing.
+                    for other in (dict(text="Other words"), dict(timestamp=1900000030)):
+                        reason = (await self.request("quote", **(again | other)))["reason"]
+                        self.assertEqual(reason, "flood fallback unavailable")
+                    second = await self.request("quote", **again)
+                    self.assertTrue(second["is_flood"] and second["flood_fallback"], second)
+                    self.assertEqual(second["route_hops"], 0)
+                    self.assertNotIn("repath", second)
+                    # Another attempt of the same message: its receipt cannot be taken for the first one's.
+                    self.assertNotEqual(second["expected_ack"], first["expected_ack"])
+                    self.assertEqual(second["timeout_ms"], first["timeout_ms"])
+                    # Nothing follows a second transmission, and the quote does not say otherwise.
+                    self.assertNotIn("flood_again", second)
+                    self.assertFalse(grants.finished(source))
+                    sent = await self.request("send", quote_token=second["quote_token"], **again)
+                    self.assertTrue(sent["sent"] and sent["is_flood"] and sent["flood_fallback"], sent)
+                    await self.settled()
+                    # The reply has gone out twice. Whatever the person's radio still sends of the
+                    # message is the same request from here on (finished in pilot_requests.py).
+                    self.assertTrue(grants.finished(source))
+                    # Each of the two is counted against the flood limits.
+                    self.assertEqual(self.worker.floods, [(handed, self.peer), (due, self.peer)])
+                    self.assertFalse((await self.request("send", quote_token=second["quote_token"], **again))["sent"])
+                one, two = self.packets()
+                for packet in (one, two):
+                    self.assertEqual((packet.get_route_type(), packet.get_payload_type(), packet.get_path_hash_count()),
+                                     (ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_TXT_MSG, 0))
+                self.assertEqual([self.opened(packet) for packet in (one, two)],
+                                 [(stamp, 0, "Pong, relayed."), (stamp, 1, "Pong, relayed.")])
+                self.assertEqual(set(grants.entries), {source, fallback["request_id"], again["request_id"]})
+                await self.nothing_follows(grants, direct, fallback, again)
+
+    async def test_the_second_flood_needs_room_in_the_flood_limits_as_the_first_did(self):
+        grants, direct, fallback, again = self.far_request(6)
+        ready = await self.waits_for_the_flood_to_settle(grants, direct, fallback)
+        with self.at(ready):
+            # Five earlier floods to this radio, which leave the ten-minute window eleven seconds from now.
+            # One short of the limit, the reply is still flooded first, and with that the limit is reached.
+            self.worker.floods = [(ready - FLOOD_WINDOW + 11, self.peer)] * (FLOODS_PER_PEER - 1)
+            self.assertEqual((await self.request("quote", **direct))["reason"], "unknown route")
+            first = await self.request("quote", **fallback)
+            self.assertTrue((await self.request("send", quote_token=first["quote_token"], **fallback))["sent"])
+            await self.settled()
+            self.assertEqual(len(self.worker.floods), FLOODS_PER_PEER)
+        due = grants.recovery.retry_ready
+        self.assertEqual(due, ready + ACK_FLOOR)
+        with self.at(due):
+            # The receipt wait is over and no flood is left for this radio. Asking spends nothing.
+            self.assertEqual(await self.request("quote", **again),
+                             {"sent": False, "reason": "flood fallback unavailable"})
+            self.assertIsNotNone(grants.available(again["request_id"]))
+        with self.at(ready + 12):
+            second = await self.request("quote", **again)
+            self.assertTrue(second["is_flood"] and second["flood_fallback"], second)
+            self.assertTrue((await self.request("send", quote_token=second["quote_token"], **again))["sent"])
+            await self.settled()
+            self.assertEqual(self.worker.floods, [(ready, self.peer), (ready + 12, self.peer)])
+        self.assertEqual([self.opened(packet)[1] for packet in self.packets()], [0, 1])
+
+    async def test_three_far_replies_without_a_receipt_use_up_one_radios_floods_and_the_next_goes_out_directed(self):
+        # A far reply costs up to two of the six floods one radio may draw in ten minutes.
+        self.assertEqual((FLOODS_PER_PEER, FLOODS_ALL), (6, 12))
+        self.set_route(-1, b"")
+        grants = RequestGrants()
+        self.enterContext(patch("repeater.web.pilot_events.request_grants", return_value=grants))
+        self.engine.tx_delay_factor = 0
+        start = time.monotonic()
+        for number in range(4):
+            request_id = "%02x" % (0xd1 + number) * 32
+            direct = dict(request_bound=True, linktest=True, request_id=request_id, text="Pong, relayed.",
+                          timestamp=1900000000 + number)
+            fallback = dict(direct, request_id=flood_fallback_id(request_id))
+            again = dict(direct, request_id=flood_retry_id(request_id))
+            arrived = start + 60 * number
+            with self.at(arrived):
+                self.assertTrue(grants.offer(request_id, self.through(6), saved=(-1, b"")))
+            with self.at(arrived + SETTLE_MIN):
+                answer = await self.request("quote", **direct)
+                if number == 3:
+                    break
+                self.assertEqual(answer, {"sent": False, "reason": "unknown route"})
+                first = await self.request("quote", **fallback)
+                self.assertTrue((await self.request("send", quote_token=first["quote_token"], **fallback))["sent"])
+                await self.settled()
+            with self.at(grants.recovery.retry_ready):
+                second = await self.request("quote", **again)
+                self.assertTrue((await self.request("send", quote_token=second["quote_token"], **again))["sent"])
+                await self.settled()
+            self.assertEqual(len(self.worker.floods), 2 * (number + 1))
+        # The fourth message in these minutes: no flood is left for this radio, so its reply is a directed packet.
+        self.assertEqual((answer["is_flood"], answer["route_hops"]), (False, 6), answer)
+        self.assertEqual((len(self.worker.floods), len(self.radio.wires)), (FLOODS_PER_PEER, FLOODS_PER_PEER))
+        self.assertTrue(all(packet.get_route_type() == ROUTE_TYPE_FLOOD for packet in self.packets()))
+
+    async def test_nothing_follows_a_flood_that_followed_a_directed_reply(self):
+        # Directed, then one flood, then nothing: the second flood's id is never open for such a reply.
+        shapes = (
+            (dict(route="direct", hops=0, snr_db=12.5, rssi_dbm=-81), (0, b""), None, []),   # a clear neighbour
+            (self.through(2), (-1, b""), None, self.way_back(self.through(2))),              # the way the DM came
+            (self.through(5), (2, b"KL"), None, self.way_back(self.through(5))),             # not a route from before
+            (self.through(2), (-1, b""), (3, b"KLM"), [b"K", b"L", b"M"]),                   # a route the radio taught
+        )
+        for number, (observation, saved, taught, hashes) in enumerate(shapes):
+            with self.subTest(observation=observation, saved_route=saved[0], taught=taught):
+                self.radio.wires.clear()
+                self.worker = DirectedReplies()
+                self.set_route(*saved)
+                grants, direct, fallback = self.ping_request(observation, waited=False, saved=saved)
+                stamp = direct["timestamp"] = fallback["timestamp"] = 1900000000 + number
+                again = dict(direct, request_id=flood_retry_id(direct["request_id"]))
+                if taught:
+                    self.set_route(*taught)
+                await self.flooded_dm_is_answered_directed_and_then_by_one_flood(grants, direct, fallback, hashes)
+                directed, flood = self.packets()
+                self.assertEqual([self.opened(packet)[:2] for packet in (directed, flood)], [(stamp, 0), (stamp, 1)])
+                self.assertNotIn(again["request_id"], grants.entries)
+                await self.nothing_follows(grants, direct, fallback, again)
+
+    async def test_no_second_flood_stands_by_when_its_time_would_come_after_the_worker_has_given_the_reply_up(self):
+        # The worker holds a reply for 75 s from the message's arrival and then drops it (WORKER_HOLD).
+        # Six relays: a wait of ten seconds. Twelve relays: the longer wait that the station quotes.
+        for number, (relays, waited, offered) in enumerate(((6, 64, True), (6, 66, False),
+                                                            (12, 56, True), (12, 57, False))):
+            with self.subTest(relays=relays, seconds_after_the_message=waited):
+                self.radio.wires.clear()
+                self.worker = DirectedReplies()
+                grants, direct, fallback, again = self.far_request(relays, timestamp=1900000000 + number)
+                arrived = grants.entries[direct["request_id"]].deadline - GRANT_SECONDS
+                with self.at(arrived + waited):
+                    self.assertEqual((await self.request("quote", **direct))["reason"], "unknown route")
+                    first = await self.request("quote", **fallback)
+                    self.assertTrue(first["is_flood"] and first["flood_fallback"], first)
+                    self.assertTrue((await self.request("send", quote_token=first["quote_token"], **fallback))["sent"])
+                    await self.settled()
+                wait = max(ACK_FLOOR, first["timeout_ms"] / 1000)
+                self.assertEqual(waited + wait <= WORKER_HOLD, offered)
+                self.assertEqual(again["request_id"] in grants.entries, offered)
+                if offered:
+                    self.assertEqual(grants.recovery.retry_ready, arrived + waited + wait)
+                else:
+                    await self.nothing_follows(grants, direct, fallback, again)
+                self.assertEqual(len(self.radio.wires), 1)
+
+    async def test_a_flood_whose_handoff_fails_or_is_not_confirmed_is_followed_by_nothing_and_waited_for_by_nobody(self):
+        # The worker is told that such a reply was not sent. It records that, repeats nothing and
+        # waits for no receipt. A table that went on waiting took the person's later attempts for
+        # repeats of a reply still on its way, with nothing on the air.
+        router, injector = type(self.daemon.router), self.bridge._packet_injector
+        inject = router.inject_packet
+
+        async def breaks(self, packet, **kwargs):
+            await inject(self, packet, **kwargs)                  # admitted, and on the air
+            raise OSError("the injector failed after the transmission")
+
+        for number, how in enumerate(("not confirmed", "failed")):
+            with self.subTest(handoff=how):
+                self.radio.wires.clear()
+                self.worker = DirectedReplies()
+                grants, direct, fallback, again = self.far_request(12, timestamp=1900000000 + number)
+                source = direct["request_id"]
+                ready = await self.waits_for_the_flood_to_settle(grants, direct, fallback)
+                with self.at(ready):
+                    self.assertEqual((await self.request("quote", **direct))["reason"], "unknown route")
+                    first = await self.request("quote", **fallback)
+                    self.assertIs(first.get("flood_again"), True)
+                    if how == "failed":
+                        with patch.object(router, "inject_packet", breaks):
+                            # The companion's own injector, bound as the station binds it.
+                            self.bridge._packet_injector = partial(self.daemon.router.inject_packet,
+                                                                   **injector.keywords)
+                            with self.assertRaises(OSError):
+                                await self.request("send", quote_token=first["quote_token"], **fallback)
+                        self.bridge._packet_injector = injector
+                    else:
+                        self.radio.reply = None                   # the driver does not confirm the transmission
+                        result = await self.request("send", quote_token=first["quote_token"], **fallback)
+                        self.radio.reply = {}
+                        self.assertEqual(result, {"sent": False, "reason": "handoff unconfirmed"})
+                    await self.settled()
+                    # It may have gone out: it is counted, and the request is spent. Nothing stands
+                    # by after it, and its receipt is waited for by nobody, long as the wait for a
+                    # radio twelve relays away would have been.
+                    self.assertEqual((len(self.radio.wires), len(self.worker.floods)), (1, 1))
+                    self.assertNotIn(again["request_id"], grants.entries)
+                    self.assertGreater(first["timeout_ms"], ACK_FLOOR * 1000)
+                    self.assertEqual((grants.recovery.awaited, grants.recovery.awaited_until), (None, 0))
+                    self.assertFalse(grants.unsettled(source) or grants.finished(source))
+                await self.nothing_follows(grants, direct, fallback, again)
+        # A second flood whose handoff is not confirmed: the reply has not gone out twice for
+        # certain, so the message is not finished, and nothing is waited for either.
+        self.radio.wires.clear()
+        self.worker = DirectedReplies()
+        grants, direct, fallback, again = self.far_request(6, timestamp=1900000009)
+        source = direct["request_id"]
+        first, handed = await self.reply_is_flooded_first(grants, direct, fallback)
+        with self.at(handed + max(ACK_FLOOR, first["timeout_ms"] / 1000)):
+            second = await self.request("quote", **again)
+            self.radio.reply = None
+            result = await self.request("send", quote_token=second["quote_token"], **again)
+            self.assertEqual(result, {"sent": False, "reason": "handoff unconfirmed"})
+            await self.settled()
+            self.assertEqual((grants.recovery.awaited, grants.recovery.awaited_until), (None, 0))
+            self.assertFalse(grants.unsettled(source) or grants.finished(source))
+        self.assertEqual((len(self.radio.wires), len(self.worker.floods)), (2, 2))
+
+    async def test_a_second_flood_that_the_worker_asks_for_is_still_to_come_while_the_transmitter_is_busy(self):
+        # The worker asks for the second flood as soon as it may, and is put off for as long as
+        # the transmitter is busy with other traffic. It asks again every second or so. A station
+        # that stopped expecting the flood three seconds after it could first be asked for
+        # answered the handset's next attempt as a request of its own, which took the place of
+        # the reply that was still waiting.
+        grants, direct, fallback, again = self.far_request(7)
+        source = direct["request_id"]
+        first, handed = await self.reply_is_flooded_first(grants, direct, fallback)
+        due = handed + max(ACK_FLOOR, first["timeout_ms"] / 1000)
+        self.assertEqual(grants.recovery.retry_until, due + RETRY_PATIENCE)
+        with self.at(due - 1):
+            # Asked for too early, it is not yet to be had. That moves nothing: it is expected
+            # until three seconds after its time in any case.
+            self.assertEqual(await self.request("quote", **again), {"sent": False, "reason": "receipt pending"})
+            self.assertEqual(grants.recovery.retry_until, due + RETRY_PATIENCE)
+        async with self.engine._tx_lock:
+            for moment in (due, due + 2, due + 4.5, due + 7):
+                with self.at(moment):
+                    self.assertEqual(await self.request("quote", **again), {"sent": False, "reason": BUSY})
+                    self.assertEqual(grants.recovery.retry_until, moment + RETRY_PATIENCE)
+                    self.assertTrue(grants.unsettled(source))
+        # The worker stops asking (a stop, the spacing between its replies). Three seconds later
+        # the flood is expected no longer, and an attempt of the message is answered again.
+        for moment, to_come in ((due + 7 + RETRY_PATIENCE, True), (due + 7 + RETRY_PATIENCE + 0.01, False)):
+            with self.at(moment):
+                self.assertEqual(grants.unsettled(source), to_come)
+        self.assertEqual(len(self.radio.wires), 1)
+
+    async def test_a_second_flood_that_the_worker_asks_for_is_still_to_come_while_a_later_attempt_holds_it_back(self):
+        # The handset's next attempt comes by flood while the second flood is still to come, and
+        # that flood waits for the attempt's repeaters: when the first flood's receipt wait is
+        # over, the station goes on answering "receipt pending". The worker asks every second or
+        # so, and after each of these asks the flood is expected for three seconds more, as it
+        # is after an ask that a busy transmitter puts off. (They did not count: the station
+        # stopped expecting the flood that it was holding back itself, and answered the
+        # handset's attempt after that as a request of its own, which withdrew the flood.)
+        grants, direct, fallback, again = self.far_request(13)
+        source = direct["request_id"]
+        first, handed = await self.reply_is_flooded_first(grants, direct, fallback)
+        due = handed + max(ACK_FLOOR, first["timeout_ms"] / 1000)
+        attempt = grants.entries[source].route.first + 23
+        self.assertLess(attempt, due)                                 # thirteen relays: a wait of 19.9 s
+        with self.at(attempt):
+            grants.repeated(source, "e9" * 32, self.through(13))
+        asks = (due, due + 1.1, due + 2.2, due + 3.3)
+        for moment in asks:
+            with self.at(moment):
+                grants.heard_exchange()                               # a repeater's copy of that attempt
+                self.assertEqual(await self.request("quote", **again), {"sent": False, "reason": "receipt pending"})
+                self.assertEqual(grants.recovery.retry_until, moment + RETRY_PATIENCE)
+                self.assertTrue(grants.unsettled(source))
+        # The last of them came when the first flood's own receipt was waited for no longer.
+        self.assertGreater(asks[-1], grants.recovery.awaited_until)
+        # Should the worker ask no more (a stop, the spacing between its replies), the flood is
+        # expected for three seconds from that ask, and no longer.
+        over = asks[-1] + RETRY_PATIENCE
+        for moment, to_come in ((over, True), (over + 0.01, False)):
+            with self.at(moment):
+                self.assertEqual(grants.unsettled(source), to_come)
+        # The worker does ask again. When the repeaters have been quiet for long enough, the flood goes out.
+        with self.at(grants.recovery.retry_ready):
+            second = await self.request("quote", **again)
+            self.assertTrue(second["is_flood"] and second["flood_fallback"], second)
+            self.assertTrue((await self.request("send", quote_token=second["quote_token"], **again))["sent"])
+            await self.settled()
+        self.assertEqual([self.opened(packet)[:2] for packet in self.packets()], [(1900000000, 0), (1900000000, 1)])
+
+        # Those three seconds are the second flood's alone. An ask for a reply's first flood that
+        # is refused in the same words moves nothing, as before.
+        async def refused(grants, fallback):
+            before = dict(vars(grants.recovery))
+            self.assertEqual(await self.request("quote", **fallback), {"sent": False, "reason": "receipt pending"})
+            self.assertEqual(vars(grants.recovery), before)
+
+        with self.subTest(first_flood="after a directed reply, while that reply's receipt may come"):
+            self.set_route(1, b"R")
+            grants, direct, fallback = self.ping_request()
+            direct["timestamp"] = fallback["timestamp"] = 1900000001
+            quote = await self.request("quote", **direct)
+            self.assertTrue((await self.request("send", quote_token=quote["quote_token"], **direct))["sent"])
+            await self.settled()
+            await refused(grants, fallback)
+        with self.subTest(first_flood="for a missing route, while the PATH exchange has its time"):
+            grants, direct, fallback, _ = self.no_route_request(1000, timestamp=1900000002)
+            with self.at(1001):
+                self.assertEqual((await self.request("quote", **direct))["reason"], "unknown route")
+                await refused(grants, fallback)
+
+    async def test_the_pages_after_a_far_reply_are_directed_and_no_flood_ever_stands_by_for_one(self):
+        from repeater.web.pilot_requests import follow_up_id
+        # TOUR from seven relays away. Its introduction is flooded first. Its pages are not: a
+        # follow-up never floods, and nothing is offered after one, whatever became of it.
+        grants, direct, fallback, again = self.far_request(7)
+        for args in (direct, fallback, again):
+            args.pop("linktest")
+        source = direct["request_id"]
+        self.assertEqual(grants.offer_follow_ups(source), 4)
+        first, handed = await self.reply_is_flooded_first(grants, direct, fallback)
+        self.assertIn(again["request_id"], grants.entries)
+        page_id = follow_up_id(source, 1)
+        page = dict(request_bound=True, request_id=page_id, text="Tour page 1", timestamp=1900000005)
+        # The flood's receipt is the one that is waited for (awaiting). A page's never is.
+        waited = grants.recovery.awaited, grants.recovery.awaited_until
+        self.assertEqual(waited[0], first["expected_ack"])
+        with self.at(handed + 1):
+            quote = await self.request("quote", **page)
+            self.assertEqual((quote["is_flood"], quote["route_hops"]), (False, 7), quote)
+            self.assertNotIn("flood_fallback", quote)
+            self.assertTrue((await self.request("send", quote_token=quote["quote_token"], **page))["sent"])
+            await self.settled()
+        self.assertEqual((grants.recovery.awaited, grants.recovery.awaited_until), waited)
+        flood, sent_page = self.packets()
+        self.assertEqual((sent_page.get_route_type(), sent_page.get_path_hashes()),
+                         (ROUTE_TYPE_DIRECT, self.way_back(self.through(7))))
+        for derived in (flood_fallback_id(page_id), flood_retry_id(page_id)):
+            self.assertNotIn(derived, grants.entries)
+            for moment in (handed + 1, handed + 1 + ACK_FLOOR, handed + 60):
+                with self.at(moment):
+                    for words in (page, direct):
+                        self.assertEqual(await self.request("quote", **dict(words, request_id=derived)),
+                                         {"sent": False, "reason": "authenticated command consumed or expired"})
+        # The reply's own second flood carries the reply's words or nothing: never a page's.
+        with self.at(grants.recovery.retry_ready):
+            self.assertEqual((await self.request("quote", **dict(page, request_id=again["request_id"])))["reason"],
+                             "flood fallback unavailable")
+            self.assertIsNotNone(grants.available(again["request_id"]))
+        self.assertEqual((len(self.radio.wires), len(self.worker.floods)), (2, 1))
+
+    async def test_the_first_floods_receipt_withdraws_the_second_flood_and_leaves_an_earlier_miss_as_it_was(self):
+        grants, direct, fallback, again = self.request_on_the_subscription(self.through(6))
+        # Directed replies to this handset that went without a receipt a moment ago, one in each of its tables.
+        miss, other = (time.monotonic() - 5, 0x1111), (time.monotonic() - 7, 0x2222)
+        grants.missed, self.sub.bot_dm_grants.missed = miss, other
+        first, handed = await self.reply_is_flooded_first(grants, direct, fallback)
+        self.assertIn(again["request_id"], grants.entries)
+        # The handset's receipt for the flood comes back, as the radio reports it.
+        self.assertTrue(await self.bridge._try_confirm_send(first["expected_ack"]))
+        self.assertNotIn(again["request_id"], grants.entries)
+        # The handset has its reply, and nothing of it is waited for any longer (awaiting). What
+        # keeps its later attempts the same request from here on is that the message is
+        # finished (pilot_requests.py).
+        with self.at(handed + 1):
+            self.assertFalse(grants.unsettled(direct["request_id"]))
+        # The flood arrived. That says nothing about a directed route to this radio.
+        self.assertEqual((grants.missed, self.sub.bot_dm_grants.missed), (miss, other))
+        event = self.sub.queue.get_nowait()
+        self.assertEqual((event["type"], event["tag"]), ("ack", first["expected_ack"]))
+        due = handed + max(ACK_FLOOR, first["timeout_ms"] / 1000)
+        for moment in (due, due + 30):
+            with self.at(moment):
+                for args in (direct, fallback, again):
+                    self.assertEqual(await self.request("quote", **args),
+                                     {"sent": False, "reason": "authenticated command consumed or expired"})
+        self.assertEqual((len(self.radio.wires), len(self.worker.floods)), (1, 1))
+
+    async def test_a_receipt_that_comes_while_the_first_flood_is_handed_over_leaves_no_second_flood(self):
+        # A neighbour heard weakly: its receipt can be back before the handoff has returned.
+        weak = dict(route="direct", hops=0, snr_db=1.0, rssi_dbm=-101)
+        grants, direct, fallback, again = self.request_on_the_subscription(weak, saved=(0, b""))
+        ready = await self.waits_for_the_flood_to_settle(grants, direct, fallback)
+        confirmed = []
+        with self.at(ready):
+            self.assertEqual((await self.request("quote", **direct))["reason"], "unknown route")
+            first = await self.request("quote", **fallback)
+            self.assertTrue(first["is_flood"] and first["flood_fallback"], first)
+
+            async def send_with_fast_ack(data):
+                self.radio.wires.append(data)
+                confirmed.append(await self.bridge._try_confirm_send(first["expected_ack"]))
+                return {}
+
+            self.radio.send = send_with_fast_ack
+            self.assertTrue((await self.request("send", quote_token=first["quote_token"], **fallback))["sent"])
+            await self.settled()
+        self.assertEqual(confirmed, [True])
+        self.assertNotIn(again["request_id"], grants.entries)
+        for moment in (ready, ready + ACK_FLOOR, ready + 30):
+            with self.at(moment):
+                self.assertEqual(await self.request("quote", **again),
+                                 {"sent": False, "reason": "authenticated command consumed or expired"})
+        self.assertEqual((len(self.radio.wires), len(self.worker.floods)), (1, 1))
+
+    async def test_the_first_floods_receipt_stops_a_second_flood_that_is_already_quoted(self):
+        for number, during_handoff in enumerate((False, True)):
+            with self.subTest(receipt_arrives="during the handoff" if during_handoff else "before the send"):
+                self.radio.wires.clear()
+                self.worker = DirectedReplies()
+                grants, direct, fallback, again = self.request_on_the_subscription(self.through(6), number=number)
+                first, handed = await self.reply_is_flooded_first(grants, direct, fallback)
+                schedule = self.engine.schedule_retransmit
+
+                async def late_receipt(*pos, **kwargs):
+                    self.assertTrue(await self.bridge._try_confirm_send(first["expected_ack"]))
+                    return await schedule(*pos, **kwargs)
+
+                with self.at(grants.recovery.retry_ready):
+                    second = await self.request("quote", **again)
+                    self.assertTrue(second["is_flood"] and second["flood_fallback"], second)
+                    if during_handoff:
+                        with patch.object(self.engine, "schedule_retransmit", late_receipt):
+                            result = await self.request("send", quote_token=second["quote_token"], **again)
+                        self.assertEqual((result["sent"], result.get("untransmitted")), (False, True), result)
+                    else:
+                        self.assertTrue(await self.bridge._try_confirm_send(first["expected_ack"]))
+                        result = await self.request("send", quote_token=second["quote_token"], **again)
+                        self.assertFalse(result["sent"], result)
+                    await self.settled()
+                    self.assertNotIn(again["request_id"], grants.entries)
+                    self.assertNotIn("quote_token", await self.request("quote", **again))
+                self.assertEqual((len(self.radio.wires), len(self.worker.floods)), (1, 1))
+
+    async def test_a_late_receipt_for_a_directed_reply_still_withdraws_every_flood_that_could_follow_it(self):
+        grants, direct, fallback, again = self.request_on_the_subscription(self.through(2))
+        ready = await self.waits_for_the_flood_to_settle(grants, direct, fallback)
+        with self.at(ready):
+            quote = await self.request("quote", **direct)
+            self.assertEqual((quote["is_flood"], quote["route_hops"]), (False, 2), quote)
+            self.assertTrue((await self.request("send", quote_token=quote["quote_token"], **direct))["sent"])
+            await self.settled()
+        due = grants.recovery.ready
+        self.assertEqual(due, ready + max(ACK_FLOOR, quote["timeout_ms"] / 1000))
+        # An older miss in the table of this handset's link tests.
+        self.sub.bot_dm_grants.missed = (time.monotonic() - 30, 0x2222)
+        with self.at(due + 2):
+            # The wait is over and the flood could be asked for. Then the receipt comes after all.
+            self.assertIsNotNone(grants.available(fallback["request_id"]))
+            self.assertTrue(await self.bridge._try_confirm_send(quote["expected_ack"]))
+            self.assertEqual((grants.recovery, grants.missed, self.sub.bot_dm_grants.missed), (None, None, None))
+            for args in (fallback, again):
+                self.assertNotIn(args["request_id"], grants.entries)
+                self.assertEqual(await self.request("quote", **args),
+                                 {"sent": False, "reason": "authenticated command consumed or expired"})
+        self.assertEqual(len(self.radio.wires), 1)
+        self.assertFalse(self.worker.floods)
+
+    async def test_a_newer_dm_withdraws_the_second_flood_even_when_it_is_already_quoted(self):
+        for number, quoted in enumerate((False, True)):
+            with self.subTest(second_flood_quoted=quoted):
+                self.radio.wires.clear()
+                self.worker = DirectedReplies()
+                grants, direct, fallback, again = self.far_request(timestamp=1900000000 + number)
+                await self.reply_is_flooded_first(grants, direct, fallback)
+                with self.at(grants.recovery.retry_ready):
+                    if quoted:
+                        second = await self.request("quote", **again)
+                        self.assertTrue(second["is_flood"] and second["flood_fallback"], second)
+                    self.assertTrue(grants.offer("ef" * 32))                 # the person writes again
+                    for derived in (fallback["request_id"], again["request_id"]):
+                        self.assertNotIn(derived, grants.entries)
+                    if quoted:
+                        result = await self.request("send", quote_token=second["quote_token"], **again)
+                        self.assertFalse(result["sent"], result)
+                    self.assertNotIn("quote_token", await self.request("quote", **again))
+                self.assertEqual((len(self.radio.wires), len(self.worker.floods)), (1, 1))
+
+    async def test_a_second_flood_that_never_reached_the_radio_can_be_asked_for_again_and_reopens_nothing_else(self):
+        grants, direct, fallback, again = self.far_request(6)
+        await self.reply_is_flooded_first(grants, direct, fallback)
+        with self.at(grants.recovery.retry_ready):
+            quote = await self.request("quote", **again)
+            # The repeater transmitted something else since the quote: the send is turned away before the radio.
+            self.engine.airtime_mgr.record_tx(50)
+            declined = await self.request("send", quote_token=quote["quote_token"], **again)
+            self.assertEqual(declined, {"sent": False, "reason": "local airtime changed", "untransmitted": True})
+            self.assertEqual((len(self.radio.wires), len(self.worker.floods)), (1, 1))
+            # The reply has had its first transmission: neither the directed packet nor the first flood is open again.
+            for args in (direct, fallback):
+                self.assertEqual(await self.request("quote", **args),
+                                 {"sent": False, "reason": "authenticated command consumed or expired"})
+            self.assertTrue(grants.claimed(direct["request_id"]) and grants.claimed(fallback["request_id"]))
+            # The second flood is. A quote that expires unused does not spend it either.
+            stale = await self.request("quote", **again)
+            self.assertEqual((await self.request("quote", **again))["reason"], BUSY)
+            self.worker.quote.deadline = 0
+            fresh = await self.request("quote", **again)
+            self.assertNotEqual(fresh["quote_token"], stale["quote_token"])
+            self.assertFalse((await self.request("send", quote_token=stale["quote_token"], **again))["sent"])
+            self.assertTrue((await self.request("send", quote_token=fresh["quote_token"], **again))["sent"])
+            await self.settled()
+        self.assertEqual([self.opened(packet)[:2] for packet in self.packets()], [(1900000000, 0), (1900000000, 1)])
+        await self.nothing_follows(grants, direct, fallback, again)
+
+    async def test_a_route_learned_after_the_first_flood_does_not_stop_the_second(self):
+        # A DM that arrived as a directed packet from a radio whose last flood had come through
+        # seven relays. Its reply could borrow that way back, but the borrowed relays have had
+        # their time when the worker asks, and the station holds no route: the reply is flooded
+        # after the route grace. That flood is the first transmission to a far radio.
+        self.set_route(-1, b"")
+        borrowed = tuple(bytes([0x31 + relay]) for relay in range(7))
+        with self.at(1000):
+            grants, direct, fallback = self.ping_request(dict(route="unknown", hops=None), waited=False,
+                                                         saved=(-1, b""), recent_path=borrowed, path_until=1003)
+        again = dict(direct, request_id=flood_retry_id(direct["request_id"]))
+        with self.at(1004):
+            self.assertEqual((await self.request("quote", **direct))["reason"], "unknown route")
+        handed = grants.recovery.ready
+        self.assertEqual((handed, grants.recovery.mirror), (1000 + ROUTE_GRACE, False))
+        with self.at(handed):
+            first = await self.request("quote", **fallback)
+            self.assertTrue(first["is_flood"] and first["flood_fallback"], first)
+            # The seven relays still say how far away the radio is.
+            self.assertEqual(first["timeout_ms"], self.flood_wait(first, 7))
+            self.assertIs(first.get("flood_again"), True)
+            self.assertTrue((await self.request("send", quote_token=first["quote_token"], **fallback))["sent"])
+            await self.settled()
+        due = handed + max(ACK_FLOOR, first["timeout_ms"] / 1000)
+        self.assertEqual(grants.recovery.retry_ready, due)
+        # The radio's PATH teaches a route while the receipt is awaited. Before the first flood that
+        # would have ended it ("direct route available"). The second transmission is a flood all the same.
+        self.set_route(1, b"R")
+        with self.at(due):
+            second = await self.request("quote", **again)
+            self.assertNotEqual(second.get("reason"), "direct route available")
+            self.assertTrue(second["is_flood"] and second["flood_fallback"], second)
+            self.assertEqual(second["timeout_ms"], self.flood_wait(second, 7))
+            self.assertTrue((await self.request("send", quote_token=second["quote_token"], **again))["sent"])
+            await self.settled()
+        one, two = self.packets()
+        self.assertEqual([(packet.get_route_type(), self.opened(packet)[1]) for packet in (one, two)],
+                         [(ROUTE_TYPE_FLOOD, 0), (ROUTE_TYPE_FLOOD, 1)])
+        saved_now = self.bridge.contacts.get_by_key(self.peer)
+        self.assertEqual((saved_now.out_path_len, bytes(saved_now.out_path)), (1, b"R"))
+        await self.nothing_follows(grants, direct, fallback, again)
+
+    async def test_a_visitors_far_reply_is_flooded_first_and_once_more_from_that_visitors_own_opportunities(self):
+        (a, b), table, _ = self.visitors(64, 128)
+        grants, request_id = table[a.hex()], "cb" * 32
+        for key in (a, b):
+            self.bridge.contacts.update(Contact(public_key=key, out_path_len=-1))
+        self.engine.tx_delay_factor = 0
+        self.assertTrue(settled(grants, request_id, self.through(6), saved=(-1, b"")))
+        first_id, second_id = flood_fallback_id(request_id), flood_retry_id(request_id)
+        self.assertEqual((await self.visitor_request("quote", a, request_id=request_id))["reason"], "unknown route")
+        handed = grants.recovery.ready
+        with self.at(handed):
+            first = await self.visitor_request("quote", a, request_id=first_id)
+            self.assertTrue(first["is_flood"] and first["flood_fallback"], first)
+            self.assertEqual(first["timeout_ms"], self.flood_wait(first, 6))
+            self.assertTrue((await self.visitor_request("send", a, request_id=first_id,
+                                                        quote_token=first["quote_token"]))["sent"])
+            await self.settled()
+            self.assertEqual((await self.visitor_request("quote", a, request_id=second_id))["reason"],
+                             "receipt pending")
+        due = grants.recovery.retry_ready
+        self.assertEqual(due, handed + max(ACK_FLOOR, first["timeout_ms"] / 1000))
+        with self.at(due):
+            # Nobody else's key can ask for it, and the approved handset's scope cannot either.
+            self.assertNotIn("quote_token", await self.visitor_request("quote", b, request_id=second_id))
+            self.assertNotIn("quote_token", await self.request("quote", request_bound=True, request_id=second_id,
+                                                               text="reply to a visitor"))
+            second = await self.visitor_request("quote", a, request_id=second_id)
+            self.assertTrue(second["is_flood"] and second["flood_fallback"], second)
+            self.assertEqual(second["recipient_public_key"], a.hex())
+            self.assertTrue((await self.visitor_request("send", a, request_id=second_id,
+                                                        quote_token=second["quote_token"]))["sent"])
+            await self.settled()
+            # Two floods against this visitor's limit and the station's, and nothing more to ask for.
+            self.assertEqual(self.worker.floods, [(handed, a), (due, a)])
+            for derived in (request_id, first_id, second_id):
+                self.assertEqual(await self.visitor_request("quote", a, request_id=derived),
+                                 {"sent": False, "reason": "authenticated command consumed or expired"})
+        reader = LocalIdentity(bytes([64]) + bytes(range(31)))
+        self.assertEqual([(packet.get_route_type(), self.opened(packet, reader)) for packet in self.packets()],
+                         [(ROUTE_TYPE_FLOOD, (1900000000, 0, "reply to a visitor")),
+                          (ROUTE_TYPE_FLOOD, (1900000000, 1, "reply to a visitor"))])
+
+    def no_route_request(self, arrived, *, timestamp=1900000000):
+        """A DM that has just come as a directed packet, at this moment of the station's clocks, from
+        a radio the station holds no route to. Returns what far_request returns."""
+        self.set_route(-1, b"")
+        with self.at(arrived):
+            # pilot_events.py names no route for a packet that was not itself a flood.
+            grants, direct, fallback = self.ping_request(dict(route="unknown", hops=None), waited=False,
+                                                         saved=(-1, b""))
+        direct["timestamp"] = fallback["timestamp"] = timestamp
+        return grants, direct, fallback, dict(direct, request_id=flood_retry_id(direct["request_id"]))
+
+    async def flood_stays_on_offer_for_the_missing_route(self, grants, direct, fallback, arrived):
+        """The worker asks for the reply a second after the message: refused, with the flood on offer
+        once the PATH exchange has had its time. From then on the radio is busy whenever the worker
+        asks, so 22 s after the message the flood is still on offer and nothing has been spent."""
+        with self.at(arrived + 1):
+            self.assertEqual(await self.request("quote", **direct), {"sent": False, "reason": "unknown route"})
+            self.assertEqual(await self.request("quote", **fallback), {"sent": False, "reason": "receipt pending"})
+        self.assertEqual((grants.recovery.mirror, grants.recovery.ready), (False, arrived + ROUTE_GRACE))
+        async with self.engine._tx_lock:
+            for moment in (arrived + ROUTE_GRACE, arrived + 14, arrived + 22):
+                with self.at(moment):
+                    self.assertEqual(await self.request("quote", **direct),
+                                     {"sent": False, "reason": "unknown route"})
+                    self.assertEqual(await self.request("quote", **fallback), {"sent": False, "reason": BUSY})
+        with self.at(arrived + 22):
+            for args in (direct, fallback):
+                self.assertIsNotNone(grants.available(args["request_id"]))
+        self.assertFalse(grants.recovery.mirror)
+        self.assertFalse(self.radio.wires or self.worker.floods)
+
+    async def worker_asks(self, direct, fallback, start, end):
+        """The worker's turns from start to end, a second apart, as mesh_edge/governor.py takes them:
+        it asks for the reply, and for the flood when the reply was refused for want of a route. It
+        sends what is quoted first.
+
+        Returns the refusals of each turn before that, the quote, and the moment it was handed to the
+        radio: (refusals, None, None) when the worker's time ran out with nothing quoted.
+        """
+        refusals = []
+        for moment in range(start, end + 1):
+            turn = []
+            with self.at(moment):
+                for args in (direct, fallback):
+                    answer = await self.request("quote", **args)
+                    if "quote_token" in answer:
+                        sent = await self.request("send", quote_token=answer["quote_token"], **args)
+                        self.assertTrue(sent["sent"], sent)
+                        await self.settled()
+                        if turn:
+                            refusals.append(tuple(turn))
+                        return refusals, answer, moment
+                    turn.append(answer["reason"])
+                    if answer["reason"] != "unknown route":
+                        break
+            refusals.append(tuple(turn))
+        return refusals, None, None
+
+    async def test_a_flood_offered_for_a_missing_route_is_sent_when_a_later_attempt_shows_a_far_radio(self):
+        # The message came as a directed packet from a radio the station holds no route to. Its
+        # reply was refused and the flood offered. Before the worker could take the flood, the
+        # handset's next attempt arrived by flood. From then on the station refused the reply as
+        # one that is flooded first, and the flood for the way back that the attempt had shown.
+        # The worker went from the one to the other until its 75 s were over. Nothing was sent.
+        dead_end = ("unknown route", "direct route available")
+        for number, (came, taught, missed) in enumerate((
+                (8, None, False),                  # the attempt came through eight relays
+                (3, (7, b"KLMNOPQ"), False),       # through three, and the radio's PATH taught a route of seven
+                (2, None, True))):                 # through two, to a radio whose last directed reply got no receipt
+            with self.subTest(attempt_came_through=came, taught_route=taught and taught[0], missed=missed):
+                self.radio.wires.clear()
+                self.worker = DirectedReplies()
+                stamp = 1900000000 + number
+                grants, direct, fallback, again = self.no_route_request(1000, timestamp=stamp)
+                source = direct["request_id"]
+                if missed:
+                    grants.missed = (990, 0x1234)
+                await self.flood_stays_on_offer_for_the_missing_route(grants, direct, fallback, 1000)
+                with self.at(1023):
+                    grants.repeated(source, "e9" * 32, self.through(came))
+                if taught:
+                    self.set_route(*taught)
+                refusals, quote, handed = await self.worker_asks(direct, fallback, 1024, 1000 + WORKER_HOLD)
+                self.assertNotIn(dead_end, refusals)
+                self.assertIsNotNone(quote, refusals)
+                self.assertTrue(quote["is_flood"] and quote["flood_fallback"], quote)
+                # The reply waited while the repeaters were busy with the attempt, as after any flooded
+                # DM. Then it was refused once more, and this time the flood was there to be taken.
+                self.assertEqual((refusals, handed), ([(BUSY,)] * 3 + [("unknown route",)], 1023 + SETTLE_MIN))
+                self.assertEqual((grants.recovery.mirror, grants.recovery.ready), (True, handed))
+                (packet,) = self.packets()
+                self.assertEqual((packet.get_route_type(), packet.get_path_hash_count()), (ROUTE_TYPE_FLOOD, 0))
+                self.assertEqual(self.opened(packet), (stamp, 0, "Pong, relayed."))
+                self.assertEqual(self.worker.floods, [(handed, self.peer)])
+                # Its receipt is awaited by the distance that the attempt or the taught route showed.
+                relays = max(came, taught[0] if taught else 0)
+                self.assertEqual(quote["timeout_ms"], self.flood_wait(quote, relays))
+                # It was the reply's first transmission. To a far radio the same words stand by
+                # once more, and then nothing. Nothing stands by for the near one.
+                far = relays >= FAR_RELAYS
+                self.assertEqual(quote.get("flood_again"), True if far else None)
+                self.assertEqual(again["request_id"] in grants.entries, far)
+                if far:
+                    due = handed + max(ACK_FLOOR, quote["timeout_ms"] / 1000)
+                    self.assertEqual(grants.recovery.retry_ready, due)
+                    with self.at(due):
+                        second = await self.request("quote", **again)
+                        self.assertTrue(second["is_flood"] and second["flood_fallback"], second)
+                        self.assertTrue((await self.request("send", quote_token=second["quote_token"], **again))["sent"])
+                        await self.settled()
+                self.assertEqual([(packet.get_route_type(), self.opened(packet)[:2]) for packet in self.packets()],
+                                 [(ROUTE_TYPE_FLOOD, (stamp, attempt)) for attempt in range(1 + far)])
+                await self.nothing_follows(grants, direct, fallback, again)
+
+    async def test_a_flood_that_still_waits_for_the_path_exchange_is_sent_when_the_next_attempt_shows_a_far_radio(self):
+        # The same with no busy radio between. The handset's next attempt follows the message at
+        # once, while the flood offered for the missing route still waits for the PATH exchange
+        # (ROUTE_GRACE). As the flood in place of the directed packet it waits for that attempt's
+        # repeaters and for nothing else: it goes out a second before the PATH exchange's time is up.
+        grants, direct, fallback, again = self.no_route_request(1000)
+        source = direct["request_id"]
+        with self.at(1001):
+            self.assertEqual(await self.request("quote", **direct), {"sent": False, "reason": "unknown route"})
+            self.assertEqual(await self.request("quote", **fallback), {"sent": False, "reason": "receipt pending"})
+            grants.repeated(source, "e9" * 32, self.through(8))
+        self.assertEqual((grants.recovery.mirror, grants.recovery.ready), (False, 1000 + ROUTE_GRACE))
+        refusals, quote, handed = await self.worker_asks(direct, fallback, 1002, 1000 + WORKER_HOLD)
+        self.assertNotIn(("unknown route", "direct route available"), refusals)
+        self.assertIsNotNone(quote, refusals)
+        self.assertTrue(quote["is_flood"] and quote["flood_fallback"], quote)
+        self.assertEqual((refusals, handed), ([(BUSY,)] * 3 + [("unknown route",)], 1001 + SETTLE_MIN))
+        self.assertLess(handed, 1000 + ROUTE_GRACE)
+        self.assertEqual((grants.recovery.mirror, grants.recovery.ready), (True, handed))
+        (packet,) = self.packets()
+        self.assertEqual((packet.get_route_type(), packet.get_path_hash_count()), (ROUTE_TYPE_FLOOD, 0))
+        self.assertEqual(self.opened(packet), (1900000000, 0, "Pong, relayed."))
+        self.assertEqual(self.worker.floods, [(handed, self.peer)])
+        self.assertEqual(quote["timeout_ms"], self.flood_wait(quote, 8))
+        # The reply's first transmission: the same words stand by once more.
+        self.assertEqual(grants.recovery.retry_ready, handed + max(ACK_FLOOR, quote["timeout_ms"] / 1000))
+        self.assertIn(again["request_id"], grants.entries)
+
+    async def test_a_flood_offered_for_a_missing_route_still_yields_to_a_short_way_back_that_shows_later(self):
+        # As it always did. The next attempt comes by flood through fewer than six relays, or the
+        # radio's PATH teaches a short route: the reply is quoted as a directed packet, and the
+        # flood follows it only when no receipt comes.
+        for number, (came, taught, hashes) in enumerate((
+                (3, None, self.way_back(self.through(3))),      # the way the attempt came
+                (3, (2, b"KL"), [b"K", b"L"]),                  # the route the radio's PATH taught
+                (8, (2, b"KL"), [b"K", b"L"]))):                # however far the attempt itself came
+            with self.subTest(attempt_came_through=came, taught_route=taught and taught[0]):
+                self.radio.wires.clear()
+                self.worker = DirectedReplies()
+                stamp = 1900000000 + number
+                grants, direct, fallback, again = self.no_route_request(1000, timestamp=stamp)
+                source = direct["request_id"]
+                await self.flood_stays_on_offer_for_the_missing_route(grants, direct, fallback, 1000)
+                with self.at(1023):
+                    grants.repeated(source, "e9" * 32, self.through(came))
+                if taught:
+                    self.set_route(*taught)
+                refusals, quote, handed = await self.worker_asks(direct, fallback, 1024, 1000 + WORKER_HOLD)
+                self.assertEqual((refusals, handed), ([(BUSY,)] * 3, 1023 + SETTLE_MIN))
+                self.assertEqual((quote["is_flood"], quote["route_hops"]), (False, len(hashes)), quote)
+                self.assertNotIn("flood_fallback", quote)
+                self.assertFalse(grants.recovery.mirror)
+                (packet,) = self.packets()
+                self.assertEqual((packet.get_route_type(), packet.get_path_hashes()), (ROUTE_TYPE_DIRECT, hashes))
+                self.assertEqual(self.opened(packet), (stamp, 0, "Pong, relayed."))
+                self.assertFalse(self.worker.floods)
+                # The flood now stands by behind the directed reply, for that reply's receipt wait.
+                due = handed + max(ACK_FLOOR, quote["timeout_ms"] / 1000)
+                self.assertEqual(grants.recovery.ready, due)
+                with self.at(due - 0.01):
+                    self.assertEqual(await self.request("quote", **fallback),
+                                     {"sent": False, "reason": "receipt pending"})
+                with self.at(due):
+                    resend = await self.request("quote", **fallback)
+                    self.assertTrue(resend["is_flood"] and resend["flood_fallback"], resend)
+                    self.assertTrue((await self.request("send", quote_token=resend["quote_token"], **fallback))["sent"])
+                    await self.settled()
+                self.assertEqual([(packet.get_route_type(), self.opened(packet)[:2]) for packet in self.packets()],
+                                 [(ROUTE_TYPE_DIRECT, (stamp, 0)), (ROUTE_TYPE_FLOOD, (stamp, 1))])
+                self.assertNotIn(again["request_id"], grants.entries)
+                await self.nothing_follows(grants, direct, fallback, again)
+
+    async def test_a_flood_first_offered_for_a_missing_route_is_waited_for_as_long_as_any_flood_in_its_place(self):
+        # The worker's own count of floods can be full when the station's is not, and then it
+        # never asks for the flood. The reply goes out as a directed packet after all, along the
+        # way the attempt came: MIRROR_PATIENCE after the flood became the one in its place, and
+        # not after it was first offered for the missing route, which is long past by then.
+        grants, direct, fallback, again = self.no_route_request(1000)
+        source = direct["request_id"]
+        await self.flood_stays_on_offer_for_the_missing_route(grants, direct, fallback, 1000)
+        with self.at(1023):
+            grants.repeated(source, "e9" * 32, self.through(8))
+        made = 1023 + SETTLE_MIN
+        self.assertGreater(made, 1000 + ROUTE_GRACE + MIRROR_PATIENCE)
+        with patch.object(PacketBuilder, "create_text_message", side_effect=AssertionError):
+            for moment in (made, made + 1, made + MIRROR_PATIENCE):
+                with self.at(moment):
+                    self.assertEqual(await self.request("quote", **direct), {"sent": False, "reason": "unknown route"})
+        self.assertEqual((grants.recovery.mirror, grants.recovery.ready), (True, made))
+        with self.at(made + MIRROR_PATIENCE + 0.01):
+            quote = await self.request("quote", **direct)
+            self.assertEqual((quote["is_flood"], quote["route_hops"]), (False, 8), quote)
+            # The flood that stood in its place is withdrawn. A directed reply has its flood after it.
+            self.assertNotIn(fallback["request_id"], grants.entries)
+            self.assertTrue((await self.request("send", quote_token=quote["quote_token"], **direct))["sent"])
+            await self.settled()
+            self.assertEqual((await self.request("quote", **fallback))["reason"], "receipt pending")
+        (packet,) = self.packets()
+        self.assertEqual((packet.get_route_type(), packet.get_path_hashes()),
+                         (ROUTE_TYPE_DIRECT, self.way_back(self.through(8))))
+        self.assertFalse(self.worker.floods)
+
+    async def test_far_reply_goes_out_as_a_directed_packet_when_the_table_has_no_place_for_its_flood(self):
+        # The table holds 128 opportunities (pilot_requests.py). A far message that took the last
+        # place got no flood, and its reply was refused all the same ("unknown route") for as
+        # long as the worker asked: no answer at all. It is quoted as a directed packet now, as
+        # it is when the flood limits have no room.
+        hashes = self.way_back(self.through(6))
+        for number, (others, flooded) in enumerate(((127, False), (126, True))):
+            with self.subTest(other_requests=others):
+                self.radio.wires.clear()
+                self.worker = DirectedReplies()
+                self.set_route(-1, b"")
+                grants, request_id = RequestGrants(), "e1" * 32
+                with self.at(1000):
+                    for other in range(others):
+                        self.assertTrue(grants.offer(f"{other:064x}"))
+                    self.assertTrue(grants.offer(request_id, self.through(6), saved=(-1, b"")))
+                self.enterContext(patch("repeater.web.pilot_events.request_grants", return_value=grants))
+                self.engine.tx_delay_factor = 0
+                stamp = 1900000000 + number
+                direct = dict(request_bound=True, linktest=True, request_id=request_id, text="Pong, relayed.",
+                              timestamp=stamp)
+                fallback = dict(direct, request_id=flood_fallback_id(request_id))
+                self.assertTrue(self.worker.flood_room(self.peer))
+                with self.at(1000 + SETTLE_MIN):
+                    answer = await self.request("quote", **direct)
+                    if flooded:
+                        # One place is left, and the flood takes it, as usual.
+                        self.assertEqual(answer, {"sent": False, "reason": "unknown route"})
+                        self.assertTrue(grants.recovery.mirror)
+                        answer = await self.request("quote", **fallback)
+                        self.assertTrue(answer.get("is_flood") and answer.get("flood_fallback"), answer)
+                    else:
+                        self.assertEqual((answer.get("is_flood"), answer.get("route_hops")), (False, 6), answer)
+                        self.assertNotIn("flood_fallback", answer)
+                        self.assertFalse(grants.recovery.mirror)
+                        self.assertNotIn(fallback["request_id"], grants.entries)
+                    args = fallback if flooded else direct
+                    self.assertTrue((await self.request("send", quote_token=answer["quote_token"], **args))["sent"])
+                    await self.settled()
+                self.assertEqual(len(grants.entries), 128)
+                (packet,) = self.packets()
+                if flooded:
+                    self.assertEqual((packet.get_route_type(), packet.get_path_hash_count()), (ROUTE_TYPE_FLOOD, 0))
+                else:
+                    self.assertEqual((packet.get_route_type(), packet.get_path_hashes()), (ROUTE_TYPE_DIRECT, hashes))
+                self.assertEqual(self.opened(packet), (stamp, 0, "Pong, relayed."))
+                self.assertEqual(len(self.worker.floods), int(flooded))
+
+    async def test_a_far_replys_second_flood_that_goes_out_late_waits_only_until_70_seconds_after_the_message(self):
+        # Nothing follows a reply's second transmission, so its receipt wait decides only what is
+        # recorded. Until that wait ends the worker sends nothing else, and it drops a visitor's
+        # reply that has waited 75 s (WORKER_HOLD). Twelve relays: by distance the wait is 18.4 s.
+        self.assertEqual(HOLD_SECONDS, 70)
+        for number, (first_after, second_after, wait) in enumerate((
+                (4, None, "by distance"),     # asked for as soon as it may be, 22 s after the message
+                (4, 52, 18000),               # the worker asked late: 18 s are left of the seventy
+                (40, 60, 10000),              # the first flood itself went out late: 10 s are left
+                (40, 69, "the firmware's"),   # one second is left, less than the firmware itself would wait
+                (56, None, "the firmware's"))):   # it may be asked for 74.4 s after the message
+            with self.subTest(first_flood_after=first_after, second_flood_after=second_after):
+                self.radio.wires.clear()
+                self.worker = DirectedReplies()
+                stamp = 1900000000 + number
+                with self.at(1000):
+                    grants, direct, fallback, again = self.far_request(12, timestamp=stamp)
+                handed = 1000 + first_after
+                with self.at(handed):
+                    self.assertEqual((await self.request("quote", **direct))["reason"], "unknown route")
+                    first = await self.request("quote", **fallback)
+                    self.assertTrue(first["is_flood"] and first["flood_fallback"], first)
+                    self.assertTrue((await self.request("send", quote_token=first["quote_token"], **fallback))["sent"])
+                    await self.settled()
+                # The first flood's own wait is by distance whenever it goes out, and the second
+                # flood may be asked for when that wait is over.
+                by_distance = self.flood_wait(first, 12)
+                firmware = calc_flood_timeout_ms(first["estimated_ms"])
+                self.assertEqual(first["timeout_ms"], by_distance)
+                self.assertTrue(firmware < 10000 < 18000 < by_distance, (firmware, by_distance))
+                due = handed + by_distance / 1000
+                self.assertEqual(grants.recovery.retry_ready, due)
+                asked = due if second_after is None else 1000 + second_after
+                self.assertGreaterEqual(asked, due)
+                with self.at(asked):
+                    second = await self.request("quote", **again)
+                    self.assertTrue(second["is_flood"] and second["flood_fallback"], second)
+                    self.assertEqual(second["estimated_ms"], first["estimated_ms"])
+                    self.assertEqual(second["timeout_ms"],
+                                     {"by distance": by_distance, "the firmware's": firmware}.get(wait, wait))
+                    sent = await self.request("send", quote_token=second["quote_token"], **again)
+                    self.assertTrue(sent["sent"], sent)
+                    self.assertEqual(sent["timeout_ms"], second["timeout_ms"])
+                    await self.settled()
+                self.assertEqual([(packet.get_route_type(), self.opened(packet)[:2]) for packet in self.packets()],
+                                 [(ROUTE_TYPE_FLOOD, (stamp, 0)), (ROUTE_TYPE_FLOOD, (stamp, 1))])
+
+    async def test_the_flood_after_a_late_directed_reply_waits_only_until_70_seconds_after_the_message(self):
+        # The one flood after a directed reply is a second transmission as well.
+        shapes = (
+            # A DM that came as a directed packet from a radio whose saved route is twelve relays long.
+            (dict(route="unknown", hops=None), (12, b"KLMNOPQRSTUV"), 12),
+            # A flooded DM through five relays, whose reply goes back the way it came first.
+            (self.through(5), (-1, b""), 5),
+        )
+        for number, (shape, reply_after, flood_after, wait) in enumerate((
+                (0, 1, None, "by distance"),      # everything in its time: by distance, 18.4 s
+                (0, 50, 62, 8000),                # the directed reply went out late: 8 s are left of the seventy
+                (0, 58, 70, "the firmware's"),    # none are left
+                (1, 4, None, "by distance"),      # 8 s for five relays
+                (1, 54, None, 6000))):            # the flood may be asked for 64 s after the message
+            observation, saved, relays = shapes[shape]
+            with self.subTest(relays=relays, directed_reply_after=reply_after, flood_after=flood_after):
+                self.radio.wires.clear()
+                self.worker = DirectedReplies()
+                self.set_route(*saved)
+                stamp = 1900000000 + number
+                with self.at(1000):
+                    grants, direct, fallback = self.ping_request(observation, waited=False, saved=saved)
+                direct["timestamp"] = fallback["timestamp"] = stamp
+                handed = 1000 + reply_after
+                with self.at(handed):
+                    quote = await self.request("quote", **direct)
+                    self.assertEqual((quote["is_flood"], quote["route_hops"]), (False, relays), quote)
+                    # A directed reply's own wait is the firmware's for its route, as it always was.
+                    self.assertEqual(quote["timeout_ms"],
+                                     calc_direct_timeout_ms_for_hops(quote["estimated_ms"], relays))
+                    self.assertTrue((await self.request("send", quote_token=quote["quote_token"], **direct))["sent"])
+                    await self.settled()
+                due = handed + max(ACK_FLOOR, quote["timeout_ms"] / 1000)
+                self.assertEqual(grants.recovery.ready, due)
+                asked = due if flood_after is None else 1000 + flood_after
+                self.assertGreaterEqual(asked, due)
+                with self.at(asked):
+                    resend = await self.request("quote", **fallback)
+                    self.assertTrue(resend["is_flood"] and resend["flood_fallback"], resend)
+                    by_distance = self.flood_wait(resend, relays)
+                    firmware = calc_flood_timeout_ms(resend["estimated_ms"])
+                    if type(wait) is int:
+                        self.assertTrue(firmware < wait < by_distance, (firmware, wait, by_distance))
+                    self.assertEqual(resend["timeout_ms"],
+                                     {"by distance": by_distance, "the firmware's": firmware}.get(wait, wait))
+                    sent = await self.request("send", quote_token=resend["quote_token"], **fallback)
+                    self.assertTrue(sent["sent"], sent)
+                    self.assertEqual(sent["timeout_ms"], resend["timeout_ms"])
+                    await self.settled()
+                self.assertEqual([(packet.get_route_type(), self.opened(packet)[:2]) for packet in self.packets()],
+                                 [(ROUTE_TYPE_DIRECT, (stamp, 0)), (ROUTE_TYPE_FLOOD, (stamp, 1))])
+
+    async def test_a_first_transmission_that_goes_out_late_still_waits_for_its_receipt_by_distance(self):
+        # The bound is for a transmission that nothing follows. A first flood's wait is also what
+        # its second flood is offered by. Cut to what is left of the seventy seconds, it would
+        # put a second flood on offer behind a first one that went out 57 s after the message,
+        # for a time when the worker has long given the reply up (WORKER_HOLD).
+        for number, (waited, offered) in enumerate(((56, True), (57, False), (66, False), (72, False))):
+            with self.subTest(first_flood_after=waited):
+                self.radio.wires.clear()
+                self.worker = DirectedReplies()
+                with self.at(1000):
+                    grants, direct, fallback, again = self.far_request(12, timestamp=1900000000 + number)
+                with self.at(1000 + waited):
+                    self.assertEqual((await self.request("quote", **direct))["reason"], "unknown route")
+                    first = await self.request("quote", **fallback)
+                    self.assertTrue(first["is_flood"] and first["flood_fallback"], first)
+                    sent = await self.request("send", quote_token=first["quote_token"], **fallback)
+                    self.assertTrue(sent["sent"], sent)
+                    await self.settled()
+                by_distance = self.flood_wait(first, 12)
+                # Longer than what is left of the seventy seconds, each time.
+                self.assertGreater(by_distance, (HOLD_SECONDS - waited) * 1000)
+                self.assertEqual((first["timeout_ms"], sent["timeout_ms"]), (by_distance, by_distance))
+                # And the worker's 75 s decide about the second flood by that wait, as before.
+                self.assertEqual(waited + by_distance / 1000 <= WORKER_HOLD, offered)
+                self.assertEqual(again["request_id"] in grants.entries, offered)
+                if offered:
+                    self.assertEqual(grants.recovery.retry_ready, 1000 + waited + by_distance / 1000)
+                self.assertEqual(len(self.radio.wires), 1)
+        # The route check's reply follows nothing, and nothing follows it: by distance to the end
+        # of its opportunity. Its REPATH came through two relays, and the radio's own PATH has
+        # taught a route of eight since, which is the distance that counts.
+        self.worker = DirectedReplies()
+        with self.at(1000):
+            grants, args = self.repath_request(saved=(-1, b""))
+        self.set_route(8, b"KLMNOPQR")
+        for waited in (0, HOLD_SECONDS - 1, HOLD_SECONDS, WORKER_HOLD, GRANT_SECONDS - 1):
+            with self.subTest(route_check_after=waited), self.at(1000 + waited):
+                quote = await self.request("quote", **args)
+                self.assertTrue(quote.get("is_flood") and quote.get("repath"), quote)
+                # Given back unused, to be asked for again at the next moment.
+                self.worker.quote.abandon()
+                self.worker.quote = None
+                self.assertEqual(quote["timeout_ms"], self.flood_wait(quote, 8))
+                self.assertGreater(quote["timeout_ms"], calc_flood_timeout_ms(quote["estimated_ms"]))
+
+    async def test_only_the_floods_of_a_reply_flooded_first_to_a_far_radio_are_waited_for_as_their_quotes_said(self):
+        # A handset that hears no receipt sends its message again, about 23, 35 and 46 s after
+        # the first time. While a flood of a reply that was flooded first to a far radio waits
+        # for its receipt, such an attempt is the same request (unsettled in pilot_requests.py):
+        # answered again, it would cost that radio two more floods. So the table is told of each
+        # such flood that the radio admits, and counts as the worker does: from the handoff, the
+        # packet's time on the air and the wait that the quote named, ten seconds at least, and
+        # RETRY_PATIENCE for the worker to settle the reply. No other transmission is waited
+        # for: when a directed reply and the flood after it have gone out, an attempt of the
+        # message is answered again, as it always was. (With every transmission waited for, a
+        # handset that had got neither of the two and was still trying at 35 s was answered
+        # again later than before, or not at all.)
+        async def transmitted(grants, args, quoted, handed, waited_for=True):
+            """Quoted at one moment and handed to the radio at another. Returns the quote.
+            waited_for: whether the table is to wait for this transmission's receipt."""
+            with self.at(quoted):
+                quote = await self.request("quote", **args)
+                self.assertIn("quote_token", quote)
+            with self.at(handed):
+                sent = await self.request("send", quote_token=quote["quote_token"], **args)
+                self.assertTrue(sent["sent"], sent)
+                await self.settled()
+            # The worker follows its quote. A wait that was cut to what is left of the seventy
+            # seconds is not worked out again at the send, some seconds later, for the answer
+            # or for the table.
+            self.assertEqual(sent["timeout_ms"], quote["timeout_ms"])
+            if waited_for:
+                self.assertEqual(grants.recovery.awaited, quote["expected_ack"])
+                self.assertAlmostEqual(grants.recovery.awaited_until, handed + quote["estimated_ms"] / 1000
+                                       + max(ACK_FLOOR, quote["timeout_ms"] / 1000) + RETRY_PATIENCE)
+            else:
+                self.assertEqual((grants.recovery.awaited, grants.recovery.awaited_until), (None, 0))
+            return quote
+        # A radio twelve relays away: a flood in place of the directed packet, and one more.
+        with self.at(1000):
+            grants, direct, fallback, again = self.far_request(12)
+        source = direct["request_id"]
+        with self.at(1004):
+            self.assertEqual((await self.request("quote", **direct))["reason"], "unknown route")
+        self.assertEqual((grants.recovery.awaited, grants.recovery.awaited_until), (None, 0))
+        first = await transmitted(grants, fallback, 1004, 1004)
+        self.assertEqual(first["timeout_ms"], self.flood_wait(first, 12))             # by distance: 18.4 s
+        waited = grants.recovery.awaited, grants.recovery.awaited_until
+        # The worker asks for the second flood late, with 18 s left of the seventy. The
+        # transmitter turns the packet away when its turn comes, because the contact's route
+        # changed meanwhile. Nothing went out, and nothing else is waited for.
+        with self.at(1052):
+            quote = await self.request("quote", **again)
+            schedule = self.engine.schedule_retransmit
+            async def route_changes(*args, **kwargs):
+                self.set_route(2, b"KL")
+                return await schedule(*args, **kwargs)
+            with patch.object(self.engine, "schedule_retransmit", route_changes):
+                declined = await self.request("send", quote_token=quote["quote_token"], **again)
+            self.assertEqual((declined["reason"], declined["untransmitted"]), ("declined before transmit", True))
+            self.set_route(-1, b"")
+        self.assertEqual((grants.recovery.awaited, grants.recovery.awaited_until), waited)
+        # Asked for again, and sent four seconds after its quote, when 14 s are left.
+        second = await transmitted(grants, again, 1052, 1056)
+        self.assertEqual(second["timeout_ms"], 18000)
+        self.assertEqual((len(self.radio.wires), len(self.worker.floods)), (2, 2))
+        # The table waits for that flood's receipt until the worker has settled it, 77 s after
+        # the message, and no longer.
+        over = 1056 + second["estimated_ms"] / 1000 + 18 + RETRY_PATIENCE
+        for moment, waiting in ((over - 0.01, True), (over + 0.01, False)):
+            with self.at(moment):
+                self.assertEqual(grants.unsettled(source), waiting, moment)
+        # A message that came as a directed packet over a saved route of twelve relays: a
+        # directed reply, whose wait is the firmware's for that route, and one flood after it.
+        # That flood is asked for late as well, with 15 s left, and sent three seconds later.
+        # Far away as that radio is, the table waits for neither receipt.
+        self.set_route(12, b"KLMNOPQRSTUV")
+        with self.at(2000):
+            grants, direct, fallback = self.ping_request(dict(route="unknown", hops=None), waited=False,
+                                                         saved=(12, b"KLMNOPQRSTUV"))
+        direct["timestamp"] = fallback["timestamp"] = 1900000001
+        directed = await transmitted(grants, direct, 2001, 2001, waited_for=False)
+        self.assertEqual((directed["is_flood"], directed["route_hops"]), (False, 12), directed)
+        self.assertGreater(directed["timeout_ms"], ACK_FLOOR * 1000)
+        with self.at(2054):
+            # As it always was: the same request for as long as its flood is still to come,
+            self.assertTrue(grants.unsettled(direct["request_id"]))
+        flood = await transmitted(grants, fallback, 2055, 2058, waited_for=False)
+        self.assertEqual((flood["is_flood"], flood["timeout_ms"]), (True, 15000), flood)
+        with self.at(2058):
+            # and no longer once that flood has gone out.
+            self.assertFalse(grants.unsettled(direct["request_id"]))
 
     async def test_repath_router_rejects_channel_packets_even_with_permissive_guard(self):
         from repeater.web.bot_events import BOT_KEY

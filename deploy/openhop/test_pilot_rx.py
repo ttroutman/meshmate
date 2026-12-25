@@ -1396,6 +1396,13 @@ class ReceiveTests(unittest.IsolatedAsyncioTestCase):
         # Later, with the reply and its flood both sent: whoever still sends it is answered again.
         grants.recovery.ready = 0                        # the receipt's time is up
         self.assertIsNotNone(grants.claim(grants.recovery.fallback))
+        # Every flood of a reply is reported to the table when it goes to the radio (directed_reply.py).
+        # Only for a reply flooded first to a far radio does that flood's receipt wait keep a
+        # later attempt the same request (awaiting in pilot_requests.py). (While it did so for
+        # every reply, a near handset that was still trying was answered again later or never.)
+        flood = grants.recovery.fallback
+        grants.flood_handed(flood, 8, pilot_requests.reply_digest("Help.", 1900000000), grants.far(flood, 0, b""))
+        grants.awaiting(flood, 8, 1000, 0)
         self.assertFalse(grants.unsettled(first["request_id"]))
         again = self.retry(person, "help", 5)
         event = await self.receive(again)
@@ -1673,6 +1680,341 @@ class ReceiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await self.receive(self.retry(phone, "REPATH", 1, flood=b"\x33\x44")))
         self.assertEqual((self.sub.last_relayed_dm[1].path, self.sub.last_relayed_dm[2]),
                          ((b"\x44", b"\x33"), REPATH_SECONDS))
+
+    # ------------------------------------------------------------------ a reply that was flooded first
+
+    seven_relays = bytes(range(0x31, 0x38))
+
+    def one_clock(self, moment):
+        """One clock for the subscription, its visitors and their tables. It stands where a test puts it."""
+        from repeater.web import pilot_events, pilot_requests, visitor_events
+        clock = self.enterContext(patch.object(visitor_events, "time", wraps=time))
+        for module in (pilot_requests, pilot_events):
+            self.enterContext(patch.object(module, "time", clock))
+        clock.monotonic.return_value = moment
+        return clock
+
+    def flooded_first(self, grants, source, *, tag=7, timeout_ms=1000):
+        """The reply to this message, which came through seven relays, went out as a flood in place of
+        the directed packet, quoted with this receipt wait, and its handoff was confirmed
+        (directed_reply.py). Returns the ids of that flood and of the one that may follow it."""
+        from repeater.web.pilot_requests import flood_fallback_id, flood_retry_id, reply_digest
+        flood, again = flood_fallback_id(source), flood_retry_id(source)
+        self.assertEqual((grants.recovery.fallback, grants.recovery.retry), (flood, again))
+        grants.offer_flood_fallback(source, mirror=True)
+        self.assertIsNotNone(grants.claim(flood))
+        # What the ingress noted of the message makes this a far radio, whose flood one more may follow.
+        far = grants.far(flood, -1, b"")
+        self.assertTrue(far)
+        grants.flood_handed(flood, tag, reply_digest("Help.", 1900000000), far)
+        grants.awaiting(flood, tag, timeout_ms, 0)
+        grants.offer_flood_retry(flood, timeout_ms=timeout_ms)
+        self.assertIn(again, grants.entries)
+        return flood, again
+
+    async def test_the_relays_a_flooded_dm_crossed_say_how_far_away_its_radio_is(self):
+        ingress = await self.visitors("open")
+        # The contact each of these messages comes from is saved as a neighbour (person).
+        for number, (relays, directed) in enumerate(((5, True), (6, False), (9, False))):
+            with self.subTest(relays=relays):
+                path = bytes(range(0x31, 0x31 + relays))
+                event = await self.receive(self.dm_from(self.person(64 + number), "help", flood=path))
+                grants, source = ingress.grants_for(event["public_key"]), event["request_id"]
+                self.assertEqual(grants.return_path(source), tuple(bytes([relay]) for relay in reversed(path)))
+                self.assertEqual((grants.distance(source, -1, b""), grants.distance(source, 0, b"")),
+                                 (relays, relays))
+                # Six relays or more: the reply is flooded in place of the directed packet, and
+                # that flood is the one another may follow.
+                self.assertEqual(grants.directed_first(source, 0, b""), directed)
+                grants.offer_flood_fallback(source, mirror=True)
+                self.assertEqual(grants.far(grants.recovery.fallback, 0, b""), not directed)
+        # The approved handset's messages are measured the same way.
+        phone = (self.peer, self.origin)
+        event = await self.receive(self.dm("help"))                     # a directed packet says nothing
+        self.assertEqual(self.sub.grants.distance(event["request_id"], -1, b""), 0)
+        event = await self.receive(self.dm_from(phone, "help", flood=self.seven_relays))
+        self.assertEqual(self.sub.grants.distance(event["request_id"], -1, b""), 7)
+        self.assertFalse(self.sub.grants.directed_first(event["request_id"], 0, b""))
+        # The next directed message borrows that way back for its reply, and is that far away too.
+        event = await self.receive(self.dm("help"))
+        self.assertEqual(len(self.sub.grants.return_path(event["request_id"])), 7)
+        self.assertEqual(self.sub.grants.distance(event["request_id"], -1, b""), 7)
+
+    async def test_late_retries_are_the_same_request_from_a_far_replys_first_flood_until_its_opportunity_ends(self):
+        from repeater.web import pilot_requests
+        ingress = await self.visitors("open")
+        clock = self.one_clock(1000)
+        for number, who in enumerate(("a visitor", "the approved handset")):
+            with self.subTest(who=who):
+                start = 1000 + 500 * number
+                clock.monotonic.return_value = start
+                person = self.person(64) if who == "a visitor" else (self.peer, self.origin)
+                first = await self.receive(self.dm_from(person, "help", flood=self.seven_relays))
+                source = first["request_id"]
+                grants = ingress.grants_for(first["public_key"]) if who == "a visitor" else self.sub.grants
+                # Five seconds on the reply goes out as a flood. Over seven relays its receipt may
+                # take a while: the same words stand by for half a minute.
+                clock.monotonic.return_value = start + 5
+                flood, again = self.flooded_first(grants, source, timeout_ms=30000)
+                self.assertEqual(grants.recovery.retry_ready, start + 35)
+                recovery = grants.recovery
+                async def is_the_same_request(attempt):
+                    """The worker is not given this attempt: nothing is opened and nothing withdrawn."""
+                    packet = self.retry(person, "help", attempt)
+                    self.assertIsNone(await self.receive(packet))
+                    self.assertIs(grants.recovery, recovery)
+                    self.assertIn(again, grants.entries)
+                    self.assertIsNone(grants.available(packet.calculate_packet_hash().hex()))
+                # Later than a retry ladder takes, the handset still sends the message. It is the
+                # same request while that flood is still to come.
+                clock.monotonic.return_value = start + pilot_requests.MESSAGE_SECONDS + 1
+                await is_the_same_request(1)
+                # The receipt's time is up, and the second flood goes out (directed_reply.py).
+                clock.monotonic.return_value = start + 35
+                self.assertIsNotNone(grants.claim(again))
+                grants.awaiting(again, 8, 30000, 0)
+                grants.flooded_twice(again)
+                # Eleven seconds later the handset tries once more, as one that has heard no ACK
+                # for its message does until about 46 s after it. No reply supplies that ACK, so
+                # the attempt says nothing about what arrived. Before, it was a request of its
+                # own and was answered with two more floods: four for one message, and six floods
+                # are all that one radio gets in ten minutes.
+                clock.monotonic.return_value = start + 46
+                await is_the_same_request(2)
+                # The reply has gone out twice, and nothing follows a second transmission. With
+                # that flood's receipt no longer waited for either, the message is still not
+                # answered again while its opportunity lasts (finished in pilot_requests.py).
+                clock.monotonic.return_value = start + 35 + 30 + pilot_requests.RETRY_PATIENCE + 1
+                self.assertFalse(grants.unsettled(source))
+                await is_the_same_request(3)
+                clock.monotonic.return_value = start + pilot_requests.GRANT_SECONDS - 0.01
+                await is_the_same_request(4)
+                # After that, whoever still sends the message is answered again.
+                clock.monotonic.return_value = start + pilot_requests.GRANT_SECONDS
+                later = self.retry(person, "help", 5)
+                event = await self.receive(later)
+                self.assertEqual(event["request_id"], later.calculate_packet_hash().hex())
+                self.assertIsNot(grants.recovery, recovery)
+                self.assertEqual(grants.recovery.source, event["request_id"])
+        # The visitor's six packets: the message and its last attempt were passed on.
+        self.assertEqual(ingress.take(), {"seen": 6, "passed": 2, "limited": 0, "repeats": 4})
+
+    async def test_a_second_flood_the_worker_never_asks_for_does_not_keep_later_retries_from_being_answered(self):
+        # The worker does not always send the second flood the station offers (the spacing between
+        # its replies, its own count of floods), and nothing tells the station. A companion's
+        # retries come about 23, 35 and 46 s after the message (RETRY_SPAN). Here the reply was
+        # flooded 28 s after it, so the second flood may be asked for from 38 s on. The station
+        # expects it for three seconds more (RETRY_PATIENCE), whatever the retries move meanwhile.
+        from repeater.web import pilot_requests
+        ingress = await self.visitors("open")
+        clock = self.one_clock(1000)
+        for number, who in enumerate(("a visitor", "the approved handset")):
+            with self.subTest(who=who):
+                start = 1000 + 500 * number
+                clock.monotonic.return_value = start
+                person = self.person(64) if who == "a visitor" else (self.peer, self.origin)
+                first = await self.receive(self.dm_from(person, "help", flood=self.seven_relays))
+                source = first["request_id"]
+                grants = ingress.grants_for(first["public_key"]) if who == "a visitor" else self.sub.grants
+                clock.monotonic.return_value = start + 28
+                flood, again = self.flooded_first(grants, source)
+                recovery = grants.recovery
+                due = start + 28 + pilot_requests.ACK_FLOOR
+                expected_until = due + pilot_requests.RETRY_PATIENCE
+                self.assertEqual((recovery.retry_ready, recovery.retry_until), (due, expected_until))
+                # The retry at 35 s, by flood. The second flood is still to come, so it is the same
+                # request, and the flood waits for this retry's repeaters.
+                clock.monotonic.return_value = start + 35
+                self.assertIsNone(await self.receive(self.retry(person, "help", 1, flood=b"\x41\x42")))
+                self.assertIs(grants.recovery, recovery)
+                self.assertEqual((recovery.hold, recovery.retry_ready),
+                                 (start + 35, start + 35 + pilot_requests.SETTLE_MIN))
+                self.assertEqual(recovery.retry_until, expected_until)
+                # The retry at 46 s. The station hears its packet before it asks whose it is, and
+                # that moves the flood's time to a second before now (heard_exchange). Counted
+                # from there the flood would still be expected, and every retry would be taken
+                # for a repeat. This one is a request of its own, and the worker is given it.
+                clock.monotonic.return_value = start + 46
+                later = self.retry(person, "help", 2, flood=b"\x41\x42")
+                event = await self.receive(later)
+                self.assertEqual(recovery.retry_ready, start + 35 + pilot_requests.SETTLE_MAX)
+                self.assertLess(start + 46, recovery.retry_ready + pilot_requests.RETRY_PATIENCE)
+                self.assertEqual(recovery.retry_until, expected_until)
+                self.assertIsNotNone(event)
+                self.assertEqual(event["request_id"], later.calculate_packet_hash().hex())
+                self.assertIsNot(grants.recovery, recovery)
+                self.assertEqual(grants.recovery.source, event["request_id"])
+        # The visitor's three packets: the message and its last retry were passed on.
+        self.assertEqual(ingress.take(), {"seen": 3, "passed": 2, "limited": 0, "repeats": 1})
+
+    async def test_a_flooded_retry_holds_back_the_second_flood_as_it_holds_the_flood_after_a_directed_reply(self):
+        from repeater.web import pilot_requests
+        ingress = await self.visitors("open")
+        person = self.person(64)
+        clock = self.one_clock(1000)
+        event = await self.receive(self.dm_from(person, "help", flood=self.seven_relays))
+        source = event["request_id"]
+        grants = ingress.grants_for(event["public_key"])
+        clock.monotonic.return_value = 1005
+        flood, again = self.flooded_first(grants, source)                       # the reply went out as a flood
+        self.assertEqual((grants.recovery.ready, grants.recovery.retry_ready), (1005, 1005 + pilot_requests.ACK_FLOOR))
+        # A directed retry changes nothing.
+        clock.monotonic.return_value = 1008
+        self.assertIsNone(await self.receive(self.retry(person, "help", 1)))
+        self.assertEqual((grants.recovery.retry_ready, grants.recovery.hold), (1015, None))
+        # A flooded retry just before the second flood is due: it waits for that attempt's
+        # repeaters (the table's own tests walk the rest of that wait, test_pilot_auth.py).
+        clock.monotonic.return_value = 1013
+        self.assertIsNone(await self.receive(self.retry(person, "help", 2, flood=b"\x41\x42")))
+        self.assertEqual((grants.recovery.retry_ready, grants.recovery.hold), (1013 + pilot_requests.SETTLE_MIN, 1013))
+        self.assertEqual(grants.recovery.ready, 1005)                           # the first flood's time is its own
+        clock.monotonic.return_value = 1015
+        self.assertIsNone(grants.available(again))
+        clock.monotonic.return_value = 1013 + pilot_requests.SETTLE_MIN
+        self.assertIsNotNone(grants.available(again))
+
+    async def test_flooded_retries_hold_a_second_flood_back_only_within_a_retry_ladder_of_the_first(self):
+        from repeater.web import pilot_requests
+        ingress = await self.visitors("open")
+        person = self.person(64)
+        clock = self.one_clock(1000)
+        event = await self.receive(self.dm_from(person, "help", flood=self.seven_relays))
+        source = event["request_id"]
+        grants = ingress.grants_for(event["public_key"])
+        # The reply waited out a busy minute and was flooded forty seconds after the message.
+        clock.monotonic.return_value = 1040
+        flood, again = self.flooded_first(grants, source)
+        due = grants.recovery.retry_ready
+        self.assertEqual(due, 1040 + pilot_requests.ACK_FLOOR)
+        # A radio that keeps flooding the same words holds the second flood only as an attempt
+        # at the end of the ladder would: RETRY_SPAN after the first, and not from now.
+        ladder = 1000 + pilot_requests.RETRY_SPAN
+        clock.monotonic.return_value = ladder + 4
+        self.assertIsNone(await self.receive(self.retry(person, "help", 1, flood=b"\x41\x42")))
+        self.assertEqual((grants.recovery.hold, grants.recovery.retry_ready), (ladder, due))
+        # While its copies are heard the flood waits for quiet, and never past SETTLE_MAX after the ladder.
+        clock.monotonic.return_value = ladder + 4.5
+        grants.heard_exchange()
+        self.assertEqual(grants.recovery.retry_ready, ladder + 4.5 + pilot_requests.SETTLE_QUIET)
+        for moment, held in ((ladder + 9.9, True), (ladder + 20, False)):
+            clock.monotonic.return_value = moment
+            grants.heard_exchange()
+            self.assertEqual(grants.recovery.retry_ready, ladder + pilot_requests.SETTLE_MAX)
+            # What the worker would be told if it asked for the flood now.
+            self.assertEqual(grants.available(again) is None, held)
+
+    async def test_the_receipt_of_a_far_replys_first_flood_withdraws_the_second_and_finishes_the_message(self):
+        from repeater.web import pilot_requests
+        ingress = await self.visitors("open")
+        clock = self.one_clock(1000)
+        for number, who in enumerate(("a visitor", "the approved handset")):
+            with self.subTest(who=who):
+                start, tag = 1000 + 500 * number, 7 + number
+                clock.monotonic.return_value = start
+                person = self.person(64) if who == "a visitor" else (self.peer, self.origin)
+                first = await self.receive(self.dm_from(person, "help", flood=self.seven_relays))
+                source = first["request_id"]
+                grants = ingress.grants_for(first["public_key"]) if who == "a visitor" else self.sub.grants
+                clock.monotonic.return_value = start + 5
+                flood, again = self.flooded_first(grants, source, tag=tag, timeout_ms=30000)
+                # Earlier directed replies to this radio that got no receipt, one in each table
+                # that answers it: the approved handset's link tests have a table of their own.
+                tables = (grants,) if who == "a visitor" else (grants, self.sub.bot_dm_grants)
+                misses = [(start - 10 - n, 3 - n) for n in range(len(tables))]
+                for table, miss in zip(tables, misses):
+                    table.missed = miss
+                # The receipt is fifteen seconds on its way: later than the worker used to wait, and in time.
+                clock.monotonic.return_value = start + 20
+                self.assertTrue(grants.unsettled(source))
+                self.sub.on_ack(tag)
+                # The flood arrived, so it is not sent again. That says nothing about a directed route.
+                self.assertNotIn(again, grants.entries)
+                self.assertEqual([table.missed for table in tables], misses)
+                self.assertFalse(grants.unsettled(source))
+                # The person has the reply. A radio that goes on sending the message does so for
+                # want of the station's ACK: its attempts are the same request while the
+                # opportunity lasts, and no more floods are spent on them (finished).
+                recovery = grants.recovery
+                moments = (start + pilot_requests.MESSAGE_SECONDS + 1, start + 46,
+                           start + pilot_requests.GRANT_SECONDS - 0.01)
+                for attempt, moment in enumerate(moments, 1):
+                    clock.monotonic.return_value = moment
+                    self.assertIsNone(await self.receive(self.retry(person, "help", attempt)))
+                    self.assertIs(grants.recovery, recovery)
+                # After that, whoever still sends it is answered again.
+                clock.monotonic.return_value = start + pilot_requests.GRANT_SECONDS
+                later = self.retry(person, "help", 4)
+                event = await self.receive(later)
+                self.assertEqual(event["request_id"], later.calculate_packet_hash().hex())
+        self.assertEqual(ingress.take(), {"seen": 5, "passed": 2, "limited": 0, "repeats": 3})
+
+    async def test_a_new_message_withdraws_both_floods_of_the_reply_before_it(self):
+        ingress = await self.visitors("open")
+        person = self.person(64)
+        first = await self.receive(self.dm_from(person, "help", flood=self.seven_relays))
+        grants = ingress.grants_for(first["public_key"])
+        flood, again = self.flooded_first(grants, first["request_id"])
+        newer = await self.receive(self.dm_from(person, "help"))       # the same words with another timestamp
+        self.assertEqual(grants.recovery.source, newer["request_id"])
+        for derived in (flood, again):
+            self.assertNotIn(derived, grants.entries)
+            self.assertIsNone(grants.available(derived))
+        # The approved handset's link tests and plain commands are held in two tables. A new
+        # message ends the older reply's floods in whichever table held them.
+        ping = await self.receive(self.dm_from((self.peer, self.origin), "PING", flood=self.seven_relays))
+        tests = self.sub.bot_dm_grants
+        self.assertTrue(tests.recoverable(ping["request_id"]))
+        flood, again = self.flooded_first(tests, ping["request_id"])
+        plain = await self.receive(self.dm("HELP"))
+        self.assertIsNone(tests.recovery)
+        for derived in (flood, again):
+            self.assertNotIn(derived, tests.entries)
+        self.assertTrue(self.sub.grants.recoverable(plain["request_id"]))
+
+    async def test_the_receipt_of_a_far_reply_that_a_newer_message_has_overtaken_still_finishes_its_message(self):
+        ingress = await self.visitors("open")
+        clock = self.one_clock(1000)
+        people = {"a visitor": self.person(64), "the approved handset": (self.peer, self.origin)}
+        cases = [(who, receipt) for who in people for receipt in (True, False)]
+        for number, (who, receipt) in enumerate(cases):
+            with self.subTest(who=who, receipt=receipt):
+                start, tag, person = 1000 + 500 * number, 7 + 2 * number, people[who]
+                clock.monotonic.return_value = start
+                older = await self.receive(self.dm_from(person, "help", flood=self.seven_relays))
+                # A handset that hears no ACK sends its message again. These attempts arrive below, at 35 and 46 s.
+                attempts = [self.retry(person, "help", attempt, flood=self.seven_relays) for attempt in (2, 3)]
+                grants = ingress.grants_for(older["public_key"]) if who == "a visitor" else self.sub.grants
+                clock.monotonic.return_value = start + 5
+                self.flooded_first(grants, older["request_id"], tag=tag, timeout_ms=30000)
+                # The person writes again before that flood's receipt is back. The newer message
+                # withdraws the older reply's second flood, and is answered by flood as well.
+                clock.monotonic.return_value = start + 25
+                newer = await self.receive(self.dm_from(person, "mesh", flood=self.seven_relays))
+                clock.monotonic.return_value = start + 27
+                if receipt:
+                    self.sub.on_ack(tag)                 # 22 s after its flood: the older reply arrived
+                clock.monotonic.return_value = start + 30
+                _, again = self.flooded_first(grants, newer["request_id"], tag=tag + 1, timeout_ms=30000)
+                recovery = grants.recovery
+                clock.monotonic.return_value = start + 35
+                event = await self.receive(attempts[0])
+                if not receipt:
+                    # No receipt came for the older reply: its message is a request again, as before.
+                    self.assertEqual(event["request_id"], attempts[0].calculate_packet_hash().hex())
+                    continue
+                # The receipt finished the older message as it would have with no newer one: its
+                # attempts are the same request, and the newer reply keeps the second flood that
+                # a new request withdraws. (The tag of an overtaken reply's flood was forgotten,
+                # so its message was answered again, at the cost of the newer reply's second flood.)
+                self.assertIsNone(event)
+                clock.monotonic.return_value = start + 46
+                self.assertIsNone(await self.receive(attempts[1]))
+                self.assertIs(grants.recovery, recovery)
+                clock.monotonic.return_value = start + 60
+                self.assertIsNotNone(grants.available(again))
+                if who == "a visitor":
+                    self.assertEqual(ingress.take(), {"seen": 4, "passed": 2, "limited": 0, "repeats": 2})
+
 
 if __name__ == "__main__":
     unittest.main()

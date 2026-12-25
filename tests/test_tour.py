@@ -4,7 +4,7 @@ import itertools
 import re
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import meshdiag_prompt as prompt
 from deploy.live import pilot_requests
@@ -13,12 +13,15 @@ from mesh_edge import commands as command_table
 from mesh_edge import features, tour
 from mesh_edge.commands import Commands, limit_phrase
 from mesh_edge.config import Config
-from mesh_edge.governor import AIRTIME, Governor, request_digest
-from mesh_edge.live_help import ACK_WINDOW, BUSY, STRAINED, LiveHelp
+from mesh_edge.governor import AIRTIME, DEFER_SECONDS, Governor, request_digest
+from mesh_edge.live_help import (
+    ACK_WINDOW, ACK_WINDOW_MAX, BUSY, FLOOD_WINDOW, FLOODS_ALL, STRAINED, LiveHelp, ack_wait, flood_fallback_id,
+    flood_retry_id, mark_reply_flood,
+)
 from mesh_edge.pilot import PilotSession
 from mesh_edge.storage import connect
 from mesh_edge.wywo_channels import channel_command
-from tests.test_live_commands import RequestTransport
+from tests.test_live_commands import FloodingTransport, RequestTransport
 from tests.test_live_help import CONSOLE, HANDSET, OTHER
 
 LOOSE = dict(dm_cooldown_seconds=0, user_per_10m=30, global_per_10m=30, global_per_day=1000)
@@ -107,6 +110,63 @@ class Wording(unittest.TestCase):
         self.assertTrue(features.tour_pages(station, limit_phrase(station), True)[0].startswith("Welcome! Tour 1/4: "))
         self.assertEqual(features.tour_pages(station, limit_phrase(station), True)[1:],
                          features.tour_pages(station, limit_phrase(station))[1:])
+
+    def test_tour_says_that_reg_starts_a_signup(self):
+        # REG only asks, and YES signs up. No tour line says that REG signs anyone up.
+        for changes in [variant | policy for variant in VARIANTS for policy in POLICIES]:
+            cfg = config(**changes)
+            phrase = limit_phrase(cfg)
+            for page in (*features.tour_pages(cfg, phrase), *features.tour_pages(cfg, phrase, True)):
+                with self.subTest(page=page, **changes):
+                    self.assertNotIn("signs you up", page)
+                    self.assertEqual("REG starts signup" in page, "REG" in page)
+        station = config(retention_hours=72)
+        self.assertEqual(features.tour_pages(station, limit_phrase(station))[1],
+                         "Tour 2/4: Away from your radio? I hold channel replies that @mention you, up to 3 days. "
+                         "REG starts signup, ? reads them.")
+
+    def test_a_visitors_tour_names_help_and_leave_and_says_how_long_it_takes(self):
+        for wywo, ai, name in itertools.product((True, False), (True, False), ("Demo-Relay", "R" * 20, "R" * 32)):
+            with self.subTest(wywo=wywo, ai=ai, name=name):
+                cfg = config(visitors="open", visitor_review="test fixture", visitor_wywo=wywo, ai=ai,
+                             pilot_companion_name=name,
+                             visitor_limits={"per_10m": 12, "all_per_10m": 20, "per_day": 20})
+                pages, intro = features.visitor_pages(cfg), features.visitor_intro(cfg)
+                self.assertEqual(len(pages), features.VISITOR_PAGES)
+                # What a person can always do: find the commands, and have what is kept deleted.
+                self.assertIn("HELP lists", pages[-1])
+                self.assertIn("LEAVE deletes what I keep", pages[-1])
+                self.assertNotIn("your data", pages[-1])
+                self.assertIn("12 replies per 10 min", pages[-1])
+                # How many follow, that they take a while, what to do when none comes, what stops them.
+                self.assertTrue(intro.endswith(
+                    "2 tips follow over a few minutes. If not, send HELP. Any message stops them."), intro)
+                self.assertTrue(intro.startswith(f"Hi, I'm {name}"), intro)
+                self.assertEqual("a bot" in intro, len(name) <= 27)
+                self.assertLessEqual(len(intro.encode()), 120)
+                # The one line that answers TOUR when no tour is due always says where the rest is.
+                overview = features.visitor_overview(cfg)
+                self.assertTrue(overview.endswith("Send HELP for more."), overview)
+                self.assertLessEqual(len(overview.encode()), 120)
+                for word, enabled in (("PING", True), ("PATH", True), ("MESH", True), ("REG", wywo), ("CHAT ON", ai)):
+                    self.assertEqual(word in overview, enabled, (word, overview))
+        station = config(visitors="open", visitor_review="test fixture", visitor_wywo=True,
+                         visitor_limits={"per_10m": 12, "all_per_10m": 20, "per_day": 20})
+        self.assertEqual(features.visitor_pages(station)[1],
+                         "2/2: MESH shows mesh traffic. REG starts WYWO signup. HELP lists more. "
+                         "LEAVE deletes what I keep. 12 replies per 10 min.")
+        self.assertEqual(features.visitor_intro(station),
+                         "Hi, I'm Demo-Relay, a bot on this repeater. 2 tips follow over a few minutes. "
+                         "If not, send HELP. Any message stops them.")
+        self.assertEqual(features.visitor_overview(station),
+                         "Try PING (signal), PATH (route), MESH (traffic), REG (saved mentions), CHAT ON (AI chat). "
+                         "Send HELP for more.")
+        # Where there is room, as with MESH off, the page still says how held mentions are read.
+        quiet = config(visitors="open", visitor_review="test fixture", visitor_wywo=True, meshdiag=False,
+                       visitor_limits={"per_10m": 12, "all_per_10m": 20, "per_day": 20})
+        self.assertEqual(features.visitor_pages(quiet)[1],
+                         "2/2: REG starts WYWO signup. ? reads mentions. HELP lists more. LEAVE deletes what I keep. "
+                         "12 replies per 10 min.")
 
     def test_guest_chat_help_fits_with_or_without_wywo(self):
         for stage, wywo, ai in itertools.product(("named", "open"), (True, False), (True, False)):
@@ -292,6 +352,63 @@ class SameOnBothSides(unittest.TestCase):
         self.assertEqual(pilot_events.ALIASES, command_table.ALIASES)
         self.assertEqual(pilot_events.WELCOME_AFTER, command_table.WELCOME_AFTER)
 
+    def test_the_floods_of_a_reply_have_the_same_names_limits_and_waits(self):
+        for origin in ("ab" * 32, "0" * 64, f"{41:064x}"):
+            self.assertEqual(flood_fallback_id(origin), pilot_requests.flood_fallback_id(origin))
+            self.assertEqual(flood_retry_id(origin), pilot_requests.flood_retry_id(origin))
+            # The directed reply, the flood, the second flood and each tour message are requests of
+            # their own: the station gives every one its single opportunity.
+            ids = [origin, flood_fallback_id(origin), flood_retry_id(origin),
+                   *(tour.follow_up_id(origin, n) for n in range(1, tour.FOLLOW_UPS + 1))]
+            self.assertEqual(len(set(ids)), len(ids))
+            self.assertTrue(all(re.fullmatch(r"[0-9a-f]{64}", value) for value in ids))
+            # The second flood is named after the message, as the first is, and not after the first flood.
+            self.assertNotEqual(flood_retry_id(origin), flood_fallback_id(flood_fallback_id(origin)))
+        self.assertNotEqual(flood_retry_id("ab" * 32), flood_retry_id("cd" * 32))
+        # The worker counts the floods so that it asks for none the station would refuse.
+        self.assertEqual((FLOOD_WINDOW, FLOODS_ALL), (pilot_requests.FLOOD_WINDOW, pilot_requests.FLOODS_ALL))
+        # Both wait as long for a receipt, and both give a reply up after the same time.
+        self.assertEqual((ACK_WINDOW, ACK_WINDOW_MAX), (pilot_requests.ACK_FLOOR, pilot_requests.ACK_CEILING))
+        for timeout_ms in (1, 9_999, 10_000, 14_481, 45_000, 120_000, 120_001, 500_000):
+            self.assertEqual(pilot_requests.ack_seconds(timeout_ms), ack_wait({"timeout_ms": timeout_ms}), timeout_ms)
+        self.assertEqual(DEFER_SECONDS, pilot_requests.WORKER_HOLD)
+        self.assertLess(pilot_requests.WORKER_HOLD, pilot_requests.GRANT_SECONDS)
+
+    def test_the_station_lets_the_second_flood_go_when_the_workers_wait_for_the_first_is_over(self):
+        origin, clock = "ab" * 32, [0.0]
+        flood, again = pilot_requests.flood_fallback_id(origin), pilot_requests.flood_retry_id(origin)
+        patcher = patch("deploy.live.pilot_requests.time.monotonic", side_effect=lambda: clock[0])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # The message came by flood through seven relays, to a station that holds no route to its
+        # radio: only a reply flooded first to a radio that far away is flooded once more.
+        seen = dict(route="relayed", hops=7, snr_db=9.5, rssi_dbm=-88,
+                    path_hashes=[bytes([0x30 + n]).hex() for n in range(7)])
+        # The receipt wait the station quoted for the flood, in milliseconds. The last one ends
+        # later than the worker holds a reply, and the last but one exactly then.
+        for timeout_ms in (1, 5_000, 10_000, 12_500, 27_600, 45_000, 69_000, 70_000):
+            with self.subTest(timeout_ms=timeout_ms):
+                grants = pilot_requests.RequestGrants()
+                clock[0] = arrived = 5000.0
+                self.assertTrue(grants.offer(origin, seen, saved=(-1, b"")))
+                grants.offer_flood_fallback(origin, mirror=True)        # the reply is flooded in its place
+                clock[0] = handed = arrived + pilot_requests.ROUTE_GRACE
+                far = grants.far(flood, -1, b"")
+                self.assertTrue(far)
+                self.assertTrue(grants.claim(flood))
+                grants.flood_handed(flood, 7001, b"what was sent", far)
+                grants.offer_flood_retry(flood, timeout_ms=timeout_ms)
+                # How long the worker waits for the flood's receipt before it asks for the second flood.
+                wait = ack_wait({"timeout_ms": timeout_ms})
+                kept = handed + wait <= arrived + DEFER_SECONDS
+                self.assertEqual(kept, timeout_ms != 70_000)
+                clock[0] = handed + wait - 0.01
+                self.assertIsNone(grants.available(again))
+                clock[0] = handed + wait
+                self.assertEqual(grants.available(again) is not None, kept)
+                clock[0] = arrived + DEFER_SECONDS
+                self.assertEqual(grants.available(again) is not None, kept)
+
     def test_a_welcome_never_follows_a_command_that_stores_deletes_or_consents(self):
         allowed = command_table.WELCOME_AFTER
         self.assertTrue(allowed <= command_table.COMMANDS)
@@ -313,7 +430,8 @@ class Sequence(unittest.TestCase):
         self.cmd = Commands(self.db, self.cfg, self.clock)
         self.gov = Governor(self.db, self.cfg, self.cmd, self.clock)
         self.cmd.on_leave = self.gov.forget
-        self.transport = RequestTransport(self.clock)
+        # A station that sends a reply as a directed packet, and floods it when it is asked to.
+        self.transport = FloodingTransport(self.clock)
         self.live = LiveHelp(self.gov, self.transport, CONSOLE, mesh_summary=lambda: "Local RX 6/min.")
         self.live.arm()
         self.follow = self.live.follow
@@ -383,14 +501,25 @@ class Sequence(unittest.TestCase):
 
     def test_a_reply_that_is_not_acknowledged_ends_the_tour(self):
         self.gov.mark_welcomed()
-        self.start()
+        event, _ = self.start()
+        self.now += ACK_WINDOW + 1
+        self.gov.prune()
+        # The introduction is a reply like any other: it is kept to go out once more, as a
+        # flood. The tour waits for that one too.
+        self.assertIsNone(self.follow.step())
+        self.assertTrue(self.follow.status()["active"])
+        self.assertEqual(self.gov.resume()[1], "IN_FLIGHT")
+        self.assertEqual(self.transport.asked[-1], ("send", flood_fallback_id(event["request_id"]), True))
+        self.assertIsNone(self.follow.step())
+        self.assertTrue(self.follow.status()["active"])
+        # Neither is acknowledged, and the tour ends.
         self.now += ACK_WINDOW + 1
         self.gov.prune()
         self.assertIsNone(self.follow.step())
         self.assertEqual((self.follow.run, self.follow.last_end), (None, "not acknowledged"))
         self.run_out(60)
-        self.assertEqual(len(self.transport.handoffs), 1)
-        # The same when it is a later message that is lost.
+        self.assertEqual(len(self.transport.handoffs), 2)
+        # A tour message goes out once. When it is the one that is lost, the tour ends with its time.
         self.now += 700
         self.start()
         self.acknowledge()
@@ -400,9 +529,53 @@ class Sequence(unittest.TestCase):
         self.assertEqual(self.follow.step(), "IN_FLIGHT")
         self.now += ACK_WINDOW + 1
         self.gov.prune()
+        self.assertIsNone(self.gov.resume())         # nothing is kept to follow a tour message
         self.run_out(60, acknowledge=False)
         self.assertEqual(self.follow.last_end, "not acknowledged")
-        self.assertEqual(len(self.transport.handoffs), 3)
+        self.assertEqual(len(self.transport.handoffs), 4)
+        self.assertEqual(sum(sent for operation, _, sent in self.transport.asked if operation == "send"), 1)
+
+    def test_a_reply_stands_as_acknowledged_when_either_of_its_transmissions_got_its_receipt(self):
+        origin = "ab" * 32
+        names = self.gov.reply_requests(HANDSET, origin)
+        self.assertEqual(names, [request_digest(HANDSET, ident)
+                                 for ident in (origin, flood_fallback_id(origin), flood_retry_id(origin))])
+
+        def stands(*states):
+            with self.db:
+                self.db.execute("DELETE FROM delivery_transactions")
+                for n, state in enumerate(states):
+                    if state:
+                        self.db.execute("INSERT INTO delivery_transactions VALUES(?,?,?,?,?,NULL,NULL,400)",
+                                        (f"token {n}", names[n], HANDSET, self.now, state))
+            return self.gov.reply_state(HANDSET, origin)
+
+        lost = "UNKNOWN_DELIVERY"
+        for states, expected in (
+                ((), None), (("IN_FLIGHT",), "IN_FLIGHT"), (("ACKNOWLEDGED",), "ACKNOWLEDGED"), ((lost,), lost),
+                # the directed reply, then its flood
+                ((lost, "IN_FLIGHT"), "IN_FLIGHT"), ((lost, "ACKNOWLEDGED"), "ACKNOWLEDGED"), ((lost, lost), lost),
+                (("ACKNOWLEDGED", lost), "ACKNOWLEDGED"),
+                # the flood that took the directed reply's place, then one flood more
+                ((None, "IN_FLIGHT"), "IN_FLIGHT"), ((None, lost, "IN_FLIGHT"), "IN_FLIGHT"),
+                ((None, lost, "ACKNOWLEDGED"), "ACKNOWLEDGED"), ((None, "ACKNOWLEDGED", lost), "ACKNOWLEDGED"),
+                ((None, lost, lost), lost)):
+            with self.subTest(states=states):
+                self.assertEqual(stands(*states), expected)
+        # While the second transmission is kept to be sent, the reply is still on its way.
+        self.assertEqual(stands(lost), lost)
+        for slot in ("standby", "deferred"):
+            for name in names[1:]:
+                with self.subTest(slot=slot, name=names.index(name)):
+                    setattr(self.gov, slot, {"request": name})
+                    self.assertEqual(self.gov.reply_state(HANDSET, origin), "IN_FLIGHT")
+                    setattr(self.gov, slot, None)
+        # Another reply that is kept says nothing about this one, nor does another message's row.
+        self.gov.standby = {"request": request_digest(HANDSET, "cd" * 32)}
+        self.assertEqual(self.gov.reply_state(HANDSET, origin), lost)
+        self.gov.standby = None
+        self.assertIsNone(self.gov.reply_state(HANDSET, "cd" * 32))
+        self.assertIsNone(self.gov.reply_state(OTHER, origin))
 
     def test_a_message_the_radio_cannot_take_yet_waits_its_turn_and_never_takes_the_held_reply_slot(self):
         self.gov.mark_welcomed()
@@ -609,6 +782,9 @@ class Sequence(unittest.TestCase):
         self.assertTrue(started)
         self.now += ACK_WINDOW + 1
         self.gov.prune()
+        self.assertEqual(self.gov.resume()[1], "IN_FLIGHT")      # the answer once more, as a flood
+        self.now += ACK_WINDOW + 1
+        self.gov.prune()
         self.follow.step()
         self.assertEqual(self.follow.last_end, "not acknowledged")
         self.assertTrue(self.gov.welcome_owed())
@@ -748,6 +924,371 @@ class Session(unittest.TestCase):
         self.assertFalse(self.gov.welcome_owed())
         self.settle(6)                              # the session looks again within five seconds
         self.assertIs(self.transport.welcome, False)
+
+    def flooding(self, **session):
+        """The same session at a station that holds no way back to the handset, which is six or
+        more relays away: it refuses the directed reply, floods the reply when it is asked to,
+        and says that the flood may be followed by one more."""
+        self.transport = FloodingTransport(self.clock)
+        self.transport.overrides, self.transport.far = {"refusal": "unknown route"}, True
+        self.live = LiveHelp(self.gov, self.transport, CONSOLE, mesh_summary=lambda: "Local RX 6/min.")
+        self.follow = self.live.follow
+        self.session = PilotSession(self.transport, self.live, **session)
+        self.session.generation, self.session.connected = 1, True
+
+    def receipt(self):
+        """The receipt of the reply that went out last."""
+        self.put({"type": "ack", "tag": self.transport.tag()})
+
+    def test_a_tour_whose_introduction_is_flooded_twice_is_started_once_and_goes_on_after_the_second_floods_receipt(self):
+        self.flooding()
+        event = self.dm("TOUR", follow_ups=4)
+        self.put(event)
+        self.settle()
+        # The introduction went out as a flood, and the tour waits for that flood's receipt.
+        self.assertEqual(self.sent(), [self.cmd.tour_intro()])
+        self.assertEqual(self.transport.asked[-1], ("send", flood_fallback_id(event["request_id"]), True))
+        self.assertTrue(self.follow.status()["active"])
+        for _ in range(ACK_WINDOW + 1):
+            self.settle(1)
+        # No receipt: the introduction is flooded once more. It is the same reply again and
+        # starts nothing, and the tour waits for this one as it did for the first.
+        self.assertEqual(self.sent(), [self.cmd.tour_intro()] * 2)
+        self.assertEqual(self.transport.asked[-1], ("send", flood_retry_id(event["request_id"]), True))
+        self.assertTrue(self.follow.status()["active"])
+        # The second flood arrives and is acknowledged, and with it the station learns the
+        # way to the handset. The person has the introduction, so the tour goes on.
+        self.transport.overrides = {}
+        self.receipt()
+        self.assertEqual(self.session.status()["last_decision"], "ACKNOWLEDGED")
+        for _ in range(tour.GAP_SECONDS + 2):
+            self.settle(1)
+        self.assertEqual(self.sent(), [self.cmd.tour_intro()] * 2 + [self.cmd.tour_pages()[0]])
+        self.assertEqual(self.transport.asked[-1], ("send", tour.follow_up_id(event["request_id"], 1), False))
+        for page in range(tour.FOLLOW_UPS):
+            self.receipt()
+            for _ in range(tour.GAP_SECONDS + 2):
+                self.settle(1)
+        self.assertEqual(self.sent(), [self.cmd.tour_intro()] * 2 + self.cmd.tour_pages())
+        counts = self.follow.status()
+        self.assertEqual((counts["started"], counts["completed"], counts["stopped"], counts["messages"]), (1, 1, 0, 4))
+        # Two floods for the introduction, and nothing else was flooded.
+        self.assertEqual([call[1] for call in self.transport.asked if call[0] == "send" and call[2]],
+                         [flood_fallback_id(event["request_id"]), flood_retry_id(event["request_id"])])
+
+    def test_a_tour_whose_introduction_is_flooded_twice_ends_when_neither_flood_is_acknowledged(self):
+        self.flooding()
+        event = self.dm("TOUR", follow_ups=4)
+        self.put(event)
+        self.settle()
+        for _ in range(ACK_WINDOW + 1):
+            self.settle(1)
+        self.assertEqual(self.sent(), [self.cmd.tour_intro()] * 2)
+        self.assertTrue(self.follow.status()["active"])
+        for _ in range(ACK_WINDOW + 1):
+            self.settle(1)
+        self.gov.prune()                             # the service's tick settles what ran out of time
+        self.settle(1)
+        # The second flood's time is up as well. Nothing more is sent to a handset that may not be hearing.
+        self.assertEqual((self.follow.run, self.follow.last_end), (None, "not acknowledged"))
+        for _ in range(60):
+            self.settle(1)
+        self.assertEqual(len(self.transport.handoffs), 2)
+        counts = self.follow.status()
+        self.assertEqual((counts["started"], counts["stopped"], counts["messages"]), (1, 1, 0))
+
+    def test_a_tour_goes_on_when_its_introduction_arrived_as_the_flood_that_follows_the_directed_reply(self):
+        event = self.dm("TOUR", follow_ups=4)
+        self.put(event)
+        self.settle()
+        self.assertEqual(self.sent(), [self.cmd.tour_intro()])
+        self.assertEqual(self.transport.asked[-1], ("send", event["request_id"], False))
+        # No receipt for the directed packet in its time. The same words go out as a flood,
+        # and the tour is still waiting: the introduction may yet arrive.
+        for _ in range(ACK_WINDOW + 1):
+            self.settle(1)
+        self.assertEqual(self.sent(), [self.cmd.tour_intro()] * 2)
+        self.assertEqual(self.transport.asked[-1], ("send", flood_fallback_id(event["request_id"]), True))
+        self.assertEqual(self.gov.delivery_state(request_digest(HANDSET, event["request_id"])), "UNKNOWN_DELIVERY")
+        self.assertTrue(self.follow.status()["active"])
+        for _ in range(3):
+            self.settle(1)
+        self.assertEqual(len(self.transport.handoffs), 2)
+        # The flood arrives and is acknowledged. The tour goes on with its four messages,
+        # each a directed packet, each after the one before it was acknowledged.
+        self.receipt()
+        for page in range(tour.FOLLOW_UPS):
+            for _ in range(tour.GAP_SECONDS + 2):
+                self.settle(1)
+            self.assertEqual(self.sent()[2:], self.cmd.tour_pages()[:page + 1])
+            self.assertEqual(self.transport.asked[-1],
+                             ("send", tour.follow_up_id(event["request_id"], page + 1), False))
+            self.receipt()
+        for _ in range(60):
+            self.settle(1)
+        self.assertEqual(self.sent(), [self.cmd.tour_intro()] * 2 + self.cmd.tour_pages())
+        counts = self.follow.status()
+        self.assertEqual((counts["last_end"], counts["started"], counts["completed"], counts["stopped"],
+                          counts["messages"]), ("completed", 1, 1, 0, 4))
+        # The introduction's one flood, and nothing else was flooded.
+        self.assertEqual([call[1] for call in self.transport.asked if call[0] == "send" and call[2]],
+                         [flood_fallback_id(event["request_id"])])
+
+    def test_a_tour_ends_when_neither_the_directed_introduction_nor_its_flood_is_acknowledged(self):
+        event = self.dm("TOUR", follow_ups=4)
+        self.put(event)
+        self.settle()
+        for _ in range(ACK_WINDOW + 1):
+            self.settle(1)
+        self.assertEqual(self.sent(), [self.cmd.tour_intro()] * 2)
+        self.assertTrue(self.follow.status()["active"])
+        for _ in range(ACK_WINDOW + 1):
+            self.settle(1)
+        self.gov.prune()                             # the service's tick settles what ran out of time
+        self.settle(1)
+        self.assertEqual((self.follow.run, self.follow.last_end), (None, "not acknowledged"))
+        for _ in range(60):
+            self.settle(1)
+        self.assertEqual(len(self.transport.handoffs), 2)
+        counts = self.follow.status()
+        self.assertEqual((counts["started"], counts["stopped"], counts["messages"]), (1, 1, 0))
+
+    def test_a_tour_ends_with_its_directed_introduction_where_the_station_has_no_flood_for_it(self):
+        self.transport.refusals = ["flood fallback unavailable"]
+        self.put(self.dm("TOUR", follow_ups=4))
+        self.settle()
+        for _ in range(ACK_WINDOW):
+            self.settle(1)
+            if self.follow.run is None:
+                break
+        # The radio has had its floods for now. Nothing is on its way, and the tour ends.
+        self.assertEqual((self.follow.run, self.follow.last_end), (None, "not acknowledged"))
+        self.assertEqual(self.sent(), [self.cmd.tour_intro()])
+        for _ in range(60):
+            self.settle(1)
+        self.assertEqual(len(self.transport.handoffs), 1)
+
+    def test_a_tour_waits_while_the_flood_of_its_introduction_is_held_for_a_busy_radio(self):
+        self.transport.refusals = [BUSY, BUSY]
+        event = self.dm("TOUR", follow_ups=4)
+        self.put(event)
+        self.settle()
+        for _ in range(ACK_WINDOW + 1):
+            self.settle(1)
+        # The flood fell due and the radio could not take it. It is kept, and so is the tour.
+        self.assertEqual(self.sent(), [self.cmd.tour_intro()])
+        self.assertTrue(self.follow.status()["active"])
+        for _ in range(6):
+            self.settle(1)
+        self.assertEqual(self.sent(), [self.cmd.tour_intro()] * 2)
+        self.assertTrue(self.follow.status()["active"])
+        self.receipt()
+        for _ in range(tour.GAP_SECONDS + 2):
+            self.settle(1)
+        self.assertEqual(self.sent()[2:], self.cmd.tour_pages()[:1])
+
+    def test_a_receipt_that_comes_after_its_time_for_the_introduction_lets_the_tour_go_on_without_the_flood(self):
+        # The radio is busy when the flood falls due, so the flood is still kept when the
+        # directed packet's receipt comes in, too late to count as delivered in the ledger.
+        self.transport.refusals = [BUSY] * 4
+        event = self.dm("TOUR", follow_ups=4)
+        self.put(event)
+        self.settle()
+        directed = self.transport.tag()
+        for _ in range(ACK_WINDOW + 1):
+            self.settle(1)
+        self.assertEqual(self.sent(), [self.cmd.tour_intro()])
+        self.assertTrue(self.follow.status()["active"])
+        self.put({"type": "ack", "tag": directed})
+        self.assertEqual(self.gov.delivery_state(request_digest(HANDSET, event["request_id"])), "UNKNOWN_DELIVERY")
+        self.assertTrue(self.follow.status()["active"])
+        # The person has the introduction. No flood is spent on it, and the tour goes on.
+        for _ in range(tour.GAP_SECONDS + 2):
+            self.settle(1)
+        self.assertEqual(self.sent(), [self.cmd.tour_intro(), self.cmd.tour_pages()[0]])
+        self.assertEqual([call for call in self.transport.asked if call[0] == "send" and call[2]], [])
+
+    def test_a_late_receipt_for_the_directed_introduction_counts_when_its_flood_gets_none(self):
+        event = self.dm("TOUR", follow_ups=4)
+        self.put(event)
+        self.settle()
+        directed = self.transport.tag()
+        for _ in range(ACK_WINDOW + 1):
+            self.settle(1)
+        self.assertEqual(self.sent(), [self.cmd.tour_intro()] * 2)
+        # The flood is out when the directed packet's receipt comes in. The flood gets none.
+        self.put({"type": "ack", "tag": directed})
+        self.assertTrue(self.follow.status()["active"])
+        for _ in range(ACK_WINDOW + tour.GAP_SECONDS + 4):
+            self.settle(1)
+        self.assertEqual(self.sent(), [self.cmd.tour_intro()] * 2 + [self.cmd.tour_pages()[0]])
+        self.assertEqual(self.follow.status()["messages"], 1)
+
+    def test_a_late_receipt_for_a_tour_message_finds_the_tour_ended(self):
+        self.put(self.dm("TOUR", follow_ups=4))
+        self.settle()
+        self.receipt()
+        for _ in range(tour.GAP_SECONDS + 2):
+            self.settle(1)
+        self.assertEqual(self.sent(), [self.cmd.tour_intro(), self.cmd.tour_pages()[0]])
+        page = self.transport.tag()
+        for _ in range(ACK_WINDOW + 2):
+            self.settle(1)
+            self.gov.prune()                         # the service's tick settles what ran out of time
+        self.assertEqual((self.follow.run, self.follow.last_end), (None, "not acknowledged"))
+        self.put({"type": "ack", "tag": page})
+        for _ in range(60):
+            self.settle(1)
+        self.assertEqual(len(self.transport.handoffs), 2)
+
+    def test_a_late_receipt_for_an_earlier_reply_is_not_taken_for_the_introductions(self):
+        self.transport.refusals = ["flood fallback unavailable"] * 2
+        # An ordinary reply gets no receipt in its time, and the station has no flood for it.
+        self.put(self.dm("MESH"))
+        self.settle()
+        earlier = self.transport.tag()
+        for _ in range(ACK_WINDOW + 1):
+            self.settle(1)
+        self.assertEqual(len(self.transport.handoffs), 1)
+        # Then TOUR. While its introduction waits, the earlier reply's receipt comes in.
+        self.put(self.dm("TOUR", follow_ups=4))
+        self.settle()
+        self.assertEqual(self.sent(), [self.sent()[0], self.cmd.tour_intro()])
+        self.put({"type": "ack", "tag": earlier})
+        self.assertTrue(self.follow.status()["active"])
+        # That says nothing about the introduction, which gets no receipt. The tour ends.
+        for _ in range(ACK_WINDOW + 1):
+            self.settle(1)
+        self.assertEqual((self.follow.run, self.follow.last_end), (None, "not acknowledged"))
+        for _ in range(60):
+            self.settle(1)
+        self.assertEqual(len(self.transport.handoffs), 2)
+
+    def test_a_receipt_that_comes_late_where_no_flood_was_kept_still_lets_the_tour_go_on(self):
+        # The station's floods for these ten minutes are used up, so nothing is kept to follow
+        # the introduction, and nothing settles it until the service's next tick.
+        with self.db:
+            for n in range(FLOODS_ALL):
+                mark_reply_flood(self.db, self.now, f"another reply {n}")
+        event = self.dm("TOUR", follow_ups=4)
+        self.put(event)
+        self.settle()
+        directed = self.transport.tag()
+        self.assertIsNone(self.gov.standby)
+        for _ in range(ACK_WINDOW + 2):
+            self.settle(1)
+        self.assertEqual(self.sent(), [self.cmd.tour_intro()])
+        self.assertEqual(self.gov.delivery_state(request_digest(HANDSET, event["request_id"])), "IN_FLIGHT")
+        # Its receipt comes after its time: not a delivery in the ledger, and still the person has it.
+        self.put({"type": "ack", "tag": directed})
+        self.assertEqual(self.gov.delivery_state(request_digest(HANDSET, event["request_id"])), "UNKNOWN_DELIVERY")
+        for _ in range(tour.GAP_SECONDS + 2):
+            self.settle(1)
+        self.assertEqual(self.sent(), [self.cmd.tour_intro(), self.cmd.tour_pages()[0]])
+
+    def test_a_tour_goes_on_after_the_receipt_of_its_flooded_introduction_and_nothing_is_flooded_again(self):
+        self.flooding()
+        event = self.dm("TOUR", follow_ups=4)
+        self.put(event)
+        self.settle()
+        self.assertEqual(self.sent(), [self.cmd.tour_intro()])
+        # The flood's receipt comes back, and with it the station learns the way to the handset.
+        self.transport.overrides = {}
+        self.receipt()
+        self.assertTrue(self.follow.status()["active"])
+        for _ in range(tour.GAP_SECONDS + 2):
+            self.settle(1)
+        self.assertEqual(self.sent(), [self.cmd.tour_intro(), self.cmd.tour_pages()[0]])
+        # A tour message follows the person's message, whichever way the first reply went out.
+        self.assertEqual(self.transport.asked[-1], ("send", tour.follow_up_id(event["request_id"], 1), False))
+        for page in range(tour.FOLLOW_UPS):
+            self.receipt()                              # each message is acknowledged, and the next follows
+            for _ in range(tour.GAP_SECONDS + 2):
+                self.settle(1)
+        self.assertEqual(self.sent(), [self.cmd.tour_intro(), *self.cmd.tour_pages()])
+        self.assertEqual(self.follow.last_end, "completed")
+        # The introduction was flooded once, and nothing else was flooded at all.
+        self.assertEqual([call[1] for call in self.transport.asked if call[2]],
+                         [flood_fallback_id(event["request_id"])] * 2)
+
+    def test_a_welcome_after_an_answer_that_is_flooded_twice_is_started_once_and_is_still_owed(self):
+        self.db.execute("DELETE FROM settings WHERE key='welcomed'")
+        self.db.commit()
+        self.flooding()
+        self.put(self.dm("HELP", follow_ups=4))
+        self.settle()
+        self.assertEqual(self.sent(), [self.cmd.help_text()])
+        self.assertTrue(self.follow.status()["active"])
+        for _ in range(ACK_WINDOW + 1):
+            self.settle(1)
+        # The answer is flooded once more. The welcome waits for it, and is still owed.
+        self.assertEqual(self.sent(), [self.cmd.help_text()] * 2)
+        self.assertTrue(self.follow.status()["active"])
+        self.assertTrue(self.gov.welcome_owed())
+        for _ in range(ACK_WINDOW + 1):
+            self.settle(1)
+        self.gov.prune()                             # the service's tick settles what ran out of time
+        self.settle(1)
+        # No receipt for either. None of the welcome went out, so the next first message is still welcomed.
+        self.assertEqual((self.follow.run, self.follow.last_end), (None, "not acknowledged"))
+        for _ in range(60):
+            self.settle(1)
+        self.assertEqual(len(self.transport.handoffs), 2)
+        self.assertEqual(self.follow.status()["started"], 1)
+        self.assertTrue(self.gov.welcome_owed())
+
+    def test_a_welcome_follows_an_answer_whose_second_flood_is_acknowledged_and_is_given_once(self):
+        self.db.execute("DELETE FROM settings WHERE key='welcomed'")
+        self.db.commit()
+        self.flooding()
+        self.put(self.dm("HELP", follow_ups=4))
+        self.settle()
+        for _ in range(ACK_WINDOW + 1):
+            self.settle(1)
+        self.assertEqual(self.sent(), [self.cmd.help_text()] * 2)
+        self.transport.overrides = {}
+        self.receipt()
+        self.assertTrue(self.gov.welcome_owed())
+        for _ in range(tour.GAP_SECONDS + 2):
+            self.settle(1)
+        # The answer arrived, so the welcome follows it, and it counts as given from its first message.
+        self.assertEqual(self.sent()[2:], self.cmd.tour_pages(welcome=True)[:1])
+        self.assertFalse(self.gov.welcome_owed())
+        self.assertEqual(self.follow.status()["started"], 1)
+
+    def test_a_link_test_answer_that_is_flooded_twice_is_recorded_once_and_starts_its_welcome_once(self):
+        self.db.execute("DELETE FROM settings WHERE key='welcomed'")
+        self.db.commit()
+        admitted = Mock()
+        self.flooding(linktest_live=lambda event: "Pong. SNR -4 dB.", linktest_admitted=admitted)
+        self.transport.accepts_linktest = lambda event: True
+        event = dict(type="linktest_live", via="dm", public_key=HANDSET, recipient_key=CONSOLE, verified=True,
+                     request_id="ee" * 32, text="LLM PING", received_at=self.now, follow_ups=4)
+        self.put(event)
+        self.settle()
+        self.assertEqual(self.sent(), ["Pong. SNR -4 dB."])
+        self.assertTrue(self.follow.status()["active"])
+        for _ in range(ACK_WINDOW + 1):
+            self.settle(1)
+        self.assertEqual(self.sent(), ["Pong. SNR -4 dB."] * 2)
+        self.assertEqual(self.transport.asked[-1], ("send", flood_retry_id(event["request_id"]), True))
+        # The welcome waits for the second flood as it did for the first, and is still owed.
+        self.assertTrue(self.follow.status()["active"])
+        self.assertTrue(self.gov.welcome_owed())
+        self.transport.overrides = {}
+        self.receipt()
+        self.assertEqual(self.session.status()["last_linktest_decision"], "ACKNOWLEDGED")
+        for _ in range(tour.GAP_SECONDS + 2):
+            self.settle(1)
+        # The answer arrived, so its welcome follows: started once, by the request that was answered once.
+        self.assertEqual(self.sent()[2:], self.cmd.tour_pages(welcome=True)[:1])
+        self.assertEqual(self.follow.status()["started"], 1)
+        self.assertFalse(self.gov.welcome_owed())
+        # The request was answered once, whichever copy of the answer arrived.
+        admitted.assert_called_once()
+        request, words = admitted.call_args.args
+        self.assertEqual((request["request_id"], words), (event["request_id"], "Pong. SNR -4 dB."))
+        self.assertIsNone(self.session.status()["linktest_live_error"])
 
 
 class StationSide(unittest.TestCase):

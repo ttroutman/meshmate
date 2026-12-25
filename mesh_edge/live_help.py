@@ -14,7 +14,9 @@ HEX_KEY = re.compile(r"[0-9a-f]{64}")
 # How long one reply may wait for its ACK. Until then no other reply is sent, so a
 # lost ACK must not hold the station for long, and a reply that got no receipt is flooded
 # when this time is up. 10 s covers routes of up to two hops. A longer route gets the
-# firmware's own timeout for it (ack_wait), up to the maximum.
+# firmware's own timeout for it, and a flooded reply a time that grows with the relays
+# between the two radios (flood_wait_ms in deploy/live/pilot_requests.py). The station's
+# quote carries either one (ack_wait), up to the maximum.
 ACK_WINDOW = 10
 ACK_WINDOW_MAX = 120
 BUSY = "queue busy or unsupported radio mode"
@@ -23,9 +25,12 @@ BUSY = "queue busy or unsupported radio mode"
 # so the reply waits for it like it waits for a busy radio.
 STRAINED = "board under load"
 # A reply is flooded the way a companion radio floods a DM: when the station holds no route to
-# the person, and once more when a directed reply got no receipt. deploy/live/pilot_requests.py
-# holds the same numbers and the same id function, and the station enforces them. The worker
-# checks first so that it debits nothing for a flood the station would refuse.
+# the person or the person is six or more relays away, and when a directed reply got no
+# receipt. A reply flooded first to a person that far away and left without a receipt is
+# flooded once more, so a reply goes out twice at most. The station decides each case and
+# enforces the limits. deploy/live/pilot_requests.py holds the same numbers and the same id
+# functions. The worker checks first so that it debits nothing for a flood the station
+# would refuse.
 FLOOD_WINDOW = 600
 FLOODS_ALL = 12
 
@@ -33,6 +38,11 @@ FLOODS_ALL = 12
 def flood_fallback_id(request_id):
     """The same single-use opportunity as on the radio, separate from the directed send."""
     return hashlib.sha256(f"{request_id}:flood-fallback".encode("ascii")).hexdigest()
+
+
+def flood_retry_id(request_id):
+    """The second flood of a reply that was flooded first and got no receipt. Single use, like the first."""
+    return hashlib.sha256(f"{request_id}:flood-retry".encode("ascii")).hexdigest()
 
 
 def _floods(db, now):
@@ -127,8 +137,9 @@ def ack_wait(quote):
     The station's quote carries the firmware's own direct-send timeout for the
     route, which grows by about three seconds a hop for a full reply. A fixed
     10 s would call an ACK over three or more hops lost while it was still on
-    its way: a consent question would then never count as delivered. Never
-    less than ACK_WINDOW, never more than ACK_WINDOW_MAX.
+    its way: a consent question would then never count as delivered. For a
+    flooded reply the quote carries a time that grows with the relays between
+    the two radios. Never less than ACK_WINDOW, never more than ACK_WINDOW_MAX.
     """
     timeout = quote.get("timeout_ms") if isinstance(quote, dict) else None
     if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
@@ -283,10 +294,14 @@ class LiveHelp:
             # A matching late ACK still stops a waiting recovery Pong, even after expiry.
             self.governor.cancel_flood_fallback(tag=tag)
             if row["state"] != "IN_FLIGHT":
+                # And it tells a tour that its first reply arrived (mesh_edge/tour.py).
+                self.follow.heard(row["request"])
                 return False
             wait = self.governor.ack_waits.get(row["token"], ACK_WINDOW)
             ok = ack_received_in_time(received_at, now, row["created"], row["created"] + wait)
             self.governor._settle(row, ok)
+            if not ok:
+                self.follow.heard(row["request"])
             if ok and row["prompt"]:
                 self.governor.prompt_ack_at = now if received_at is None else received_at
             return ok

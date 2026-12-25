@@ -1,4 +1,5 @@
-"""Single-use DM quotes. A reply is directed, or flooded as a companion floods it: without a route, or after a missed receipt."""
+"""Single-use DM quotes. A reply is directed, or flooded as a companion floods it: without a
+route, to a radio six or more relays away (and to that radio once more), or after a missed receipt."""
 
 import asyncio
 import math
@@ -33,7 +34,7 @@ class Untransmitted(Refused):
     """A send that was turned away before the packet reached the radio.
 
     The request's reply opportunity is reopened, so the worker may quote again
-    before the request expires. Still at most one transmission per request.
+    before the request expires. Still at most one transmission per opportunity.
     """
 
 
@@ -128,6 +129,11 @@ class Quote:
     bridge_ref: ref
     request_id: str | None
     grant_source: object
+    # The receipt wait this quote gave the worker, in ms.
+    timeout: float
+    # The quoted flood is the reply's first transmission to a radio six or more relays away,
+    # so one more may follow it (pilot_requests.py, far). The quote says so (flood_again).
+    far: bool
 
     def abandon(self):
         # Only while this is still the outstanding quote. A send takes the
@@ -215,7 +221,10 @@ class DirectedReplies:
                             or (grants.recoverable(request_id) and grants.recovery.ack is None
                                 and grants.is_flood_fallback(quote.request_id))):
                         raise Refused(BUSY)
-                if grants.is_flood_fallback(request_id) and time.monotonic() < grants.recovery.ready:
+                if grants.is_flood_fallback(request_id) and time.monotonic() < grants.flood_ready(request_id):
+                    # When it is the second flood that the worker asks for, a later attempt's
+                    # repeaters are holding it back. It is asked for, and still to come.
+                    grants.retry_asked(request_id)
                     raise Refused("receipt pending")
                 request_deadline = grants.available(request_id)
                 if request_deadline is None:
@@ -240,11 +249,17 @@ class DirectedReplies:
                 airtime_share = VISITOR_REPLY_SHARE
         # Only the station's grant can make a packet a flood. The request body
         # cannot select flood routing or a different peer, and a resend cannot
-        # carry different words from the directed reply it follows.
+        # carry different words from the transmission it follows.
         repath = request_bound and grants.is_repath(request_id)
         ping = request_bound and grants.recoverable(request_id)
         fallback = request_bound and grants.is_flood_fallback(request_id)
-        resend = fallback and grants.recovery.ack is not None
+        # The second flood: it follows a flood that was the reply's first transmission and
+        # got no receipt.
+        again = fallback and grants.is_flood_retry(request_id)
+        if again and op == "quote":
+            # The worker wants it now. A busy transmitter may still put it off.
+            grants.retry_asked(request_id)
+        resend = fallback and grants.recovery.sent is not None
         flood = repath or fallback
         if flood and (grants.is_follow_up(request_id)
                       or not getattr(daemon.repeater_handler, "repath_single_attempt", False)):
@@ -273,11 +288,14 @@ class DirectedReplies:
         if (first and self.flood_room(peer)
                 and getattr(daemon.repeater_handler, "repath_single_attempt", False)
                 and not grants.directed_first(request_id, n, path)):
-            # The DM showed no way to send a directed reply, or the last directed reply to this
-            # radio got no receipt. Answer by flood, as the DM came. The worker asks again
-            # under the flood's own id.
+            # The DM showed no way to send a directed reply, the way it showed is six or more
+            # relays long, or the last directed reply to this radio got no receipt. Answer by
+            # flood, as the DM came. The worker asks again under the flood's own id.
             grants.offer_flood_fallback(request_id, mirror=True)
-            raise Refused("unknown route")
+            if grants.flood_first(request_id):
+                raise Refused("unknown route")
+            # No flood could be offered: the table of opportunities is full. The reply is
+            # quoted as a directed packet, as it is when the flood limits have no room.
         alternate = request_bound and not flood and not taught and grants.alternate(request_id, n, path)
         # A flooded DM's reply goes back the way that DM came, and not along a relay route
         # that was saved before it arrived. The saved contact is not changed.
@@ -291,14 +309,14 @@ class DirectedReplies:
             if ping:
                 grants.offer_flood_fallback(request_id)
             raise Refused("unknown route")
-        learned = (fallback and grants.recovery.ack is None and not grants.recovery.mirror
+        learned = (fallback and not again and grants.recovery.ack is None and not grants.recovery.mirror
                    and (n not in (-1, 255) or grants.return_path(request_id)))
         if learned and op == "quote":
             raise Refused("direct route available")
         pkt, ack = PacketBuilder.create_text_message(
             contact=proxy, local_identity=bridge._identity, message=text,
             # A resend keeps the timestamp and counts the attempt, as the phone app does,
-            # so its packet and its receipt differ from the directed one's.
+            # so its packet and its receipt differ from those of the transmission before it.
             attempt=1 if resend else 0,
             message_type="flood" if flood else "direct", out_path=[] if flood else None,
             txt_type=0, timestamp=stamp,
@@ -354,13 +372,22 @@ class DirectedReplies:
             if op == "send":
                 raise reopen(str(exc)) from None
             raise
+        hops = pkt.get_path_hash_count()
         if op == "quote":
             if request_bound and grants.claim(request_id) is None:
                 raise Refused("authenticated command consumed or expired")
             if quote:
                 quote.abandon()  # Replacing a never-submitted token invalidates it.
+            if flood:
+                # A flood's receipt has every relay between the two radios to cross, and so had
+                # the flood. The firmware's flood timeout does not count them. A flood that
+                # follows another transmission has a bound as well (pilot_requests.py).
+                timeout = grants.flood_wait(request_id, calc_flood_timeout_ms(cost), cost, n, path)
+            else:
+                timeout = calc_direct_timeout_ms_for_hops(cost, hops)
             quote = Quote(secrets.token_hex(16), deadline, peer, sender,
-                          wire, profile, (n, path), wire_path, ack, pct, ref(bridge), request_id, grants)
+                          wire, profile, (n, path), wire_path, ack, pct, ref(bridge), request_id, grants,
+                          timeout, bool(fallback and grants.far(request_id, n, path)))
             self.quote = quote
         elif quote.profile != profile:
             raise Refused("quote changed")
@@ -370,8 +397,10 @@ class DirectedReplies:
             raise reopen("quote changed")
         elif pct > quote.local_tx_pct:
             raise reopen("local airtime changed")
-        hops = pkt.get_path_hash_count()
-        timeout = calc_flood_timeout_ms(cost) if flood else calc_direct_timeout_ms_for_hops(cost, hops)
+        # The send keeps to what the quote told the worker: it waits that long for the receipt
+        # (mesh_edge.live_help.ack_wait), also where a flood's bound has moved with the clock
+        # since, and it keeps a second flood only when the quote offered one.
+        timeout, far = quote.timeout, quote.far
         data = dict(sent=False, quote_token=quote.token, expected_ack=ack,
                     estimated_ms=cost, encoded_bytes=len(wire), is_flood=flood,
                     recipient_public_key=peer.hex(), sender_public_key=sender.hex(),
@@ -381,6 +410,8 @@ class DirectedReplies:
             data["repath"] = True
         if fallback:
             data["flood_fallback"] = True
+        if far:
+            data["flood_again"] = True
         if op == "quote":
             return data
 
@@ -431,6 +462,11 @@ class DirectedReplies:
                 if fallback:
                     # Count it against both limits before the single physical attempt.
                     self.floods.append((time.monotonic(), peer))
+                    # A fast ACK may arrive while the injector is still awaiting TX.
+                    grants.flood_handed(request_id, ack, reply_digest(text, stamp), far)
+                    # Until the receipt wait of a flood to a far radio is over, a later attempt
+                    # of the message is the same request and is not answered again.
+                    grants.awaiting(request_id, ack, timeout, cost)
                 elif ping and grants.recoverable(request_id):
                     # A fast ACK may arrive while the injector is still awaiting TX.
                     grants.recovery.ack = ack
@@ -444,15 +480,26 @@ class DirectedReplies:
             sent = await bridge._packet_injector(pkt, wait_for_ack=False, **guard)
         except Exception:
             bridge.stats.record_tx_error()
+            if grants is not None:
+                grants.not_awaited(ack)
             raise
         if not sent:
             if not admitted:
                 # The guard never passed, so the engine returned before any radio call.
                 raise reopen("declined before transmit")
             bridge.stats.record_tx_error()
+            if grants is not None:
+                # The worker repeats nothing after this answer, so nothing is waited for.
+                grants.not_awaited(ack)
             raise Refused("handoff unconfirmed")
         if ping and admitted:
             grants.offer_flood_fallback(request_id, timeout_ms=timeout)
+        elif again and admitted:
+            grants.flooded_twice(request_id)
+        elif fallback and admitted:
+            # A flood is sent once as well. One that went out in place of the directed reply
+            # to a far radio may go out once more if its receipt does not come.
+            grants.offer_flood_retry(request_id, timeout_ms=timeout)
         if admitted and track_saved:
             grants.routes.sent(n, path, reservation[-1], timeout)
         bridge.stats.record_tx(is_flood=flood)

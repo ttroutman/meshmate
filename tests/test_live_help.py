@@ -309,6 +309,24 @@ class LiveHelpTests(unittest.TestCase):
         self.assertEqual(self.help.status()["attempts_24h"], 1)
         self.assertEqual(len(self.stub.handoffs), 1)
 
+    def test_the_help_only_pilot_floods_nothing_and_keeps_nothing_standing_by(self):
+        # Flooding a reply belongs to the command pilot, where the station binds each
+        # transmission to its request. Here HELP is one directed packet, or nothing.
+        self.help.arm()
+        self.assertEqual(self.help.handle(self.dm()), "IN_FLIGHT")
+        self.assertIsNone(self.governor.standby)
+        self.now += 601
+        self.stub.overrides = {"refusal": "unknown route"}
+        self.assertEqual(self.help.handle(self.dm()), "unknown route")
+        self.assertIsNone(self.governor.standby)
+        self.assertIsNone(self.governor.deferred)
+        self.stub.overrides = {}
+        for _ in range(120):
+            self.now += 1
+            self.assertIsNone(self.help.resume())
+        self.assertEqual((len(self.stub.quoted), len(self.stub.handoffs)), (2, 1))
+        self.assertIsNone(self.db.execute("SELECT 1 FROM settings WHERE key='reply_floods'").fetchone())
+
     def test_receipt_mismatch_timeout_disconnect_and_restart(self):
         self.help.arm()
         for result in ({"expected_ack": -1}, {"is_flood": True}, {"sent": False}):

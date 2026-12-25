@@ -7,7 +7,7 @@ from mesh_edge.commands import Commands
 from mesh_edge.config import Config
 from mesh_edge.governor import Governor
 from mesh_edge.linktest_live import REPATH_REPLY
-from mesh_edge.live_help import LiveHelp
+from mesh_edge.live_help import ACK_WINDOW, LiveHelp, flood_fallback_id, flood_retry_id
 from mesh_edge.pilot import PilotSession
 from mesh_edge.storage import connect
 from tests.test_live_help import LocalStub, CONSOLE, HANDSET, OTHER
@@ -21,6 +21,57 @@ class RequestTransport(LocalStub):
     def send_directed(self, key, text, timestamp, quote, *, request_id):
         assert request_id == self.last_request
         return super().send_directed(key, text, timestamp, quote)
+
+
+class FloodingTransport(RequestTransport):
+    """A station that also floods a reply, when it is asked under one of the reply's flood ids.
+
+    refusals: what it answers the next flood quotes instead, one each. flood: what a flood
+    quote carries besides, as it carries timeout_ms. far: the person's radio is six or more
+    relays away. As at the station, the quote for a flood that is a reply's first transmission
+    then says that one more may follow it (flood_again), and no other quote says so. Every
+    flood gets a receipt tag of its own, as at the station, where the transmission that
+    follows another one counts as the next attempt of the same message. Nothing here limits
+    how often a reply is flooded: that is the worker's to keep, and the tests count what it
+    asks for.
+    """
+
+    def __init__(self, clock):
+        super().__init__(clock)
+        self.asked = []                          # (operation, request id, flooded) of every call, in order
+        self.refusals, self.flood, self.tags, self.far = [], {}, 7000, False
+        self.later = set()                       # flood ids that are a reply's second transmission
+
+    def quote(self, key, text, timestamp, *, request_id, flood_fallback=False, linktest=False):
+        self.asked.append(("quote", request_id, flood_fallback))
+        if not flood_fallback:
+            self.later.add(flood_retry_id(request_id))
+            return super().quote(key, text, timestamp, request_id=request_id)
+        if self.refusals:
+            return {"learned_directed": False, "refusal": self.refusals.pop(0)}
+        self.last_request = request_id
+        self.tags += 1
+        again = {"flood_again": True} if self.far and request_id not in self.later else {}
+        return {"estimated_ms": 415, "local_tx_pct": 3.0, "learned_directed": False, "is_flood": True,
+                "flood_fallback": True, "resources_ok": True, "queue_clear": True, "expected_ack": self.tags,
+                "observed_at": self.clock(), **self.flood, **again}
+
+    def send_directed(self, key, text, timestamp, quote, *, request_id, flood_fallback=False, linktest=False):
+        self.asked.append(("send", request_id, flood_fallback))
+        if not flood_fallback:
+            # A flood that follows this directed reply is the reply's second transmission.
+            self.later.add(flood_fallback_id(request_id))
+            return super().send_directed(key, text, timestamp, quote, request_id=request_id)
+        assert request_id == self.last_request
+        self.handoffs.append((key, text, timestamp, quote))
+        if self.on_send:
+            self.on_send()
+        return {"sent": True, "expected_ack": quote["expected_ack"], "is_flood": True, "flood_fallback": True,
+                **self.result}
+
+    def tag(self, index=-1):
+        """The receipt tag of a reply that was handed over: the last one, unless another is named."""
+        return self.handoffs[index][3]["expected_ack"]
 
 
 class LiveCommandTests(unittest.TestCase):
@@ -527,6 +578,41 @@ class LiveCommandTests(unittest.TestCase):
             self.cmd.link.statistics(HANDSET)["ack_attempts"], hist["ack_attempts"] + 1
         )
 
+    def test_each_copy_of_a_reply_flooded_twice_is_one_sample_of_the_link_and_a_late_receipt_adds_none(self):
+        self.send("LINK ON")
+        self.now += 61
+        self.send("YES")
+        self.wait()
+        # A station that holds no way back to this radio, six or more relays away, and floods
+        # the reply in place of the directed packet.
+        self.cfg.dm_cooldown_seconds = 0
+        self.transport = FloodingTransport(self.clock)
+        self.live = LiveHelp(self.gov, self.transport, CONSOLE, mesh_summary=lambda: "Local RX 6/min.")
+        self.transport.overrides, self.transport.far = {"refusal": "unknown route"}, True
+
+        def samples():
+            hist = self.cmd.link.statistics(HANDSET)
+            return hist["ack_attempts"], hist["ack_success"]
+
+        attempts, received = samples()
+        self.assertEqual(self.live.handle(self.dm("HELP")), "DEFERRED")
+        self.assertEqual(self.live.resume()[1], "IN_FLIGHT")
+        first = self.transport.tag()
+        self.now += ACK_WINDOW
+        self.assertEqual(self.live.resume()[1], "IN_FLIGHT")
+        # The first flood is one transmission that got no receipt in its time.
+        self.assertEqual(samples(), (attempts + 1, received))
+        # Its receipt comes after all. What the record says of that transmission is not changed.
+        self.assertFalse(self.live.acknowledge(first))
+        self.assertEqual(samples(), (attempts + 1, received))
+        # The second flood is one more transmission, and this one is acknowledged.
+        self.assertTrue(self.live.acknowledge(self.transport.tag()))
+        self.assertEqual(samples(), (attempts + 2, received + 1))
+        self.now += 600
+        self.gov.prune()
+        self.assertIsNone(self.live.resume())
+        self.assertEqual((samples(), len(self.transport.handoffs)), ((attempts + 2, received + 1), 2))
+
     def test_leave_confirmation_and_dedup_have_no_identifiable_debits(self):
         self.reg()
         self.wait()
@@ -540,6 +626,37 @@ class LiveCommandTests(unittest.TestCase):
         )
         self.assertEqual(self.live.handle(event), "duplicate request")
         self.assertEqual(self.live.handle(self.dm("HELP")), "DEFERRED")
+
+    def test_a_leave_confirmation_that_is_flooded_twice_leaves_no_identifiable_debits_either(self):
+        self.reg()
+        self.wait()
+        # A station that holds no way back to a radio six or more relays away, so the
+        # confirmation is flooded, and flooded once more.
+        self.cfg.dm_cooldown_seconds = 0
+        self.transport = FloodingTransport(self.clock)
+        self.live = LiveHelp(self.gov, self.transport, CONSOLE, mesh_summary=lambda: "Local RX 6/min.")
+        self.transport.overrides, self.transport.far = {"refusal": "unknown route"}, True
+        event = self.dm("LEAVE")
+        self.assertEqual(self.live.handle(event), "DEFERRED")
+        self.assertEqual(self.live.resume()[1], "IN_FLIGHT")
+        self.now += ACK_WINDOW
+        self.assertEqual(self.live.resume()[1], "IN_FLIGHT")
+        keys, words = zip(*(handoff[:2] for handoff in self.transport.handoffs))
+        self.assertEqual((keys, len(set(words))), ((HANDSET, HANDSET), 1))
+        self.assertIn("signed out", words[0])
+        self.assertFalse(
+            self.db.execute(
+                "SELECT 1 FROM delivery_transactions WHERE public_key IS NOT NULL OR request IS NOT NULL"
+            ).fetchone()
+        )
+        self.assertFalse(self.db.execute("SELECT 1 FROM live_help_seen WHERE public_key!=''").fetchone())
+        # Its rows name no request, and it is still the reply's second transmission and its last.
+        self.assertIsNone(self.gov.standby)
+        self.now += ACK_WINDOW
+        self.gov.prune()
+        self.assertIsNone(self.live.resume())
+        self.assertEqual(self.live.handle(event), "duplicate request")
+        self.assertEqual(len(self.transport.handoffs), 2)
 
 
 class RepathTests(unittest.TestCase):
@@ -626,6 +743,29 @@ class RepathTests(unittest.TestCase):
         self.assertEqual(self.gov.reply_budget()["used"], 1)
         self.assertIsNone(self.live.resume())
         self.assertEqual(self.send(), "command cooldown")
+        self.assertEqual(self.transport.send_directed.call_count, 2)
+
+    def test_a_route_check_reply_is_one_flood_with_nothing_behind_it(self):
+        # It is a flood already, with a ration of its own: no second flood stands by to follow
+        # it. Its receipt is waited for as long as the station's quote says, like any reply's.
+        self.assertEqual(self.send(quote=dict(timeout_ms=30_000)), "IN_FLIGHT")
+        tag = self.now
+        self.assertIsNone(self.gov.standby)
+        self.assertIsNone(self.gov.deferred)
+        self.now += 25
+        self.gov.prune()
+        self.assertIsNone(self.live.resume())
+        self.assertEqual(self.live.status()["last_delivery_state"], "IN_FLIGHT")
+        self.assertTrue(self.live.acknowledge(tag))
+        # Without a receipt it counts as lost when that time is up, and it is not sent again.
+        self.now += 600
+        self.assertEqual(self.send(quote=dict(timeout_ms=30_000)), "IN_FLIGHT")
+        for second in range(1, 91):
+            self.now += 1
+            self.gov.prune()
+            self.assertIsNone(self.live.resume())
+            self.assertEqual(self.live.status()["last_delivery_state"],
+                             "IN_FLIGHT" if second < 30 else "UNKNOWN_DELIVERY", second)
         self.assertEqual(self.transport.send_directed.call_count, 2)
 
     def test_route_check_respects_stop_switch_and_shared_limits(self):
