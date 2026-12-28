@@ -680,6 +680,45 @@ class HandsetsFarAway(MultihopHarness):
         self.assertEqual(len(handset.inbox), 2, handset.inbox)
         self.assertEqual(len(self.native.worker.floods), 1)
 
+    def test_a_far_reply_lost_at_the_first_hop_is_sent_again_and_read_once(self):
+        # Fourteen repeaters. The one next to the station misses the reply, as it does when it is sending
+        # itself at that moment, and the packet ends there. The station hears no copy and sends the same
+        # packet again (first_hop.py). This harness has that switched off.
+        hop, missed = self.native.engine.first_hop, []
+        del hop.after_send
+        self.enterContext(patch.multiple("repeater.first_hop", SILENCE=0.01, LISTEN=(0.1, 0.1)))
+        handset = self.far(self.phone, 14)
+        carry, receive = handset.chain.carry, self.native.daemon.dispatcher._process_received_packet
+
+        def next_to_the_station(packet, toward_station):
+            if toward_station or not packet.is_route_flood():
+                return carry(packet, toward_station)
+            if packet.get_payload_type() == 2 and not missed:
+                missed.append(packet)
+                return None
+            copy, size = Packet(), packet.get_path_hash_size()
+            copy.read_from(packet.write_to())
+            copy.set_path(handset.chain.repeaters[-1][:size], PathUtils.encode_path_len(size, 1))
+            asyncio.ensure_future(receive(copy.write_to(), -90, 5.0))
+            return carry(packet, toward_station)
+
+        handset.chain.carry = next_to_the_station
+        result, before = self.writes(handset, "HELP")
+        self.assertTrue(result.is_flood)
+        self.waits(handset, SETTLE_MIN + 3)
+        lost, reply = self.station_texts(before)
+        self.assertEqual(missed, [lost])
+        self.assertTrue(reply.is_route_flood())
+        self.assertEqual(reply.write_to(), lost.write_to())
+        self.assertEqual(handset.inbox, [self.as_read(reply, handset)[2]])
+        self.assertIn("HELP", handset.inbox[0])
+        # For the bot that was one reply, and its receipt came. Nothing follows, here or there.
+        self.waits(handset, math.ceil(self.receipt_wait(reply, 14)) + 8, step=5)
+        status = self.responder.status()
+        self.assertEqual((status["attempts_24h"], status["acknowledged_24h"]), (1, 1))
+        self.assertEqual((len(self.station_texts(before)), len(self.native.worker.floods)), (2, 1))
+        self.assertEqual((len(handset.inbox), hop.unheard, hop.tasks), (1, {}, set()))
+
     def test_the_operators_flooded_retry_from_far_away_is_answered_by_the_flood_that_stood_by_for_want_of_a_route(self):
         handset = self.far(self.phone, 8)
         self.loses_the_stations_acks(handset)

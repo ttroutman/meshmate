@@ -38,7 +38,7 @@ install -m 644 deploy/linktest.json "$release/deploy/"
 install -m 644 deploy/mesh-edge-command-boot.service deploy/mesh-edge-archive.service deploy/mesh-edge.service deploy/passive.json deploy/pilot-preparation.json "$release/deploy/"
 cp *.md "$release/"
 "$py" "$release/deploy/live/prepare_overlay.py" "$site/repeater" "$release/overlay"
-for suite in test_directed_reply test_forward_latency test_pilot_auth test_command_roundtrip; do
+for suite in test_directed_reply test_first_hop test_forward_latency test_pilot_auth test_command_roundtrip; do
     PYTHONPATH="$release/overlay:$release" "$py" "$release/deploy/live/$suite.py" -q
 done
 PYTHONPATH="$release/overlay:$release" "$py" "$release/deploy/openhop/test_pilot_rx.py" -q

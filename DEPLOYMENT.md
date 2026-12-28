@@ -182,7 +182,7 @@ python3 -m mesh_edge advert             # flood routed: repeaters pass it across
 python3 -m mesh_edge advert --zero-hop  # direct neighbors only
 ```
 
-Each advert is a single transmission with no retry. It carries the companion's name and never a location. It counts against the same daily budget, 10-minute limits and airtime checks as a reply, and two adverts must be `cooldown_seconds` apart. A busy station spends nothing: the command asks again for up to 30 seconds, or for the time given with `--wait SECONDS`.
+Each advert is a single packet with no retry. It carries the companion's name and never a location. It counts against the same daily budget, 10-minute limits and airtime checks as a reply, and two adverts must be `cooldown_seconds` apart. A busy station spends nothing: the command asks again for up to 30 seconds, or for the time given with `--wait SECONDS`. If the station hears no neighboring repeater pass a flooded advert on, it sends the same packet up to two more times. The daily budget and the 10-minute limits don't count those copies.
 
 `submitted single flood advert` means the radio took the packet. `handoff uncertain` means the advert may or may not have gone out. The debit stands and the command does not repeat it. The command exits nonzero unless an advert was submitted. The [optional GUI](GUI.md) offers the zero-hop advert as **Review discovery advert**.
 

@@ -67,6 +67,8 @@ class DirectedTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(RepeaterHandler, "_start_background_tasks"), patch(
                 "repeater.engine.StorageCollector", return_value=None):
             self.engine = RepeaterHandler(self.config, dispatcher, 9)
+        # These tests count packets, and here no neighbour repeats a flood. test_first_hop.py takes this away again.
+        self.engine.first_hop.after_send = lambda *_: None
         self.daemon = SimpleNamespace(repeater_handler=self.engine, dispatcher=dispatcher,
                                       config=self.config, local_hash=9, text_helper=None, identity_manager=IdentityManager(self.config),
                                       _stop_requested=False, _shutdown_started=False)

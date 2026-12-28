@@ -100,7 +100,7 @@ cp -p "$archive" "$prev/archive.service"
 cp -p "$cfg/commands.json" "$cfg/command-policy.json" "$prev/"
 (umask 077; PYTHONPATH="$release" python3 "$release/deploy/live/check_command_policy.py" "$cfg" --stage "$stage" "$@")
 "$py" "$release/deploy/live/prepare_overlay.py" "$site/repeater" "$release/overlay"
-for suite in deploy/live/test_directed_reply.py deploy/live/test_forward_latency.py deploy/live/test_pilot_auth.py deploy/openhop/test_pilot_rx.py deploy/live/test_command_roundtrip.py; do
+for suite in deploy/live/test_directed_reply.py deploy/live/test_first_hop.py deploy/live/test_forward_latency.py deploy/live/test_pilot_auth.py deploy/openhop/test_pilot_rx.py deploy/live/test_command_roundtrip.py; do
     PYTHONPATH="$release/overlay:$release" "$py" "$release/$suite" -q
 done
 # Keep existing unit settings, updating only the two known mount sources and working directories.

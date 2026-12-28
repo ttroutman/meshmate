@@ -92,7 +92,7 @@ class ManualAdvert:
         admitted = []
 
         def admit(candidate, *, inside=True):
-            # The repeater calls this again after its local TX jitter, just before the one radio write.
+            # The repeater calls this again after its wait before a send, just before the one radio write.
             if (time.monotonic() >= deadline or not 0 < approved_until - int(time.time() * 1000) <= 5000
                     or owner is not bridge or candidate is not packet
                     or candidate.write_to() != wire or not active_bridge(daemon, bridge, sender, name)):

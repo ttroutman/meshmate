@@ -75,15 +75,18 @@ def prepare(package, work):
         (ASSETS / "pilot_stats.py", "web/pilot_stats.py"),
         (ASSETS / "manual_advert.py", "web/manual_advert.py"),
         (ASSETS / "forward_latency.py", "forward_latency.py"),
+        (ASSETS / "first_hop.py", "first_hop.py"),
     ):
         if (copy / dest).exists():
             raise ValueError(f"unexpected existing module {dest}")
         shutil.copyfile(src, copy / dest)
     engine = copy / "engine.py"
     src = replace_once(engine.read_text(), "from repeater.airtime import AirtimeBudgets",
-                       "from repeater.airtime import AirtimeBudgets\nfrom repeater.forward_latency import ForwardLatency")
+                       "from repeater.airtime import AirtimeBudgets\nfrom repeater.first_hop import FirstHop\n"
+                       "from repeater.forward_latency import ForwardLatency")
     src = replace_once(src, "        self.forwarded_count = 0\n",
-                       "        self.forwarded_count = 0\n        self.forward_latency = ForwardLatency()\n")
+                       "        self.forwarded_count = 0\n        self.forward_latency = ForwardLatency()\n"
+                       "        self.first_hop = FirstHop(self)\n")
     src = replace_once(src, "        # Only count as receive when packet came from the radio",
                        "        handler_start_ns = None if local_transmission else time.monotonic_ns()\n\n"
                        "        # Only count as receive when packet came from the radio")
@@ -95,6 +98,14 @@ def prepare(package, work):
                        "                        except Exception:\n"
                        "                            pass  # A telemetry failure cannot change forwarding.\n"
                        "                    self.forwarded_count += 1")
+    src = replace_once(src, "            tx_delay_ms = delay * 1000.0\n",
+                       "            tx_delay_ms = delay * 1000.0\n"
+                       "            if local_transmission:\n"
+                       "                tx_delay_ms, delay = await self.first_hop.before_send(fwd_pkt, delay)\n")
+    src = replace_once(src, "\n        return transmitted\n",
+                       "\n        if transmitted:\n"
+                       "            self.first_hop.after_send(packet, packet_record, local_transmission)\n"
+                       "        return transmitted\n")
     engine.write_text(src)
     endpoints = copy / "web/companion_endpoints.py"
     source = replace_once(endpoints.read_text(), "    from .pilot_stats import pilot_stats",

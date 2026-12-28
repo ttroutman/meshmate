@@ -423,7 +423,7 @@ class DirectedReplies:
         admitted = []
 
         def admit(candidate):
-            # The repeater calls this again after its normal local TX jitter,
+            # The repeater calls this again after its wait before a send,
             # immediately before locking and handing one packet to its dispatcher.
             if (candidate is not pkt or candidate.write_to() != quote.wire
                     or time.monotonic() >= quote.deadline

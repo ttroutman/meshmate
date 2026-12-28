@@ -52,6 +52,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 "$py" deploy/live/prepare_overlay.py "$site/repeater" "$work/overlay"
+# Not test_first_hop.py: it measures pauses, and one failure in a busy boot would leave the bot off.
 for suite in deploy/live/test_directed_reply.py deploy/live/test_forward_latency.py deploy/live/test_pilot_auth.py deploy/openhop/test_pilot_rx.py deploy/live/test_command_roundtrip.py; do
     PYTHONPATH="$work/overlay:$release" "$py" "$suite" -q
 done
