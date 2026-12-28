@@ -105,6 +105,31 @@ class ReceiveTests(unittest.IsolatedAsyncioTestCase):
         await self.arrive(packet, metrics)
         return self.sub.queue.get_nowait() if not self.sub.queue.empty() else None
 
+    async def test_connecting_restores_a_lost_rule_for_a_full_contact_list(self):
+        for before, after in ((0, 3), (1, 3), (30, 31), (31, 31)):
+            with self.subTest(before=before):
+                self.bridge.prefs.autoadd_config = before
+                with patch.object(self.bridge, "_save_prefs") as stored:
+                    await self.subscribe(self.policy)
+                self.assertEqual(self.bridge.get_autoadd_config(), after)
+                stored.assert_not_called()
+
+    async def test_a_newcomer_is_saved_although_the_contact_list_is_full(self):
+        def handset(number):
+            return LocalIdentity(bytes([number]) * 32)
+
+        async def saved_after_advert(number):
+            await self.arrive(PacketBuilder.create_advert(handset(number), f"new {number}"))
+            return self.bridge.contacts.get_by_key(handset(number).get_public_key()) is not None
+
+        self.bridge.contacts.add(Contact(public_key=handset(40).get_public_key(), adv_type=1, lastmod=1))
+        self.bridge.contacts._max_contacts = self.bridge.contacts.get_count()
+        self.bridge.set_autoadd_config(0)
+        self.assertFalse(await saved_after_advert(41))
+        await self.subscribe(self.policy)
+        self.assertTrue(await saved_after_advert(42))
+        self.assertIsNone(self.bridge.contacts.get_by_key(handset(40).get_public_key()))
+
     # ------------------------------------------------------------------ people the station has not approved
 
     def person(self, number, name=""):

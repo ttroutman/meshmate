@@ -932,6 +932,10 @@ class Subscription:
                 self.bridge._edge_pilot_receiver = self.receive
                 self.dispatcher.add_raw_packet_subscriber(self.on_raw)
                 self._install_ack_hook()
+                # openHop reads a DM only from a saved contact, so a full list must replace its oldest
+                # contact (1) and keep saving handsets (2). openHop stores these rules in its database
+                # only. Set them for this run, so that losing them cannot shut people out.
+                self.bridge.prefs.autoadd_config |= 3
         except Exception:
             await self.detach()
             raise
